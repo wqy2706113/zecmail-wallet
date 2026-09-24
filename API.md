@@ -1,6 +1,6 @@
 # zecnero-wallet library API (for the Tauri command layer)
 
-Status: **v1.2, stable** (v1.1 and v1.2 only add; nothing from v1 changed shape). Changes after this version are listed in the changelog at
+Status: **v1.3, stable** (v1.1 to v1.3 only add; nothing from v1 changed shape). Changes after this version are listed in the changelog at
 the bottom. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
 
 ## Ground rules
@@ -268,3 +268,6 @@ pub enum WalletError {
   - Testnet: mature coinbase is now `spendable` when the node's genesis is the Testnet
     whose zecnerod allows unshielded coinbase spends (zecnerod 19a186671). Any other
     genesis, or before the first sync, it stays `coinbase_shield_only`.
+- v1.3 (2026-09-24), additive: `Wallet::transparent_coinbase_spendable(&self) -> bool`,
+  the coinbase policy as of the last sync (false before the first sync). The Testnet genesis
+  it keys on is final: `004aa9ae…1df0a8`, zecnerod launch commit 33e177fd7.

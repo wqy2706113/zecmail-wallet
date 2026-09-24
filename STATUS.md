@@ -23,6 +23,9 @@ Given at start (2026-09-24): ~5 h agent time. Actual: done in one session, same 
 cd ~/zecnero/zecnero-wallet
 cargo test                                   # 19 unit + 1 lock test; e2e is #[ignore]d
 cargo clippy --all-targets
+# Testnet policy against a running non-mining Testnet node:
+ZWALLET_TESTNET_RPC=http://127.0.0.1:PORT ZWALLET_TESTNET_COOKIE=/path/.cookie \
+  cargo test --release --test testnet_policy -- --ignored --nocapture
 # End-to-end (starts its own ephemeral Regtest zecnerod on random 127.0.0.1 ports, no peers):
 ZECNEROD_BIN=../zecnerod/target/release/zecnerod \
   cargo test --release --test regtest_e2e -- --ignored --nocapture
@@ -67,12 +70,12 @@ decides from the node's genesis hash, `getblockhash 0`:
 - Regtest: follows `set_regtest_coinbase_spendable` (the node's config file value).
 - Mainnet: refused entirely for now. When it is added it must stay shield-only.
 
-**TODO (before the Testnet launch):** zecnerod still marks `TESTNET_GENESIS_HASH`
-`TODO(zecnero): decide genesis`, and its latest commit re-mines genesis. If the Testnet genesis
-changes, update `TESTNET_UNSHIELDED_COINBASE_GENESIS` in `src/params.rs` to match. Until
-then the wallet fails safe: it shows mined coins as shield-only and won't spend them.
-It never selects a coin the node would reject. The Testnet path is covered by a unit test
-(`coinbase_policy_follows_node_genesis`), not by a live Testnet node.
+**Resolved:** the final Testnet genesis is `004aa9ae…1df0a8` at zecnerod launch commit
+`33e177fd741bbcb00892118b9bc480b399737d93`. That is the value pinned here. Checked against a
+live, non-mining Testnet node (release binary sha256
+`5811fe65dd993306fbb441ae6a337737f11e9e3baf0604af0811f36fe2fb681e`): `getblockhash 0`
+matches and `transparent_coinbase_spendable() == true` after sync
+(`tests/testnet_policy.rs`).
 
 ## Wallet file lock
 `create`/`restore`/`open` take an exclusive `fs2` lock on `<wallet>.lock` and hold it for the

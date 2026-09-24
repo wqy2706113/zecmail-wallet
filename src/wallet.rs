@@ -615,6 +615,12 @@ impl Wallet {
     /// node config; Testnet is allowed only on the Testnet whose genesis zecnerod ships with
     /// the rule enabled (`params::TESTNET_UNSHIELDED_COINBASE_GENESIS`); anything else
     /// (unknown genesis, not yet synced) is treated as shield-only.
+    /// Public view of the coinbase policy after the last `sync()` (API v1.3): true when mature
+    /// coinbase counts as `spendable`, false when it is `coinbase_shield_only`.
+    pub fn transparent_coinbase_spendable(&self) -> bool {
+        self.coinbase_spendable()
+    }
+
     fn coinbase_spendable(&self) -> bool {
         match self.data.network {
             Network::Regtest => self.data.regtest_coinbase_spendable,

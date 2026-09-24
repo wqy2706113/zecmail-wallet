@@ -32,9 +32,8 @@ pub const REGTEST_GENESIS_HASH: &str = "5bf29538fd9818a7968137dff4473f053a7220ee
 /// transparent outputs (zecnerod commit 19a186671, `zebra-chain/src/parameters/network/testnet.rs`
 /// `should_allow_unshielded_coinbase_spends: true` for the default Testnet;
 /// `TESTNET_GENESIS_HASH`). Mainnet keeps the Zcash rule.
-// TODO(zecnero): zecnerod still marks this genesis "TODO(zecnero): decide genesis"; update this
-// value if the Testnet genesis is re-mined. With a different genesis the wallet falls back to
-// shield-only (safe: nothing is selected that the node would reject).
+// Final Testnet genesis at zecnerod launch commit 33e177fd741bbcb00892118b9bc480b399737d93.
+// A node with any other genesis is treated as shield-only.
 pub const TESTNET_UNSHIELDED_COINBASE_GENESIS: &str =
     "004aa9ae10c69d42dfba2ecd1485aab0881109c73d49796336a5c976461df0a8";
 
