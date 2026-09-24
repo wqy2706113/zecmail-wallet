@@ -9,7 +9,9 @@ Given at start (2026-09-24): ~5 h agent time. Actual: done in one session, same 
       Argon2id + XChaCha20-Poly1305 wallet file with atomic writes, loopback-only RPC with
       cookie auth, ZIP-317 fees, fee cap, v5 signing under branch 0x01524D5A
 - [x] CLI: new, restore, import, addresses, balance, history, receive, send, sweep, status
-- [x] Unit tests (17)
+- [x] Unit tests (19) + cross-process lock test
+- [x] Testnet coinbase spendable per zecnerod 19a186671 (genesis-keyed, see below)
+- [x] Exclusive wallet-file lock
 - [x] Regtest end-to-end test against a real zecnerod: mine, mature, send, confirm, sweep,
       restore, imported-key spend
 - [x] Linux release build
@@ -19,7 +21,7 @@ Given at start (2026-09-24): ~5 h agent time. Actual: done in one session, same 
 ## Exact commands
 ```sh
 cd ~/zecnero/zecnero-wallet
-cargo test                                   # 17 unit tests; e2e is #[ignore]d
+cargo test                                   # 19 unit + 1 lock test; e2e is #[ignore]d
 cargo clippy --all-targets
 # End-to-end (starts its own ephemeral Regtest zecnerod on random 127.0.0.1 ports, no peers):
 ZECNEROD_BIN=../zecnerod/target/release/zecnerod \
@@ -27,7 +29,8 @@ ZECNEROD_BIN=../zecnerod/target/release/zecnerod \
 cargo build --release                        # target/release/zecnero-wallet
 cargo build --release --target x86_64-pc-windows-gnu --bin zecnero-wallet
 ```
-Last results (2026-09-24): unit `17 passed; 0 failed`; e2e `1 passed; 0 failed` (67 s);
+Last results (2026-09-24, after the coinbase/lock change): unit `19 passed; 0 failed`, lock
+`1 passed`, e2e `1 passed; 0 failed` (24 s), clippy clean;
 both builds OK. target/ is ~1 GB.
 
 ## CLI on Cole's Testnet node
@@ -51,19 +54,36 @@ zecnero-wallet --network testnet --rpc-url http://127.0.0.1:18732 \
   `params::check_linked_constants()` runs on every create/open and refuses to work if that
   happens again.
 
-## Key finding: mined coins cannot be spent by this wallet on Testnet
-Zecnero keeps Zcash §7.1.2 (spec "Coinbase Transactions": "Other rules on spending coinbase
-outputs are as in §7.1.2"). zecnerod `zebra-chain/src/transaction.rs`
-`coinbase_spend_restriction` returns `DisallowCoinbaseSpend` for any tx with transparent
-outputs unless the network is Regtest with `should_allow_unshielded_coinbase_spends`. So
-coinbase paid to nmNLhptc… (or any miner address) can only be spent into a shielded output.
-The wallet shows it as `coinbase_shield_only` and never selects it. Miners need a shielding
-wallet (or a consensus decision) before they can move mined coins.
+## Coinbase spending (updated after zecnerod 19a186671)
+Zecnero keeps Zcash §7.1.2 on Mainnet: transparent coinbase can only be spent into a
+shielded output. zecnerod 19a186671 (Agent 1) sets `should_allow_unshielded_coinbase_spends`
+to true for the default public Testnet (`zebra-chain/src/parameters/network/testnet.rs`).
+zecnerod exposes that setting over no RPC (checked `zebra-rpc/src`), so the wallet
+decides from the node's genesis hash, `getblockhash 0`:
+- Testnet, genesis == `params::TESTNET_UNSHIELDED_COINBASE_GENESIS`
+  (`004aa9ae10c69d42dfba2ecd1485aab0881109c73d49796336a5c976461df0a8`, zecnerod's
+  `TESTNET_GENESIS_HASH`): mature coinbase is spendable.
+- Any other genesis, or before the first sync: `coinbase_shield_only`, never selected.
+- Regtest: follows `set_regtest_coinbase_spendable` (the node's config file value).
+- Mainnet: refused entirely for now. When it is added it must stay shield-only.
+
+**TODO (before the Testnet launch):** zecnerod still marks `TESTNET_GENESIS_HASH`
+`TODO(zecnero): decide genesis`, and its latest commit re-mines genesis. If the Testnet genesis
+changes, update `TESTNET_UNSHIELDED_COINBASE_GENESIS` in `src/params.rs` to match. Until
+then the wallet fails safe: it shows mined coins as shield-only and won't spend them.
+It never selects a coin the node would reject. The Testnet path is covered by a unit test
+(`coinbase_policy_follows_node_genesis`), not by a live Testnet node.
+
+## Wallet file lock
+`create`/`restore`/`open` take an exclusive `fs2` lock on `<wallet>.lock` and hold it for the
+life of the `Wallet`. A second opener (GUI, CLI, same or another process) gets
+`WalletInUse`. Tests: `storage::tests::lock_is_exclusive_and_released_on_drop`,
+`wallet::tests::create_open_import_addresses`, `tests/lock.rs` (library holds it, CLI
+process is refused, then succeeds after drop).
 
 ## Open risks
-- Two processes (GUI and CLI) writing the same wallet file at once can lose one side's
-  update. Worst case is a reused change address or a pending lock lost; the node then
-  rejects the double spend. No coin loss, but add a lock file before the GUI ships.
+- The lock is advisory, via flock/LockFileEx. Copying the wallet file elsewhere and opening both
+  copies is not prevented.
 - Zeroize is best effort. Seed and keys are zeroized in our structs, but serde_json and
   secp256k1 make intermediate copies.
 - History and address discovery use one RPC per address/tx. Fine on Testnet, slow for

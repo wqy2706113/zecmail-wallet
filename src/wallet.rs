@@ -190,6 +190,10 @@ pub struct Wallet {
     order: Vec<String>,
     utxos: Vec<Utxo>,
     tip: u32,
+    /// Genesis hash reported by the node at the last sync.
+    node_genesis: Option<String>,
+    /// Exclusive lock on `<wallet>.lock`, held while this Wallet exists.
+    _lock: std::fs::File,
     previews: HashMap<String, PreviewState>,
 }
 
@@ -235,6 +239,10 @@ impl Wallet {
         if path.exists() {
             return Err(WalletError::FileExists(path.to_path_buf()));
         }
+        let lock = storage::lock_wallet(path)?;
+        if path.exists() {
+            return Err(WalletError::FileExists(path.to_path_buf()));
+        }
         let data = WalletData {
             seed_phrase: seed.phrase().to_string(),
             network,
@@ -247,23 +255,24 @@ impl Wallet {
             coinbase_cache: BTreeMap::new(),
             regtest_coinbase_spendable: false,
         };
-        let w = Wallet::from_data(path, passphrase, data)?;
+        let w = Wallet::from_data(path, passphrase, data, lock)?;
         w.save()?;
         Ok(w)
     }
 
     pub fn open(path: &Path, passphrase: &str) -> Result<Wallet> {
         check_linked_constants()?;
+        let lock = storage::lock_wallet(path)?;
         let (net, pt) = storage::read_encrypted(path, passphrase)?;
         let data: WalletData =
             serde_json::from_slice(&pt).map_err(|e| WalletError::CorruptWalletFile(e.to_string()))?;
         if data.network != net {
             return Err(WalletError::CorruptWalletFile("network mismatch".into()));
         }
-        Wallet::from_data(path, passphrase, data)
+        Wallet::from_data(path, passphrase, data, lock)
     }
 
-    fn from_data(path: &Path, passphrase: &str, data: WalletData) -> Result<Wallet> {
+    fn from_data(path: &Path, passphrase: &str, data: WalletData, lock: std::fs::File) -> Result<Wallet> {
         let mut w = Wallet {
             path: path.to_path_buf(),
             passphrase: Zeroizing::new(passphrase.to_string()),
@@ -272,6 +281,8 @@ impl Wallet {
             order: vec![],
             utxos: vec![],
             tip: 0,
+            node_genesis: None,
+            _lock: lock,
             previews: HashMap::new(),
         };
         w.rebuild_keys()?;
@@ -485,7 +496,7 @@ impl Wallet {
 
     // ------------------------------------------------------------------ sync
 
-    fn check_node(&self, rpc: &Rpc) -> Result<u32> {
+    fn check_node(&mut self, rpc: &Rpc) -> Result<u32> {
         let info = rpc.blockchain_info()?;
         let chain = info.get("chain").and_then(Value::as_str).unwrap_or("").to_string();
         if chain != self.data.network.node_chain_name() {
@@ -499,6 +510,7 @@ impl Wallet {
                 node: if is_regtest { "Regtest".into() } else { format!("test (genesis {})", genesis) },
             });
         }
+        self.node_genesis = genesis.as_str().map(str::to_string);
         // The node must be signing-compatible with us: next block's branch id is Zecnero's.
         if let Some(next) = info.pointer("/consensus/nextblock").and_then(Value::as_str) {
             if u32::from_str_radix(next, 16).ok() != Some(crate::params::ZECNERO_BRANCH_ID) {
@@ -598,8 +610,18 @@ impl Wallet {
         self.data.pending.iter().flat_map(|p| p.inputs.iter().cloned()).collect()
     }
 
+    /// Whether the node's consensus lets transparent coinbase be spent to transparent outputs.
+    /// zecnerod exposes no RPC for this, so: Regtest follows the user's declaration of the
+    /// node config; Testnet is allowed only on the Testnet whose genesis zecnerod ships with
+    /// the rule enabled (`params::TESTNET_UNSHIELDED_COINBASE_GENESIS`); anything else
+    /// (unknown genesis, not yet synced) is treated as shield-only.
     fn coinbase_spendable(&self) -> bool {
-        self.data.network == Network::Regtest && self.data.regtest_coinbase_spendable
+        match self.data.network {
+            Network::Regtest => self.data.regtest_coinbase_spendable,
+            Network::Testnet => {
+                self.node_genesis.as_deref() == Some(crate::params::TESTNET_UNSHIELDED_COINBASE_GENESIS)
+            }
+        }
     }
 
     fn spendable_coins(&self) -> Vec<Coin> {
@@ -921,6 +943,8 @@ mod tests {
         assert_eq!(a1.path.as_deref(), Some("m/44'/1'/0'/0/1"));
         let imp = w.import_wif("cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA", Some("t".into())).unwrap();
         assert_eq!(imp.address, "nmH2sBPxwa1KyUGqPf37WMsk9ZQrWM7uZ67");
+        // Locked while open, in this process and (see tests/lock.rs) in another one.
+        assert!(matches!(Wallet::open(&p, "pw"), Err(WalletError::WalletInUse(_))));
         drop(w);
         assert!(matches!(Wallet::open(&p, "bad"), Err(WalletError::WrongPassphrase)));
         let w = Wallet::open(&p, "pw").unwrap();
@@ -934,6 +958,23 @@ mod tests {
         assert_eq!(w2.addresses()[0].address, a0);
         let raw = std::fs::read_to_string(&p).unwrap();
         assert!(!raw.contains(seed.words()[0].as_str()) || seed.words()[0].len() < 4);
+    }
+
+    #[test]
+    fn coinbase_policy_follows_node_genesis() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut w, _) = Wallet::create(&dir.path().join("t.wallet"), "pw", Network::Testnet, RpcConfig::default_for(Network::Testnet)).unwrap();
+        assert!(!w.coinbase_spendable(), "not synced: shield-only");
+        w.node_genesis = Some("00".repeat(32));
+        assert!(!w.coinbase_spendable(), "unknown Testnet genesis: shield-only");
+        w.node_genesis = Some(crate::params::TESTNET_UNSHIELDED_COINBASE_GENESIS.into());
+        assert!(w.coinbase_spendable());
+        assert!(w.set_regtest_coinbase_spendable(true).is_err());
+        let (mut r, _) = Wallet::create(&dir.path().join("r.wallet"), "pw", Network::Regtest, RpcConfig::default_for(Network::Regtest)).unwrap();
+        r.node_genesis = Some(crate::params::TESTNET_UNSHIELDED_COINBASE_GENESIS.into());
+        assert!(!r.coinbase_spendable(), "Regtest follows the declared node setting only");
+        r.set_regtest_coinbase_spendable(true).unwrap();
+        assert!(r.coinbase_spendable());
     }
 
     #[test]

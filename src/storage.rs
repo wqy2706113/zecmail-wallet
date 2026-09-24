@@ -139,6 +139,23 @@ pub fn read_encrypted(path: &Path, passphrase: &str) -> Result<(Network, Zeroizi
     Ok((repr.header.network, Zeroizing::new(pt)))
 }
 
+/// Takes an exclusive, non-blocking lock on `<wallet>.lock` next to the wallet file. The lock
+/// is released when the returned file is dropped (or the process dies). Only one Wallet (GUI,
+/// CLI, any process) can have a given wallet file open at a time.
+pub fn lock_wallet(path: &Path) -> Result<fs::File> {
+    use fs2::FileExt;
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)?;
+        }
+    }
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".lock");
+    let f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path.with_file_name(name))?;
+    f.try_lock_exclusive().map_err(|_| WalletError::WalletInUse(path.to_path_buf()))?;
+    Ok(f)
+}
+
 fn tmp_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(format!(".tmp{}", std::process::id()));
@@ -181,6 +198,16 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_is_exclusive_and_released_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("w.wallet");
+        let l1 = lock_wallet(&p).unwrap();
+        assert!(matches!(lock_wallet(&p), Err(WalletError::WalletInUse(_))));
+        drop(l1);
+        let _l2 = lock_wallet(&p).unwrap();
+    }
 
     #[test]
     fn roundtrip_and_wrong_passphrase_and_tamper() {

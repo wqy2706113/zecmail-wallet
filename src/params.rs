@@ -28,6 +28,16 @@ pub const COINBASE_MATURITY: u32 = 100;
 /// `getblockchaininfo.bestblockhash` at height 0).
 pub const REGTEST_GENESIS_HASH: &str = "5bf29538fd9818a7968137dff4473f053a7220eef1c66ccdb20210be7db179cb";
 
+/// Testnet genesis hash for which zecnerod allows transparent coinbase to be spent to
+/// transparent outputs (zecnerod commit 19a186671, `zebra-chain/src/parameters/network/testnet.rs`
+/// `should_allow_unshielded_coinbase_spends: true` for the default Testnet;
+/// `TESTNET_GENESIS_HASH`). Mainnet keeps the Zcash rule.
+// TODO(zecnero): zecnerod still marks this genesis "TODO(zecnero): decide genesis"; update this
+// value if the Testnet genesis is re-mined. With a different genesis the wallet falls back to
+// shield-only (safe: nothing is selected that the node would reject).
+pub const TESTNET_UNSHIELDED_COINBASE_GENESIS: &str =
+    "004aa9ae10c69d42dfba2ecd1485aab0881109c73d49796336a5c976461df0a8";
+
 /// Blocks after which an unmined transaction expires.
 pub const EXPIRY_DELTA: u32 = 40;
 

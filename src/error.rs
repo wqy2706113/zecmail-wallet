@@ -13,6 +13,8 @@ pub enum WalletError {
     WrongPassphrase,
     #[error("wallet file already exists: {0}")]
     FileExists(PathBuf),
+    #[error("wallet is open in another program (GUI or CLI): {0}")]
+    WalletInUse(PathBuf),
     #[error("wallet file not found: {0}")]
     FileNotFound(PathBuf),
     #[error("wallet file is corrupt: {0}")]
@@ -66,6 +68,7 @@ impl WalletError {
             WrongPassphrase => "WrongPassphrase",
             FileExists(_) => "FileExists",
             FileNotFound(_) => "FileNotFound",
+            WalletInUse(_) => "WalletInUse",
             CorruptWalletFile(_) => "CorruptWalletFile",
             UnsupportedWalletVersion(_) => "UnsupportedWalletVersion",
             InvalidSeedPhrase(_) => "InvalidSeedPhrase",

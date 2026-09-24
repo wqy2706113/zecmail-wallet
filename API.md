@@ -1,6 +1,6 @@
 # zecnero-wallet library API (for the Tauri command layer)
 
-Status: **v1.1, stable** (v1.1 only adds; nothing from v1 changed shape). Changes after this version are listed in the changelog at
+Status: **v1.2, stable** (v1.1 and v1.2 only add; nothing from v1 changed shape). Changes after this version are listed in the changelog at
 the bottom. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
 
 ## Ground rules
@@ -260,3 +260,11 @@ pub enum WalletError {
     `ZECNERO_BRANCH_ID` (0x01524D5A), `ZATS_PER_ZMR`.
   - CLI env vars are `ZWALLET_PASSPHRASE`, `ZWALLET_SEED`, `ZWALLET_WIF` (not `ZECNERO_*`:
     zecnerod parses every `ZECNERO_*` variable as node config and refuses to start).
+- v1.2 (2026-09-24), additive, plus one behaviour change:
+  - New error `WalletError::WalletInUse(PathBuf)` (kind `"WalletInUse"`). `create`,
+    `restore` and `open` take an exclusive lock on `<wallet>.lock` and hold it until the
+    `Wallet` is dropped. The GUI should drop (lock) the wallet when the user locks it or
+    quits, and show "open in another program" for this error.
+  - Testnet: mature coinbase is now `spendable` when the node's genesis is the Testnet
+    whose zecnerod allows unshielded coinbase spends (zecnerod 19a186671). Any other
+    genesis, or before the first sync, it stays `coinbase_shield_only`.
