@@ -1,0 +1,67 @@
+//! Transparent-only Zecnero wallet. See API.md for the stable public API.
+
+pub mod error;
+pub mod keys;
+pub mod params;
+pub mod rpc;
+pub mod storage;
+pub mod tx;
+pub mod wallet;
+
+pub use error::{Result, WalletError};
+pub use keys::SeedPhrase;
+pub use params::{Network, COINBASE_MATURITY, ZECNERO_BRANCH_ID};
+pub use rpc::RpcConfig;
+pub use tx::FEE_CAP;
+pub use wallet::{
+    default_wallet_path, node_status, AddressInfo, AddressKind, Balance, HistoryEntry, NodeStatus,
+    SendPreview, SentTransaction, SyncReport, Wallet, Zatoshis,
+};
+
+pub const ZATS_PER_ZMR: u64 = 100_000_000;
+
+/// "1.23450000"
+pub fn format_zmr(z: u64) -> String {
+    format!("{}.{:08}", z / ZATS_PER_ZMR, z % ZATS_PER_ZMR)
+}
+
+/// Parses a ZMR decimal amount (at most 8 decimals) into zatoshis. No floats.
+pub fn parse_zmr(s: &str) -> Result<u64> {
+    let s = s.trim();
+    let bad = || WalletError::InvalidAmount(s.to_string());
+    let (int, frac) = match s.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (s, ""),
+    };
+    if (int.is_empty() && frac.is_empty())
+        || frac.len() > 8
+        || !int.chars().all(|c| c.is_ascii_digit())
+        || !frac.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(bad());
+    }
+    let i: u64 = if int.is_empty() { 0 } else { int.parse().map_err(|_| bad())? };
+    let f: u64 = if frac.is_empty() { 0 } else { format!("{frac:0<8}").parse().map_err(|_| bad())? };
+    let z = i.checked_mul(ZATS_PER_ZMR).and_then(|v| v.checked_add(f)).ok_or_else(bad)?;
+    // 21M ZMR supply cap.
+    if z > 21_000_000 * ZATS_PER_ZMR {
+        return Err(bad());
+    }
+    Ok(z)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn amounts() {
+        assert_eq!(parse_zmr("1").unwrap(), 100_000_000);
+        assert_eq!(parse_zmr("0.00000001").unwrap(), 1);
+        assert_eq!(parse_zmr(".5").unwrap(), 50_000_000);
+        assert_eq!(parse_zmr("6.25").unwrap(), 625_000_000);
+        for b in ["", ".", "1.000000001", "-1", "1e3", "abc", "1,5", "30000000"] {
+            assert!(parse_zmr(b).is_err(), "{b}");
+        }
+        assert_eq!(format_zmr(625_000_001), "6.25000001");
+    }
+}

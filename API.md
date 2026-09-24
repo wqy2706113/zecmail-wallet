@@ -1,0 +1,249 @@
+# zecnero-wallet library API (for the Tauri command layer)
+
+Status: **v1, stable**. Changes after this version are listed in the changelog at
+the bottom. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
+
+## Ground rules
+
+- **Blocking, not async.** Every call that touches the node does blocking HTTP
+  (`ureq`) with a timeout (default 15 s). From Tauri, call it inside
+  `tauri::async_runtime::spawn_blocking` (or `std::thread`), never on the main
+  thread.
+- `Wallet` is `Send` but not `Sync`: keep it in `Mutex<Option<Wallet>>` in Tauri
+  state. `None` means locked. Dropping the `Wallet` locks it (secrets zeroized).
+- All amounts are `u64` **zatoshis** (1 ZMR = 100,000,000). Use
+  `format_zmr(u64) -> String` and `parse_zmr(&str) -> Result<u64>` for display
+  and input. Never use floats.
+- Transparent only. Any shielded (`ns…`, `ntestsapling…`, `nu…`) destination is
+  refused with `WalletError::ShieldedNotSupported`.
+- Networks: `Testnet` and `Regtest`. `Mainnet` returns
+  `WalletError::MainnetNotSupported` until the SLIP-44 coin type is decided
+  (a later change of coin type would change every derived address).
+- Every public type below derives `serde::Serialize` (and the inputs
+  `Deserialize`), so they can be returned straight from Tauri commands.
+  `WalletError` serializes as `{ "kind": "InsufficientFunds", "message": "..." , ...fields }`.
+
+## Types
+
+```rust
+pub type Zatoshis = u64;
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub enum Network { Testnet, Regtest }
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct RpcConfig {
+    /// Must be a loopback URL, e.g. "http://127.0.0.1:18732". Non-loopback hosts are refused.
+    pub url: String,
+    /// Path to zecnerod's `.cookie` file (contents `__cookie__:<password>`).
+    /// `None` = no auth (only for nodes run with enable_cookie_auth = false).
+    pub cookie_path: Option<PathBuf>,
+    pub timeout_secs: u64,               // default 15
+}
+impl RpcConfig { pub fn default_for(network: Network) -> RpcConfig; }
+// Testnet: http://127.0.0.1:18732, ~/.cache/zebra/.cookie (Linux) / %LOCALAPPDATA%\zebra\.cookie (Windows)
+// (the defaults zecnerod itself uses when cookie_dir is not configured)
+
+/// Returned exactly once by create(). Zeroized on drop. Show it, then drop it.
+pub struct SeedPhrase { /* private */ }
+impl SeedPhrase {
+    pub fn words(&self) -> Vec<String>;   // 24 words
+    pub fn phrase(&self) -> &str;         // space separated
+}
+
+#[derive(Serialize)]
+pub enum AddressKind { Receive, Change, Imported }
+
+#[derive(Serialize)]
+pub struct AddressInfo {
+    pub address: String,          // "nm..." on Testnet/Regtest
+    pub kind: AddressKind,
+    pub index: Option<u32>,       // BIP-44 address index; None for imported keys
+    pub path: Option<String>,     // "m/44'/1'/0'/0/3"
+    pub label: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct Balance {
+    pub tip_height: u32,
+    /// Spendable now by this wallet (non-coinbase confirmed UTXOs, plus coinbase that
+    /// is mature AND transparently spendable on this network, see below), minus
+    /// UTXOs locked by unconfirmed sends from this wallet.
+    pub spendable: Zatoshis,
+    /// Coinbase outputs younger than 100 blocks.
+    pub immature: Zatoshis,
+    /// Mature coinbase outputs that consensus only allows to be spent into a shielded
+    /// output (Zcash §7.1.2 rule, kept by Zecnero on Testnet/Mainnet). A
+    /// transparent-only wallet cannot spend these. Always 0 on Regtest when the
+    /// node allows unshielded coinbase spends.
+    pub coinbase_shield_only: Zatoshis,
+    /// Change/outputs of our own unconfirmed sends.
+    pub pending_incoming: Zatoshis,
+    pub total: Zatoshis,          // sum of all of the above
+}
+
+#[derive(Serialize)]
+pub struct HistoryEntry {
+    pub txid: String,
+    pub height: Option<u32>,      // None = in mempool / unconfirmed
+    pub confirmations: u32,
+    pub time: Option<i64>,        // block time, unix seconds
+    /// Net effect on the wallet, signed zatoshis (negative = sent).
+    pub net: i64,
+    pub fee: Option<Zatoshis>,    // known when all inputs are ours
+    pub is_coinbase: bool,
+    pub counterparties: Vec<String>, // external destination addresses for sends
+}
+
+#[derive(Serialize, Clone)]
+pub struct SendPreview {
+    pub id: String,               // opaque; pass back to confirm_send
+    pub to: String,
+    pub amount: Zatoshis,
+    pub fee: Zatoshis,            // ZIP-317 conventional fee (+ any dust folded in, flagged below)
+    pub change: Zatoshis,         // 0 if no change output
+    pub change_address: Option<String>, // always an address of this wallet
+    pub inputs: u32,
+    pub total_in: Zatoshis,
+    pub dust_added_to_fee: Zatoshis,
+    pub is_sweep: bool,
+    pub expiry_height: u32,
+}
+
+#[derive(Serialize)]
+pub struct SentTransaction { pub txid: String, pub preview: SendPreview }
+
+#[derive(Serialize)]
+pub struct NodeStatus {
+    pub reachable: bool,
+    pub chain: Option<String>,    // "test" / "regtest" / "main"
+    pub network_matches: bool,    // node chain == wallet network
+    pub blocks: Option<u32>,
+    pub best_block_hash: Option<String>,
+    pub verification_progress: Option<f64>,
+    pub synced: bool,             // heuristic: progress >= 0.9999
+    pub error: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct SyncReport { pub tip_height: u32, pub new_addresses: u32, pub utxos: u32 }
+```
+
+## Functions
+
+```rust
+// ---- lifecycle -------------------------------------------------------------
+impl Wallet {
+    /// Creates a new wallet file (fails with FileExists if present). Returns the
+    /// unlocked wallet and the 24-word seed. The seed is also stored encrypted in the file.
+    pub fn create(path: &Path, passphrase: &str, network: Network, rpc: RpcConfig)
+        -> Result<(Wallet, SeedPhrase), WalletError>;
+
+    /// Restores from 24 words (12/15/18/21 also accepted), then scans the node for
+    /// used addresses (gap limit 20 on both chains). Scanning needs the node; if it
+    /// is unreachable the wallet is still created and `sync()` can be called later.
+    pub fn restore(path: &Path, passphrase: &str, words: &str, network: Network, rpc: RpcConfig)
+        -> Result<Wallet, WalletError>;
+
+    /// Checks a mnemonic without creating anything (word list + checksum).
+    pub fn validate_seed_phrase(words: &str) -> Result<(), WalletError>;
+
+    /// Opens and decrypts. Wrong passphrase -> WrongPassphrase (no other detail).
+    pub fn open(path: &Path, passphrase: &str) -> Result<Wallet, WalletError>;
+
+    /// "Did you write it down?" check: true iff `words` equals this wallet's seed.
+    pub fn verify_seed(&self, words: &str) -> bool;
+
+    /// Re-reveals the seed (GUI should ask for the passphrase again first).
+    pub fn reveal_seed(&self, passphrase: &str) -> Result<SeedPhrase, WalletError>;
+
+    pub fn change_passphrase(&mut self, old: &str, new: &str) -> Result<(), WalletError>;
+
+    pub fn network(&self) -> Network;
+    pub fn path(&self) -> &Path;
+
+    // ---- settings / node -------------------------------------------------------
+    pub fn rpc_config(&self) -> &RpcConfig;
+    /// Validates (loopback only) and persists into the wallet file.
+    pub fn set_rpc_config(&mut self, rpc: RpcConfig) -> Result<(), WalletError>;
+    pub fn node_status(&self) -> NodeStatus;          // never errors; see .reachable/.error
+
+    // ---- addresses -------------------------------------------------------------
+    pub fn addresses(&self) -> Vec<AddressInfo>;
+    /// The first receive address with no history (does not advance).
+    pub fn receive_address(&mut self) -> Result<AddressInfo, WalletError>;
+    /// Always derives the next receive address and persists it.
+    pub fn new_receive_address(&mut self) -> Result<AddressInfo, WalletError>;
+    /// Imports a zecnero-keygen WIF key (compressed, network prefix checked).
+    /// Returns the address. The imported key is stored encrypted in the wallet file.
+    pub fn import_wif(&mut self, wif: &str, label: Option<String>) -> Result<AddressInfo, WalletError>;
+
+    // ---- chain data --------------------------------------------------------------
+    /// Refreshes UTXOs, discovers used addresses (gap limit), clears pending sends
+    /// that confirmed or expired. balance()/history() call it implicitly.
+    pub fn sync(&mut self) -> Result<SyncReport, WalletError>;
+    pub fn balance(&mut self) -> Result<Balance, WalletError>;
+    pub fn history(&mut self, limit: usize) -> Result<Vec<HistoryEntry>, WalletError>;
+
+    // ---- sending -----------------------------------------------------------------
+    /// Selects inputs and computes the ZIP-317 fee and change. Signs nothing.
+    pub fn preview_send(&mut self, to: &str, amount: Zatoshis) -> Result<SendPreview, WalletError>;
+    /// Everything spendable to `to`, minus the fee, no change output.
+    pub fn preview_sweep(&mut self, to: &str) -> Result<SendPreview, WalletError>;
+    /// Signs and broadcasts exactly the previewed transaction. Fails with
+    /// PreviewStale if any input was spent since, or the preview is > 10 min old.
+    pub fn confirm_send(&mut self, preview: &SendPreview) -> Result<SentTransaction, WalletError>;
+}
+
+pub fn format_zmr(z: Zatoshis) -> String;              // "1.23450000"
+pub fn parse_zmr(s: &str) -> Result<Zatoshis, WalletError>; // max 8 decimals
+pub fn default_wallet_path(network: Network) -> PathBuf;
+```
+
+## Errors
+
+```rust
+#[derive(thiserror::Error, Debug)]
+pub enum WalletError {
+    WrongPassphrase,
+    FileExists(PathBuf),
+    FileNotFound(PathBuf),
+    CorruptWalletFile(String),
+    UnsupportedWalletVersion(u32),
+    InvalidSeedPhrase(String),
+    InvalidKey(String),               // bad WIF / wrong network prefix
+    InvalidAddress(String),
+    ShieldedNotSupported(String),
+    WrongNetwork { expected: Network, found: String },
+    MainnetNotSupported,
+    InvalidAmount(String),
+    AmountBelowDust { amount: Zatoshis, dust: Zatoshis },
+    InsufficientFunds { needed: Zatoshis, spendable: Zatoshis },
+    FeeCapExceeded { fee: Zatoshis, cap: Zatoshis },
+    TooManyInputs { max: usize },     // sweep in several transactions
+    PreviewStale(String),
+    NodeUnreachable(String),
+    CookieUnreadable(String),
+    NodeNetworkMismatch { wallet: Network, node: String },
+    NonLoopbackRpc(String),
+    Rpc { code: i64, message: String },   // node rejected (e.g. sendrawtransaction)
+    Io(String),
+    Internal(String),
+}
+```
+
+## Safety properties the GUI can rely on
+
+- Change always goes to a fresh wallet change address (`m/44'/c'/0'/1/i`),
+  derived and persisted to disk **before** the transaction is broadcast.
+- Fee is ZIP-317 (`5000 * max(2, max(inputs, outputs))` zats for P2PKH) and is
+  hard-capped at 0.01 ZMR (`FEE_CAP`); a preview above the cap is refused.
+- Outputs below the node's dust threshold are refused; dust change is folded into
+  the fee and reported in `dust_added_to_fee`.
+- Transactions are v5 with consensus branch ID 0x01524D5A.
+- UTXOs spent by an unconfirmed send are locked locally until it confirms or
+  passes its expiry height (tip + 40).
+
+## Changelog
+
+- v1 (2026-09-24): initial.

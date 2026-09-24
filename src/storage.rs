@@ -1,0 +1,200 @@
+//! Encrypted wallet file: Argon2id (64 MiB, t=3, p=1) -> XChaCha20-Poly1305.
+//!
+//! On disk (JSON):
+//! `{"format":"zecnero-wallet","version":1,"network":"Testnet","kdf":{...},"nonce":b64,"ciphertext":b64}`.
+//! The header (everything but the ciphertext) is the AEAD associated data, so it cannot be
+//! altered without detection. Writes are atomic: temp file in the same directory, fsync,
+//! rename, fsync of the directory. A fresh salt and nonce are drawn for every write.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::error::{Result, WalletError};
+use crate::params::Network;
+
+pub const FORMAT: &str = "zecnero-wallet";
+pub const VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct KdfParams {
+    pub alg: String,
+    pub m_cost_kib: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+    pub salt: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct Header {
+    format: String,
+    version: u32,
+    network: Network,
+    kdf: KdfParams,
+    nonce: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FileRepr {
+    #[serde(flatten)]
+    header: Header,
+    ciphertext: String,
+}
+
+fn kdf_defaults() -> (u32, u32, u32) {
+    // Tests may lower the cost; production files always record what was used.
+    if cfg!(test) || std::env::var_os("ZECNERO_WALLET_TEST_FAST_KDF").is_some() {
+        (8 * 1024, 1, 1)
+    } else {
+        (64 * 1024, 3, 1)
+    }
+}
+
+fn derive_key(passphrase: &str, kdf: &KdfParams) -> Result<Zeroizing<[u8; 32]>> {
+    if kdf.alg != "argon2id" {
+        return Err(WalletError::CorruptWalletFile(format!("unknown kdf {}", kdf.alg)));
+    }
+    if kdf.m_cost_kib < 8 * 1024 || kdf.t_cost < 1 {
+        return Err(WalletError::CorruptWalletFile("kdf parameters too weak".into()));
+    }
+    let salt = B64
+        .decode(&kdf.salt)
+        .map_err(|_| WalletError::CorruptWalletFile("bad salt".into()))?;
+    let params = Params::new(kdf.m_cost_kib, kdf.t_cost, kdf.p_cost, Some(32))
+        .map_err(|e| WalletError::CorruptWalletFile(e.to_string()))?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(passphrase.as_bytes(), &salt, &mut key[..])
+        .map_err(|e| WalletError::Internal(e.to_string()))?;
+    Ok(key)
+}
+
+fn aad(h: &Header) -> Vec<u8> {
+    serde_json::to_vec(h).expect("header serializes")
+}
+
+/// Encrypts `plaintext` and atomically writes it to `path`.
+pub fn write_encrypted(path: &Path, network: Network, passphrase: &str, plaintext: &[u8]) -> Result<()> {
+    let mut rng = rand::rngs::OsRng;
+    let mut salt = [0u8; 16];
+    rng.fill_bytes(&mut salt);
+    let mut nonce = [0u8; 24];
+    rng.fill_bytes(&mut nonce);
+    let (m, t, p) = kdf_defaults();
+    let header = Header {
+        format: FORMAT.into(),
+        version: VERSION,
+        network,
+        kdf: KdfParams { alg: "argon2id".into(), m_cost_kib: m, t_cost: t, p_cost: p, salt: B64.encode(salt) },
+        nonce: B64.encode(nonce),
+    };
+    let key = derive_key(passphrase, &header.kdf)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&key[..]).expect("32-byte key");
+    let ct = cipher
+        .encrypt(XNonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad(&header) })
+        .map_err(|_| WalletError::Internal("encryption failed".into()))?;
+    let repr = FileRepr { header, ciphertext: B64.encode(ct) };
+    let bytes = serde_json::to_vec_pretty(&repr).map_err(|e| WalletError::Internal(e.to_string()))?;
+    atomic_write(path, &bytes)
+}
+
+/// Reads and decrypts. Returns the network recorded in the header and the plaintext.
+pub fn read_encrypted(path: &Path, passphrase: &str) -> Result<(Network, Zeroizing<Vec<u8>>)> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(WalletError::FileNotFound(path.to_path_buf()))
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let repr: FileRepr = serde_json::from_slice(&bytes)
+        .map_err(|e| WalletError::CorruptWalletFile(e.to_string()))?;
+    if repr.header.format != FORMAT {
+        return Err(WalletError::CorruptWalletFile("not a zecnero-wallet file".into()));
+    }
+    if repr.header.version != VERSION {
+        return Err(WalletError::UnsupportedWalletVersion(repr.header.version));
+    }
+    let nonce = B64
+        .decode(&repr.header.nonce)
+        .ok()
+        .filter(|n| n.len() == 24)
+        .ok_or_else(|| WalletError::CorruptWalletFile("bad nonce".into()))?;
+    let ct = B64
+        .decode(&repr.ciphertext)
+        .map_err(|_| WalletError::CorruptWalletFile("bad ciphertext".into()))?;
+    let key = derive_key(passphrase, &repr.header.kdf)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&key[..]).expect("32-byte key");
+    let pt = cipher
+        .decrypt(XNonce::from_slice(&nonce), Payload { msg: &ct, aad: &aad(&repr.header) })
+        .map_err(|_| WalletError::WrongPassphrase)?;
+    Ok((repr.header.network, Zeroizing::new(pt)))
+}
+
+fn tmp_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(format!(".tmp{}", std::process::id()));
+    path.with_file_name(name)
+}
+
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)?;
+        }
+    }
+    let tmp = tmp_path(path);
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_wrong_passphrase_and_tamper() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("w.wallet");
+        write_encrypted(&p, Network::Regtest, "pw", b"secret data").unwrap();
+        let (n, pt) = read_encrypted(&p, "pw").unwrap();
+        assert_eq!(n, Network::Regtest);
+        assert_eq!(&pt[..], b"secret data");
+        assert!(matches!(read_encrypted(&p, "nope"), Err(WalletError::WrongPassphrase)));
+        let raw = fs::read_to_string(&p).unwrap();
+        assert!(!raw.contains("secret"));
+        // Changing the header network must fail authentication.
+        fs::write(&p, raw.replace("\"Regtest\"", "\"Testnet\"")).unwrap();
+        assert!(matches!(read_encrypted(&p, "pw"), Err(WalletError::WrongPassphrase)));
+    }
+}
