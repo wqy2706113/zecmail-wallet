@@ -1,6 +1,6 @@
 # zecnero-wallet library API (for the Tauri command layer)
 
-Status: **v1, stable**. Changes after this version are listed in the changelog at
+Status: **v1.1, stable** (v1.1 only adds; nothing from v1 changed shape). Changes after this version are listed in the changelog at
 the bottom. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
 
 ## Ground rules
@@ -247,3 +247,16 @@ pub enum WalletError {
 ## Changelog
 
 - v1 (2026-09-24): initial.
+- v1.1 (2026-09-24), additive only:
+  - `Wallet::set_regtest_coinbase_spendable(&mut self, on: bool) -> Result<()>` (Regtest
+    only). Declares that the Regtest node runs with
+    `should_allow_unshielded_coinbase_spends = true`, so mature coinbase is `spendable`
+    instead of `coinbase_shield_only`. On Testnet it is always shield-only (consensus).
+  - `NodeStatus.chain` is `"test"` for both Testnet and Regtest (zecnerod reports that for
+    both). `network_matches` tells them apart by the Regtest genesis hash.
+  - Modules `zecnero_wallet::{keys, params, rpc, storage, tx}` are public for tests and
+    tooling; the GUI should only need the items above.
+  - Constants re-exported: `FEE_CAP` (1,000,000 zats), `COINBASE_MATURITY` (100),
+    `ZECNERO_BRANCH_ID` (0x01524D5A), `ZATS_PER_ZMR`.
+  - CLI env vars are `ZWALLET_PASSPHRASE`, `ZWALLET_SEED`, `ZWALLET_WIF` (not `ZECNERO_*`:
+    zecnerod parses every `ZECNERO_*` variable as node config and refuses to start).

@@ -1,1 +1,266 @@
-fn main(){}
+//! zecnero-wallet CLI: a transparent-only wallet for a local zecnerod.
+
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use zecnero_wallet::{
+    default_wallet_path, format_zmr, parse_zmr, Network, RpcConfig, SendPreview, Wallet, WalletError,
+};
+use zeroize::Zeroizing;
+
+#[derive(Parser)]
+#[command(name = "zecnero-wallet", version, about = "Transparent-only Zecnero wallet (talks to a local zecnerod)")]
+struct Cli {
+    /// testnet or regtest (mainnet is not supported yet).
+    #[arg(long, global = true, default_value = "testnet")]
+    network: String,
+    /// Wallet file (default: <data dir>/zecnero-wallet/<network>.wallet).
+    #[arg(long, global = true)]
+    wallet: Option<PathBuf>,
+    /// zecnerod RPC URL (loopback only). Saved into the wallet when given.
+    #[arg(long, global = true)]
+    rpc_url: Option<String>,
+    /// Path to zecnerod's .cookie file. Saved into the wallet when given.
+    #[arg(long, global = true)]
+    cookie: Option<PathBuf>,
+    /// Disable cookie auth (node has enable_cookie_auth = false).
+    #[arg(long, global = true)]
+    no_cookie: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create a new wallet and show its 24-word seed once.
+    New,
+    /// Restore a wallet from a seed phrase (read from the terminal or stdin).
+    Restore,
+    /// Import a WIF private key as printed by zecnero-keygen (read from the terminal or stdin).
+    Import {
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// List wallet addresses.
+    Addresses,
+    /// Show balance (spendable, immature coinbase, shield-only coinbase, pending).
+    Balance,
+    /// Show recent transactions.
+    History {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show a receive address (first unused). --new always derives a fresh one.
+    Receive {
+        #[arg(long)]
+        new: bool,
+    },
+    /// Send AMOUNT ZMR to ADDRESS (transparent only).
+    Send {
+        address: String,
+        /// Amount in ZMR, e.g. 1.5
+        amount: String,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Send all spendable funds to ADDRESS (no change).
+    Sweep {
+        address: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show the node's status.
+    Status,
+    /// Regtest only: declare that the node allows transparent coinbase spends.
+    #[command(hide = true)]
+    RegtestCoinbaseSpendable {
+        #[arg(action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new())]
+        on: bool,
+    },
+}
+
+fn read_secret(prompt: &str, env: &str) -> Result<Zeroizing<String>, WalletError> {
+    if let Ok(v) = std::env::var(env) {
+        return Ok(Zeroizing::new(v));
+    }
+    if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(prompt).map(Zeroizing::new).map_err(WalletError::from)
+    } else {
+        let mut s = String::new();
+        std::io::stdin().lock().read_line(&mut s)?;
+        Ok(Zeroizing::new(s.trim_end_matches(['\r', '\n']).to_string()))
+    }
+}
+
+fn passphrase(confirm: bool) -> Result<Zeroizing<String>, WalletError> {
+    let p = read_secret("Wallet passphrase: ", "ZWALLET_PASSPHRASE")?;
+    if confirm && std::env::var_os("ZWALLET_PASSPHRASE").is_none() {
+        let q = read_secret("Repeat passphrase: ", "__never__")?;
+        if *p != *q {
+            return Err(WalletError::Internal("passphrases do not match".into()));
+        }
+    }
+    if p.is_empty() {
+        return Err(WalletError::Internal("empty passphrase".into()));
+    }
+    Ok(p)
+}
+
+fn confirm(p: &SendPreview) -> Result<bool, WalletError> {
+    println!("  To:          {}", p.to);
+    println!("  Amount:      {} ZMR", format_zmr(p.amount));
+    println!("  Fee:         {} ZMR (ZIP-317{})", format_zmr(p.fee),
+        if p.dust_added_to_fee > 0 { format!(", includes {} zats dust change", p.dust_added_to_fee) } else { String::new() });
+    match &p.change_address {
+        Some(a) => println!("  Change:      {} ZMR -> {} (this wallet)", format_zmr(p.change), a),
+        None => println!("  Change:      none"),
+    }
+    println!("  Inputs:      {} ({} ZMR)", p.inputs, format_zmr(p.total_in));
+    println!("  Total spent: {} ZMR", format_zmr(p.amount + p.fee));
+    print!("Send? Type 'yes' to confirm: ");
+    std::io::stdout().flush()?;
+    let mut s = String::new();
+    std::io::stdin().lock().read_line(&mut s)?;
+    Ok(s.trim() == "yes")
+}
+
+fn run(cli: Cli) -> Result<(), WalletError> {
+    let network: Network = cli.network.parse()?;
+    let path = cli.wallet.clone().unwrap_or_else(|| default_wallet_path(network));
+    let mut rpc = RpcConfig::default_for(network);
+    let rpc_overridden = cli.rpc_url.is_some() || cli.cookie.is_some() || cli.no_cookie;
+    if let Some(u) = &cli.rpc_url {
+        rpc.url = u.clone();
+    }
+    if let Some(c) = &cli.cookie {
+        rpc.cookie_path = Some(c.clone());
+    }
+    if cli.no_cookie {
+        rpc.cookie_path = None;
+    }
+
+    match cli.cmd {
+        Cmd::New => {
+            let pw = passphrase(true)?;
+            let (w, seed) = Wallet::create(&path, &pw, network, rpc)?;
+            println!("Created {} wallet at {}", network, w.path().display());
+            println!("\nWrite down these 24 words. They are the only backup of this wallet:\n");
+            for (i, word) in seed.words().iter().enumerate() {
+                print!("{:>2}. {:<10}", i + 1, word);
+                if i % 6 == 5 {
+                    println!();
+                }
+            }
+            println!("\nFirst receive address: {}", w.addresses()[0].address);
+            return Ok(());
+        }
+        Cmd::Restore => {
+            let words = read_secret("Seed phrase (24 words): ", "ZWALLET_SEED")?;
+            Wallet::validate_seed_phrase(&words)?;
+            let pw = passphrase(true)?;
+            let mut w = Wallet::restore(&path, &pw, &words, network, rpc)?;
+            println!("Restored {} wallet at {}", network, w.path().display());
+            match w.sync() {
+                Ok(r) => println!("Synced to height {}: {} addresses, {} UTXOs", r.tip_height, w.addresses().len(), r.utxos),
+                Err(e) => println!("Not synced yet ({e}); run `balance` when the node is up."),
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let pw = passphrase(false)?;
+    let mut w = Wallet::open(&path, &pw)?;
+    if w.network() != network {
+        return Err(WalletError::WrongNetwork { expected: network, found: w.network().to_string() });
+    }
+    if rpc_overridden {
+        w.set_rpc_config(rpc)?;
+    }
+
+    match cli.cmd {
+        Cmd::New | Cmd::Restore => unreachable!(),
+        Cmd::Import { label } => {
+            let wif = read_secret("WIF private key: ", "ZWALLET_WIF")?;
+            let a = w.import_wif(&wif, label)?;
+            println!("Imported {}", a.address);
+            if let Ok(b) = w.balance() {
+                println!("Wallet balance now: {} ZMR spendable", format_zmr(b.spendable));
+            }
+        }
+        Cmd::Addresses => {
+            for a in w.addresses() {
+                println!("{}  {:<8} {}{}", a.address, format!("{:?}", a.kind), a.path.unwrap_or_default(),
+                    a.label.map(|l| format!("  [{l}]")).unwrap_or_default());
+            }
+        }
+        Cmd::Balance => {
+            let b = w.balance()?;
+            println!("Height:            {}", b.tip_height);
+            println!("Spendable:         {} ZMR", format_zmr(b.spendable));
+            println!("Immature coinbase: {} ZMR (needs {} confirmations)", format_zmr(b.immature), zecnero_wallet::COINBASE_MATURITY);
+            if b.coinbase_shield_only > 0 {
+                println!("Coinbase (shield-only): {} ZMR  -- consensus requires mature coinbase to be shielded; this transparent wallet cannot spend it", format_zmr(b.coinbase_shield_only));
+            }
+            println!("Pending change:    {} ZMR", format_zmr(b.pending_incoming));
+            println!("Total:             {} ZMR", format_zmr(b.total));
+        }
+        Cmd::History { limit } => {
+            for h in w.history(limit)? {
+                let sign = if h.net < 0 { "-" } else { "+" };
+                println!("{} {:>8} {}{} ZMR{}{}{}",
+                    h.txid,
+                    h.height.map(|x| x.to_string()).unwrap_or_else(|| "pending".into()),
+                    sign, format_zmr(h.net.unsigned_abs()),
+                    h.fee.map(|f| format!(" fee {}", format_zmr(f))).unwrap_or_default(),
+                    if h.is_coinbase { " coinbase" } else { "" },
+                    if h.counterparties.is_empty() { String::new() } else { format!(" to {}", h.counterparties.join(",")) });
+            }
+        }
+        Cmd::Receive { new } => {
+            let a = if new { w.new_receive_address()? } else { w.receive_address()? };
+            println!("{}", a.address);
+        }
+        Cmd::Send { address, amount, yes } => {
+            let z = parse_zmr(&amount)?;
+            let p = w.preview_send(&address, z)?;
+            if !yes && !confirm(&p)? {
+                println!("Cancelled.");
+                return Ok(());
+            }
+            let s = w.confirm_send(&p)?;
+            println!("Sent. txid {}", s.txid);
+        }
+        Cmd::Sweep { address, yes } => {
+            let p = w.preview_sweep(&address)?;
+            if !yes && !confirm(&p)? {
+                println!("Cancelled.");
+                return Ok(());
+            }
+            let s = w.confirm_send(&p)?;
+            println!("Sent. txid {}", s.txid);
+        }
+        Cmd::Status => {
+            let s = w.node_status();
+            println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
+        }
+        Cmd::RegtestCoinbaseSpendable { on } => {
+            w.set_regtest_coinbase_spendable(on)?;
+            println!("ok");
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

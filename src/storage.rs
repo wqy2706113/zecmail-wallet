@@ -51,7 +51,7 @@ struct FileRepr {
 
 fn kdf_defaults() -> (u32, u32, u32) {
     // Tests may lower the cost; production files always record what was used.
-    if cfg!(test) || std::env::var_os("ZECNERO_WALLET_TEST_FAST_KDF").is_some() {
+    if cfg!(test) || std::env::var_os("ZWALLET_TEST_FAST_KDF").is_some() {
         (8 * 1024, 1, 1)
     } else {
         (64 * 1024, 3, 1)

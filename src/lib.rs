@@ -65,3 +65,12 @@ mod tests {
         assert_eq!(format_zmr(625_000_001), "6.25000001");
     }
 }
+
+#[cfg(test)]
+mod send_check {
+    fn assert_send<T: Send>() {}
+    #[test]
+    fn wallet_is_send() {
+        assert_send::<crate::Wallet>();
+    }
+}

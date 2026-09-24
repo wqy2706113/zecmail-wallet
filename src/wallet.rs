@@ -491,6 +491,14 @@ impl Wallet {
         if chain != self.data.network.node_chain_name() {
             return Err(WalletError::NodeNetworkMismatch { wallet: self.data.network, node: chain });
         }
+        let genesis = rpc.call("getblockhash", serde_json::json!([0]))?;
+        let is_regtest = genesis.as_str() == Some(crate::params::REGTEST_GENESIS_HASH);
+        if is_regtest != (self.data.network == Network::Regtest) {
+            return Err(WalletError::NodeNetworkMismatch {
+                wallet: self.data.network,
+                node: if is_regtest { "Regtest".into() } else { format!("test (genesis {})", genesis) },
+            });
+        }
         // The node must be signing-compatible with us: next block's branch id is Zecnero's.
         if let Some(next) = info.pointer("/consensus/nextblock").and_then(Value::as_str) {
             if u32::from_str_radix(next, 16).ok() != Some(crate::params::ZECNERO_BRANCH_ID) {
@@ -870,7 +878,12 @@ pub fn node_status(rpc_cfg: &RpcConfig, network: Network) -> NodeStatus {
         Ok(info) => {
             s.reachable = true;
             s.chain = info.get("chain").and_then(Value::as_str).map(str::to_string);
-            s.network_matches = s.chain.as_deref() == Some(network.node_chain_name());
+            let is_regtest = rpc
+                .call("getblockhash", serde_json::json!([0]))
+                .ok()
+                .is_some_and(|g| g.as_str() == Some(crate::params::REGTEST_GENESIS_HASH));
+            s.network_matches = s.chain.as_deref() == Some(network.node_chain_name())
+                && is_regtest == (network == Network::Regtest);
             s.blocks = info.get("blocks").and_then(Value::as_u64).map(|b| b as u32);
             s.best_block_hash = info.get("bestblockhash").and_then(Value::as_str).map(str::to_string);
             s.verification_progress = info.get("verificationprogress").and_then(Value::as_f64);

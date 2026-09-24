@@ -24,6 +24,10 @@ use crate::error::WalletError;
 pub const ZECNERO_BRANCH_ID: u32 = 0x0152_4D5A;
 /// Coinbase maturity (spec §5.3 CoinbaseMaturity; zebra-chain `MIN_TRANSPARENT_COINBASE_MATURITY`).
 pub const COINBASE_MATURITY: u32 = 100;
+/// Hash of zecnerod's built-in Regtest genesis block (observed from `zecnerod` 6.3.0 Regtest,
+/// `getblockchaininfo.bestblockhash` at height 0).
+pub const REGTEST_GENESIS_HASH: &str = "5bf29538fd9818a7968137dff4473f053a7220eef1c66ccdb20210be7db179cb";
+
 /// Blocks after which an unmined transaction expires.
 pub const EXPIRY_DELTA: u32 = 40;
 
@@ -55,12 +59,11 @@ impl std::str::FromStr for Network {
 }
 
 impl Network {
-    /// The `chain` field zecnerod reports in `getblockchaininfo`.
+    /// The `chain` field zecnerod reports in `getblockchaininfo`. zecnerod reports "test" for
+    /// both Testnet and Regtest (zebra-chain `NetworkKind::bip70_network_name`), so the two are
+    /// told apart by the genesis hash, see [`REGTEST_GENESIS_HASH`].
     pub fn node_chain_name(&self) -> &'static str {
-        match self {
-            Network::Testnet => "test",
-            Network::Regtest => "regtest",
-        }
+        "test"
     }
 
     pub fn default_rpc_port(&self) -> u16 {
