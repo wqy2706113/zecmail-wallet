@@ -218,6 +218,9 @@ pub struct ScanPoint {
 pub struct SaplingState {
     pub birthday: u32,
     pub next_diversifier: u128,
+    /// Diversifier index of the most recently handed-out address (None: the default one).
+    #[serde(default)]
+    pub current_diversifier: Option<u128>,
     /// None until the first scan.
     pub tip: Option<ScanPoint>,
     /// States after the previous blocks, newest last, at most REORG_DEPTH + 1.
@@ -226,7 +229,7 @@ pub struct SaplingState {
 
 impl SaplingState {
     pub fn new(birthday: u32) -> SaplingState {
-        SaplingState { birthday: birthday.max(1), next_diversifier: 0, tip: None, history: VecDeque::new() }
+        SaplingState { birthday: birthday.max(1), next_diversifier: 0, current_diversifier: None, tip: None, history: VecDeque::new() }
     }
 
     pub fn notes(&self) -> &[NoteRec] {

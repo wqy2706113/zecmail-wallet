@@ -323,3 +323,7 @@ pub enum WalletError {
   - `Wallet::scan_progress(&self) -> Arc<ScanProgress>` (`scanned`/`target` AtomicU32
     heights). Take the handle before a long `sync`/`rescan`/`balance` and poll it from
     another thread.
+- v2.2.1 (2026-09-24), fix: `sapling_address()` returns the most recently generated address
+  (the default one until `new_sapling_address()` is first called). This is persisted, so it
+  survives reopen and rescan. `new_sapling_address()` always returns an address different
+  from all earlier ones.

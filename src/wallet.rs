@@ -713,16 +713,24 @@ impl Wallet {
     /// out by `new_sapling_address`). v2.1.
     pub fn sapling_address(&self) -> Result<AddressInfo> {
         let st = self.data.sapling.as_ref().ok_or_else(|| WalletError::Internal("no sapling state".into()))?;
-        let j = st.next_diversifier.saturating_sub(1);
-        let (j, a) = self.sapling_keys.address_from(j)?;
+        let (j, a) = match st.current_diversifier {
+            Some(j) => self.sapling_keys.address_from(j)?,
+            None => self.sapling_keys.address_from(0)?,
+        };
         Ok(self.sapling_info(j, &a))
     }
 
     /// A fresh diversified Sapling address (all are scanned by the same key). v2.1.
     pub fn new_sapling_address(&mut self) -> Result<AddressInfo> {
         let st = self.data.sapling.as_mut().ok_or_else(|| WalletError::Internal("no sapling state".into()))?;
-        let (j, a) = self.sapling_keys.address_from(st.next_diversifier)?;
+        // Strictly after the current address (the default one counts as current).
+        let current = match st.current_diversifier {
+            Some(j) => j,
+            None => self.sapling_keys.address_from(0)?.0,
+        };
+        let (j, a) = self.sapling_keys.address_from(current.max(st.next_diversifier.saturating_sub(1)) + 1)?;
         st.next_diversifier = j + 1;
+        st.current_diversifier = Some(j);
         self.save()?;
         Ok(self.sapling_info(j, &a))
     }
@@ -753,8 +761,10 @@ impl Wallet {
         let st = self.data.sapling.as_mut().ok_or_else(|| WalletError::Internal("no sapling state".into()))?;
         let b = birthday.unwrap_or(st.birthday).max(1);
         let next = st.next_diversifier;
+        let cur = st.current_diversifier;
         *st = crate::sapling::SaplingState::new(b);
         st.next_diversifier = next;
+        st.current_diversifier = cur;
         self.save()?;
         self.sync()
     }
@@ -1461,6 +1471,28 @@ mod tests {
             let w = Wallet::open(&p, "pw").unwrap();
             assert!(!w.transparent_coinbase_spendable(), "{net}: opt-in must not persist");
         }
+    }
+
+    #[test]
+    fn sapling_address_is_the_latest_generated_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("z.wallet");
+        let mut rpc = RpcConfig::default_for(Network::Testnet);
+        rpc.url = "http://127.0.0.1:1".into();
+        let (mut w, _) = Wallet::create(&p, "pw", Network::Testnet, rpc).unwrap();
+        let d = w.sapling_address().unwrap().address;
+        assert_eq!(w.sapling_address().unwrap().address, d, "stable before any new one");
+        let mut seen = vec![d.clone()];
+        for _ in 0..3 {
+            let n = w.new_sapling_address().unwrap();
+            assert!(!seen.contains(&n.address), "new address must be new");
+            assert_eq!(w.sapling_address().unwrap().address, n.address, "current = latest");
+            seen.push(n.address);
+        }
+        let last = seen.last().unwrap().clone();
+        drop(w);
+        let w = Wallet::open(&p, "pw").unwrap();
+        assert_eq!(w.sapling_address().unwrap().address, last, "persisted across reopen");
     }
 
     #[test]
