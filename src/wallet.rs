@@ -242,6 +242,7 @@ pub fn default_wallet_path(network: Network) -> PathBuf {
     base.join("zecnero-wallet").join(match network {
         Network::Testnet => "testnet.wallet",
         Network::Regtest => "regtest.wallet",
+        Network::Mainnet => "mainnet.wallet",
     })
 }
 
@@ -470,6 +471,11 @@ impl Wallet {
     /// `should_allow_unshielded_coinbase_spends = true` accept it. There is no Mainnet
     /// wallet yet; when there is, this must return an error there. (API v2.)
     pub fn set_allow_unshielded_coinbase(&mut self, on: bool) -> Result<()> {
+        if on && self.data.network == Network::Mainnet {
+            return Err(WalletError::Internal(
+                "Mainnet consensus requires mined coins to be shielded first; the unshielded-coinbase exception is Testnet/Regtest only".into(),
+            ));
+        }
         self.allow_unshielded_coinbase = on;
         Ok(())
     }
@@ -741,8 +747,7 @@ impl Wallet {
             kind: AddressKind::Sapling,
             index: u32::try_from(j).ok(),
             path: Some(format!("m_Sapling/32'/{}'/0' d{}", {
-                use zcash_protocol::consensus::NetworkConstants;
-                self.data.network.params().coin_type()
+                self.data.network.coin_type()
             }, j)),
             label: None,
         }
@@ -1510,6 +1515,22 @@ mod tests {
         drop(w);
         let w = Wallet::open(&p, "pw").unwrap();
         assert_eq!(w.sapling_address().unwrap().address, last, "persisted across reopen");
+    }
+
+    #[test]
+    fn mainnet_wallet_uses_8733_and_refuses_unshielded_coinbase() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rpc = RpcConfig::default_for(Network::Mainnet);
+        assert_eq!(rpc.url, "http://127.0.0.1:8732");
+        rpc.url = "http://127.0.0.1:1".into();
+        let (mut w, _) = Wallet::create(&dir.path().join("m.wallet"), "pw", Network::Mainnet, rpc).unwrap();
+        let a = &w.addresses()[0];
+        assert!(a.address.starts_with("N1"), "{}", a.address);
+        assert_eq!(a.path.as_deref(), Some("m/44'/8733'/0'/0/0"));
+        assert!(w.sapling_address().unwrap().address.starts_with("ns1"));
+        assert!(w.set_allow_unshielded_coinbase(true).is_err());
+        assert!(!w.transparent_coinbase_spendable());
+        assert_eq!("mainnet".parse::<Network>().unwrap(), Network::Mainnet);
     }
 
     #[test]

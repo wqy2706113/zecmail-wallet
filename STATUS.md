@@ -67,13 +67,24 @@
 - Built with RUSTFLAGS remap ($HOME=/build first) and -ffile-prefix-map;
   check-no-build-paths.sh: "no build paths found". See SHA256SUMS there.
 
-### SLIP-44 proposal (not applied; Mainnet stays refused)
-Propose **8733** (Zecnero's P2P port, easy to remember). Checked 2026-09-24 against the
-SLIP-44 registry (slip-0044.md, 1521 lines): 8733 is unassigned. Its neighbours 8732 (BLN)
-and 8738 (ALPH) are taken. No existing entry uses the symbol ZMR or the name Zecnero. If
-you confirm, register it upstream with a SLIP-44 PR and change
-`vendor/zcash_protocol/src/constants/mainnet.rs COIN_TYPE` in zecnerod. Only then enable
-Mainnet in the wallet.
+### SLIP-44: 8733 CONFIRMED (2026-09-24) and applied in the wallet
+- `params::MAINNET_COIN_TYPE = 8733` (hardened 0x8000221D). BIP-44 `m/44'/8733'/0'/c/i`,
+  ZIP-32 Sapling `m_Sapling/32'/8733'/0'`. Testnet and Regtest stay at 1.
+- Test vector (independent pure-Python BIP-39/32/44, which also reproduces the Bitcoin
+  testnet vector for coin 1): "abandon x11 about", m/44'/8733'/0'/0/0 ->
+  N172JtzDXQpTWVg36MwgwznTcBEB5TRnAc1.
+- The wallet no longer refuses Mainnet. The unshielded-coinbase opt-in is refused on Mainnet.
+- **Still blocking Mainnet use** (zecnerod side, not the wallet):
+  1. The Mainnet genesis is not set: `main-checkpoints.txt` height 0 is `ffff…`
+     (`UNDECIDED_GENESIS_HASH`, `checkpoint/list.rs:29 TODO(zecnero): decide genesis`), so
+     no Mainnet node can run yet.
+  2. The Mainnet founder script is undecided (`testnet.rs:1351 TODO(zecnero)`).
+  3. zecnerod's vendored `constants/mainnet.rs COIN_TYPE` is still 133. The node does not use
+     it and the wallet overrides it, but it should be set to 8733 for consistency
+     (Agent 1). The SLIP-44 registration PR upstream is not filed yet.
+  4. No end-to-end run on Mainnet is possible until 1-2 are done. The Mainnet paths are
+     covered by unit tests only.
+- The 0.2.0 packages do NOT include this. It ships in the next release.
 
 ### Tests (exact commands)
 ```

@@ -55,7 +55,7 @@ pub struct SaplingKeys {
 impl SaplingKeys {
     /// ZIP-32 `m_Sapling/32'/coin_type'/0'`.
     pub fn from_seed(network: Network, seed: &[u8]) -> SaplingKeys {
-        let coin = network.params().coin_type();
+        let coin = network.coin_type();
         let master = ExtendedSpendingKey::master(seed);
         let xsk = ExtendedSpendingKey::from_path(
             &master,
@@ -553,6 +553,24 @@ mod tests {
         assert_eq!(decode_address(Network::Regtest, &s), None);
         let r = encode_address(Network::Regtest, &a);
         assert!(r.starts_with("nregtestsapling1"), "{r}");
+    }
+
+    #[test]
+    fn mainnet_sapling_uses_coin_type_8733() {
+        let seed = [7u8; 64];
+        let k = SaplingKeys::from_seed(Network::Mainnet, &seed);
+        let manual = ExtendedSpendingKey::from_path(
+            &ExtendedSpendingKey::master(&seed),
+            &[ChildIndex::hardened(32), ChildIndex::hardened(8733), ChildIndex::hardened(0)],
+        );
+        assert_eq!(k.xsk.to_bytes(), manual.to_bytes());
+        let t = SaplingKeys::from_seed(Network::Testnet, &seed);
+        assert_ne!(k.xsk.to_bytes(), t.xsk.to_bytes());
+        let (_, a) = k.address_from(0).unwrap();
+        let s = encode_address(Network::Mainnet, &a);
+        assert!(s.starts_with("ns1"), "{s}");
+        assert_eq!(decode_address(Network::Mainnet, &s), Some(a));
+        assert_eq!(decode_address(Network::Testnet, &s), None);
     }
 
     #[test]

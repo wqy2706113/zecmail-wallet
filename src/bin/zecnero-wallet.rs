@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 #[derive(Parser)]
 #[command(name = "zecnero-wallet", version, about = "Transparent-only Zecnero wallet (talks to a local zecnerod)")]
 struct Cli {
-    /// testnet or regtest (mainnet is not supported yet).
+    /// testnet, regtest or mainnet.
     #[arg(long, global = true, default_value = "testnet")]
     network: String,
     /// Wallet file (default: <data dir>/zecnero-wallet/<network>.wallet).

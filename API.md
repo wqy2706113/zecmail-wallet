@@ -331,3 +331,10 @@ pub enum WalletError {
   now includes the Sapling recipient, recovered with the wallet's outgoing viewing key.
   Before this it was empty after confirmation, so the GUI showed "Moved between your
   addresses". It is found in the live rerun.
+- v2.3 (2026-09-24), additive: **Mainnet.** `Network::Mainnet` (serialized `"Mainnet"`), coin
+  type **8733** (SLIP-44, confirmed; hardened 0x8000221D). Paths are `m/44'/8733'/0'/c/i` and
+  Sapling `m_Sapling/32'/8733'/0'`. Addresses are N1/N3 and `ns1…`. Default RPC is
+  127.0.0.1:8732, and the node must report chain `"main"`. `set_allow_unshielded_coinbase(true)`
+  returns an error on Mainnet. Testnet and Regtest keep coin type 1, and their derived
+  addresses are unchanged. New `Network::coin_type()` and `params::MAINNET_COIN_TYPE`.
+  `parse_zmr`, `"mainnet".parse::<Network>()` and the CLI `--network mainnet` are accepted.

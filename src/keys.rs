@@ -66,9 +66,18 @@ pub enum Chain {
 
 /// Derives the secret key at `m/44'/coin'/0'/chain/index`.
 pub fn derive_secret(network: Network, seed: &[u8], chain: Chain, index: u32) -> Result<SecretKey> {
-    let params = network.params();
-    let acct = AccountPrivKey::from_seed(&params, seed, zip32::AccountId::ZERO)
-        .map_err(|e| WalletError::Internal(format!("bip32: {e}")))?;
+    // m/44'/coin'/0' with the wallet's coin type (Mainnet 8733), not the vendored constant.
+    use bip32::{ChildNumber, ExtendedPrivateKey};
+    let e = |x: bip32::Error| WalletError::Internal(format!("bip32: {x}"));
+    let xprv = ExtendedPrivateKey::<secp256k1::SecretKey>::new(seed)
+        .map_err(e)?
+        .derive_child(ChildNumber::new(44, true).map_err(e)?)
+        .map_err(e)?
+        .derive_child(ChildNumber::new(network.coin_type(), true).map_err(e)?)
+        .map_err(e)?
+        .derive_child(ChildNumber::new(0, true).map_err(e)?)
+        .map_err(e)?;
+    let acct = AccountPrivKey::from_extended_privkey(xprv);
     let idx = NonHardenedChildIndex::from_index(index)
         .ok_or_else(|| WalletError::Internal("address index out of range".into()))?;
     let scope = match chain {
@@ -80,7 +89,7 @@ pub fn derive_secret(network: Network, seed: &[u8], chain: Chain, index: u32) ->
 }
 
 pub fn derivation_path(network: Network, chain: Chain, index: u32) -> String {
-    format!("m/44'/{}'/0'/{}/{}", network.params().coin_type(), chain as u32, index)
+    format!("m/44'/{}'/0'/{}/{}", network.coin_type(), chain as u32, index)
 }
 
 pub fn pubkey_of(sk: &SecretKey) -> PublicKey {
@@ -136,12 +145,12 @@ pub fn parse_destination(network: Network, addr: &str) -> Result<Destination> {
             if prefix == p.b58_script_address_prefix() {
                 return Ok(Destination::P2sh(hash));
             }
-            // Zecnero Mainnet transparent prefixes (spec §5.11).
-            if prefix == [0x0B, 0xD3] || prefix == [0x0B, 0xD8] {
-                return Err(WalletError::WrongNetwork {
-                    expected: network,
-                    found: "Mainnet".into(),
-                });
+            // Another Zecnero network's transparent prefixes (spec §5.11).
+            for other in [Network::Mainnet, Network::Testnet] {
+                let q = other.params();
+                if other != network && (prefix == q.b58_pubkey_address_prefix() || prefix == q.b58_script_address_prefix()) {
+                    return Err(WalletError::WrongNetwork { expected: network, found: other.to_string() });
+                }
             }
         }
         return Err(WalletError::InvalidAddress(format!(
@@ -176,7 +185,11 @@ pub fn parse_wif(network: Network, wif: &str) -> Result<SecretKey> {
         }
         let want = network.params().b58_secret_key_prefix();
         if bytes[0] != want[0] {
-            let found = if bytes[0] == 0x80 { "Mainnet" } else { "an unknown network" };
+            let found = match bytes[0] {
+                0x80 => "Mainnet",
+                0xEF => "Testnet",
+                _ => "an unknown network",
+            };
             return Err(WalletError::WrongNetwork { expected: network, found: found.into() });
         }
         SecretKey::from_slice(&bytes[1..33])
@@ -238,6 +251,34 @@ mod tests {
         // key, so the same HASH160 under Zecnero's "nm" prefix.
         let btc = bs58::decode("mkpZhYtJu2r87Js3pDiWJDmPte2NRZ8bJV").with_check(None).into_vec().unwrap();
         assert_eq!(&btc[1..], &hash160(&pubkey_of(&a))[..]);
+    }
+
+    /// Mainnet coin type 8733 (confirmed 2026-09-24). The expected address was computed by an
+    /// independent pure-Python BIP-39/32/44 implementation (secp256k1, HMAC-SHA512,
+    /// SHA-256, RIPEMD-160), which also reproduces the published Bitcoin testnet vector
+    /// mkpZhYtJu2r87Js3pDiWJDmPte2NRZ8bJV for coin type 1.
+    #[test]
+    fn mainnet_coin_type_8733_vector() {
+        let p = SeedPhrase::parse("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about").unwrap();
+        let seed = p.to_seed();
+        assert_eq!(Network::Mainnet.coin_type(), 8733);
+        assert_eq!(bip32::ChildNumber::new(8733, true).unwrap().0, 0x8000_221D);
+        assert_eq!(derivation_path(Network::Mainnet, Chain::External, 0), "m/44'/8733'/0'/0/0");
+        let m = derive_secret(Network::Mainnet, &seed[..], Chain::External, 0).unwrap();
+        assert_eq!(address_of(Network::Mainnet, &m), "N172JtzDXQpTWVg36MwgwznTcBEB5TRnAc1");
+        // Testnet unchanged: coin type 1.
+        assert_eq!(Network::Testnet.coin_type(), 1);
+        assert_eq!(derivation_path(Network::Testnet, Chain::External, 0), "m/44'/1'/0'/0/0");
+        let t = derive_secret(Network::Testnet, &seed[..], Chain::External, 0).unwrap();
+        assert_eq!(address_of(Network::Testnet, &t), "nmBfD2jsfHwt5fA2qXukK1KtETwqcqeLxLS");
+        assert_ne!(hash160(&pubkey_of(&m)), hash160(&pubkey_of(&t)));
+        // Mainnet destinations: N1 accepted, Testnet refused as WrongNetwork, and vice versa.
+        assert!(parse_destination(Network::Mainnet, "N172JtzDXQpTWVg36MwgwznTcBEB5TRnAc1").is_ok());
+        assert!(matches!(parse_destination(Network::Mainnet, "nmBfD2jsfHwt5fA2qXukK1KtETwqcqeLxLS"), Err(WalletError::WrongNetwork { .. })));
+        assert!(matches!(parse_destination(Network::Testnet, "N172JtzDXQpTWVg36MwgwznTcBEB5TRnAc1"), Err(WalletError::WrongNetwork { .. })));
+        // WIF: keygen's Mainnet vector for secret 1.
+        let k = parse_wif(Network::Mainnet, "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn").unwrap();
+        assert_eq!(address_of(Network::Mainnet, &k), "N1Bm72r9hZ9WvgLEDJiM3gPKNH4Ku4n3BGR");
     }
 
     #[test]

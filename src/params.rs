@@ -22,6 +22,9 @@ use crate::error::WalletError;
 
 /// Zecnero's consensus branch identifier, the bytes "ZMR\x01".
 pub const ZECNERO_BRANCH_ID: u32 = 0x0152_4D5A;
+/// SLIP-44 coin type for Zecnero Mainnet (hardened: 0x8000221D).
+pub const MAINNET_COIN_TYPE: u32 = 8733;
+
 /// Coinbase maturity (spec §5.3 CoinbaseMaturity; zebra-chain `MIN_TRANSPARENT_COINBASE_MATURITY`).
 pub const COINBASE_MATURITY: u32 = 100;
 /// Hash of zecnerod's built-in Regtest genesis block (observed from `zecnerod` 6.3.0 Regtest,
@@ -35,6 +38,8 @@ pub const EXPIRY_DELTA: u32 = 40;
 pub enum Network {
     Testnet,
     Regtest,
+    /// Zecnero Mainnet (API v2.3). Coin type 8733.
+    Mainnet,
 }
 
 impl std::fmt::Display for Network {
@@ -42,6 +47,7 @@ impl std::fmt::Display for Network {
         f.write_str(match self {
             Network::Testnet => "Testnet",
             Network::Regtest => "Regtest",
+            Network::Mainnet => "Mainnet",
         })
     }
 }
@@ -52,7 +58,7 @@ impl std::str::FromStr for Network {
         match s.to_ascii_lowercase().as_str() {
             "testnet" | "test" => Ok(Network::Testnet),
             "regtest" => Ok(Network::Regtest),
-            "mainnet" | "main" => Err(WalletError::MainnetNotSupported),
+            "mainnet" | "main" => Ok(Network::Mainnet),
             other => Err(WalletError::Internal(format!("unknown network {other}"))),
         }
     }
@@ -63,7 +69,22 @@ impl Network {
     /// both Testnet and Regtest (zebra-chain `NetworkKind::bip70_network_name`), so the two are
     /// told apart by the genesis hash, see [`REGTEST_GENESIS_HASH`].
     pub fn node_chain_name(&self) -> &'static str {
-        "test"
+        match self {
+            Network::Mainnet => "main",
+            _ => "test",
+        }
+    }
+
+    /// BIP-44 / ZIP-32 coin type. Mainnet: 8733, confirmed by Cole on 2026-09-24 and checked
+    /// as unassigned in SLIP-44. The wallet sets it here instead of reading zecnerod's vendored
+    /// `constants/mainnet.rs` `COIN_TYPE`, which still holds Zcash's 133 as a node-side
+    /// placeholder that the node never uses. Testnet and Regtest: 1, read from the vendored
+    /// constants and checked in `check_linked_constants`.
+    pub fn coin_type(&self) -> u32 {
+        match self {
+            Network::Mainnet => MAINNET_COIN_TYPE,
+            Network::Testnet | Network::Regtest => self.params().coin_type(),
+        }
     }
 
     pub fn default_rpc_port(&self) -> u16 {
@@ -71,6 +92,7 @@ impl Network {
             Network::Testnet => 18732,
             // zecnerod's Regtest has no fixed RPC port; tests pass one explicitly.
             Network::Regtest => 18232,
+            Network::Mainnet => 8732,
         }
     }
 
@@ -88,6 +110,7 @@ impl Parameters for ZecneroParams {
         match self.0 {
             Network::Testnet => NetworkType::Test,
             Network::Regtest => NetworkType::Regtest,
+            Network::Mainnet => NetworkType::Main,
         }
     }
 
@@ -118,6 +141,9 @@ pub fn check_linked_constants() -> Result<(), WalletError> {
         || t.b58_pubkey_address_prefix() != [0x19, 0xC4]
         || t.b58_script_address_prefix() != [0x19, 0x59]
         || t.coin_type() != 1
+        || ZecneroParams(Network::Mainnet).b58_pubkey_address_prefix() != [0x0B, 0xD3]
+        || ZecneroParams(Network::Mainnet).b58_script_address_prefix() != [0x0B, 0xD8]
+        || BranchId::for_height(&ZecneroParams(Network::Mainnet), BlockHeight::from_u32(1)) != BranchId::Nu6
         || BranchId::for_height(&t, BlockHeight::from_u32(1)) != BranchId::Nu6
     {
         return Err(WalletError::Internal(format!(
