@@ -85,6 +85,9 @@ enum Cmd {
     /// Send all spendable funds to ADDRESS (no change).
     Sweep {
         address: String,
+        /// Only sweep the coins of this wallet address (e.g. an imported key).
+        #[arg(long)]
+        from: Option<String>,
         #[arg(long)]
         yes: bool,
     },
@@ -98,6 +101,9 @@ enum Cmd {
     /// Shield mined (mature coinbase) and other transparent coins into this wallet's
     /// Sapling address. Needed before mined coins can be spent (Mainnet rule).
     Shield {
+        /// Only shield the coins of this wallet address (e.g. an imported key).
+        #[arg(long)]
+        from: Option<String>,
         #[arg(long)]
         yes: bool,
     },
@@ -280,8 +286,11 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             let s = w.confirm_send(&p)?;
             println!("Sent. txid {}", s.txid);
         }
-        Cmd::Sweep { address, yes } => {
-            let p = w.preview_sweep(&address)?;
+        Cmd::Sweep { address, from, yes } => {
+            let p = match from {
+                Some(f) => w.preview_sweep_from(&f, &address)?,
+                None => w.preview_sweep(&address)?,
+            };
             if !yes && !confirm(&p)? {
                 println!("Cancelled.");
                 return Ok(());
@@ -293,8 +302,11 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             let a = if new { w.new_sapling_address()? } else { w.sapling_address()? };
             println!("{}", a.address);
         }
-        Cmd::Shield { yes } => {
-            let p = w.preview_shield()?;
+        Cmd::Shield { from, yes } => {
+            let p = match from {
+                Some(f) => w.preview_shield_from(&f)?,
+                None => w.preview_shield()?,
+            };
             if !yes && !confirm(&p)? {
                 println!("Cancelled.");
                 return Ok(());
