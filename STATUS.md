@@ -1,5 +1,30 @@
 # zecnero-wallet status
 
+## Phase 2 (Mainnet-equivalent wallet), estimate 2026-09-24
+| # | Item | Estimate | State |
+|---|------|----------|-------|
+| 1 | Live proof, current release build | ~1.5 h once unblocked | BLOCKED: miner WIF is not in ~/.config/zecnero/ (only zecnerod.toml, zecnero-bridge.toml). Coinbase at height 1 matures at tip 100; tip was 63 (~45 min at 75 s) |
+| 2 | Mainnet coinbase rule by default; opt-in flag; drop genesis detection | 2 h | not started |
+| 3 | Sapling: addresses, scan, witnesses, send, shield, memos, params | 3-4 days | activation checked (below); params decision pending |
+| 4 | GUI parity (WIF sweep, Shield, split balance, birthday restore, rescan) | 1-1.5 days | after 3 |
+| 5 | SLIP-44 proposal, shielded ZIP-317, reorg to 20, maturity | 0.5-1 day | not started |
+| 6 | E2E Regtest + throwaway Testnet with Mainnet rule, then live rerun | 1 day | after 3 |
+| 7 | Packaging, path check, SHA256SUMS | 2 h | last |
+Total: about 6-8 working days. Item 3 is the long pole and the main risk (note witnesses and spend proofs).
+
+Sapling activation (item 3 precondition), zecnerod 33e177fd7:
+- `zebra-chain/src/parameters/constants.rs:82` Testnet NU6 = Height(1); `:90` Mainnet NU6 = Height(1).
+- `zebra-chain/src/parameters/network_upgrade.rs:104-127`: the activation lists hold only
+  (0, Genesis) and (NU6, Nu6); `:335-345` `activation_height` falls forward, so Sapling
+  (and Overwinter..NU5) activate at NU6's height 1.
+- `zebra-chain/src/parameters/network/testnet.rs:417-444` `for_regtest`: overwinter defaults
+  to 1, and sapling..nu6 default to it.
+- Live Testnet node `getblockchaininfo.upgrades`: Sapling activationheight 1 (as all others).
+Sapling params proposal: fetch sapling-spend.params and sapling-output.params (~51 MB), verified
+against the BLAKE2b-512 hashes pinned in zcash_proofs 0.30 (`src/lib.rs:50-51`); reuse
+~/.zcash-params if present and valid. Awaiting confirmation (download source: download.z.cash, or a
+downloads.zecnero.org mirror, or bundled in the GUI zip).
+
 ## Estimate
 Given at start (2026-09-24): ~5 h agent time. Actual: done in one session, same day.
 
