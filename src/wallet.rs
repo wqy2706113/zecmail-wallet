@@ -946,6 +946,23 @@ impl Wallet {
             if spent == 0 && z_spent == 0 {
                 counterparties.clear();
             }
+            // Shielded recipients of our own sends: recover them with our external OVK.
+            if z_spent > 0 || spent > 0 {
+                if let Some(raw) = t.get("hex").and_then(Value::as_str).and_then(|h| hex::decode(h).ok()) {
+                    if let Ok(tx) = zcash_primitives::transaction::Transaction::read(&raw[..], zcash_protocol::consensus::BranchId::Nu6) {
+                        let ovk = self.sapling_keys.ovk(zip32::Scope::External);
+                        for (addr, v, _) in crate::sapling::recover_outputs(&tx, &ovk).into_iter().flatten() {
+                            if v == 0 || self.sapling_keys.dfvk.decrypt_diversifier(&addr).is_some() {
+                                continue;
+                            }
+                            let enc = crate::sapling::encode_address(self.data.network, &addr);
+                            if !counterparties.contains(&enc) {
+                                counterparties.push(enc);
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(p) = self.data.pending.iter().find(|p| p.txid == id) {
                 if spent + z_spent > 0 && !p.to.is_empty() && !counterparties.contains(&p.to) && !ours.contains(&p.to) {
                     counterparties.push(p.to.clone());

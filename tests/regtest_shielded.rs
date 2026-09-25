@@ -84,6 +84,7 @@ fn regtest_mainnet_rule_shield_and_shielded_sends() {
     let e = hm.iter().find(|h| h.txid == t1.txid).unwrap();
     assert_eq!(e.net, -((amt + 10_000) as i64));
     assert_eq!(e.fee, Some(10_000));
+    assert_eq!(e.counterparties, vec![a_z.clone()], "shielded recipient recovered with the OVK");
 
     // z -> t.
     let amt2 = parse_zmr("0.5").unwrap();

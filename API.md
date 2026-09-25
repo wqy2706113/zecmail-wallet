@@ -327,3 +327,7 @@ pub enum WalletError {
   (the default one until `new_sapling_address()` is first called). This is persisted, so it
   survives reopen and rescan. `new_sapling_address()` always returns an address different
   from all earlier ones.
+- v2.2.2 (2026-09-24), fix: for this wallet's shielded sends, `HistoryEntry.counterparties`
+  now includes the Sapling recipient, recovered with the wallet's outgoing viewing key.
+  Before this it was empty after confirmation, so the GUI showed "Moved between your
+  addresses". It is found in the live rerun.
