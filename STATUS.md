@@ -3,13 +3,29 @@
 ## Phase 2 (Mainnet-equivalent wallet): progress 2026-09-24 (evening)
 | # | Item | State |
 |---|------|-------|
-| 1 | Live proof, released build | WAITING on maturity: live tip 85, the first coinbase matures at tip 100 (blocks are currently ~2-3 min apart). Step 1 passed; the miner WIF is imported into a scratchpad CLI wallet (it resolves to nmNLhptc...); GUI wallet A was created through the released GUI |
+| 1 | Live proof, released build | PASSED (see below). Was WAITING on maturity: live tip 85, the first coinbase matures at tip 100 (blocks are currently ~2-3 min apart). Step 1 passed; the miner WIF is imported into a scratchpad CLI wallet (it resolves to nmNLhptc...); GUI wallet A was created through the released GUI |
 | 2 | Mainnet coinbase rule on every network | DONE (97f034e). Opt-in `--testnet-allow-unshielded-coinbase`, session-only; genesis detection removed |
 | 3 | Sapling (library + CLI) | DONE for the minimal scope (98993d7): address, scan, balance, shield, z->z with memo, z->t, t->z, rescan, restore with birthday. Regtest e2e with the Mainnet rule ON passes, balances exact |
 | 4 | GUI parity | handed to the GUI agent (API.md v2.1) |
 | 5 | Reorg <= 20 / maturity / SLIP-44 | Reorg: Sapling state keeps 21 checkpoints; a 3-block invalidateblock reorg test passes. Maturity 100 (unchanged, tested). SLIP-44 proposal below |
 | 6 | Throwaway Testnet e2e + live rerun | not started |
 | 7 | Packaging | not started |
+
+### Item 1 live proof: PASSED (2026-09-24, released build, live Testnet node 33e177f)
+1. Node on 33e177fd7, genesis 004aa9ae..., branch 01524d5a; staged binaries match SHA256SUMS.
+2. Wallet A was created in the released GUI (nmJ58SHht8bzf34P2jne7smfe4pPcqj8dka). Wallet B
+   is a CLI wallet (nmHnvWdjXTZiwLGrkW4hn2jsiPEcWoHwcWw), because the GUI holds one wallet
+   per network at a fixed path.
+3. Miner WIF imported into a scratchpad CLI wallet: spendable 12.12500000 (2 x 6.0625),
+   shield-only 0.
+4. CLI send 10 ZMR to A: fee 0.0001, change 2.1249 to the wallet, 2 inputs. txid
+   554cf6a791062ef5cbd57d10ba982f5a83b819622c7f2e0bf2c7e9abb7cdf339, mined at 102, v5.
+5. GUI A showed 10.00000000. GUI send 1 ZMR to B: fee 0.0001, change 8.9999, 1 input. txid
+   42481f45fa2fc00b89fcc70336ab2b8fd67407e19358628eb3ac50fda00f28f9, mined at 103.
+6. A 8.99990000, B 1.00000000 (1 conf), miner 14.24990000 spendable (2.1249 change +
+   2 newly matured coinbase). Histories are correct.
+7. A restored from its seed into a spare file: 8.99990000, same 2 addresses, same history.
+8. All numbers exact. No mismatches.
 
 ### SLIP-44 proposal (not applied; Mainnet stays refused)
 Propose **8733** (Zecnero's P2P port, easy to remember). Checked 2026-09-24 against the
