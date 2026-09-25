@@ -8,8 +8,8 @@
 | 3 | Sapling (library + CLI) | DONE for the minimal scope (98993d7): address, scan, balance, shield, z->z with memo, z->t, t->z, rescan, restore with birthday. Regtest e2e with the Mainnet rule ON passes, balances exact |
 | 4 | GUI parity | handed to the GUI agent (API.md v2.1) |
 | 5 | Reorg <= 20 / maturity / SLIP-44 | Reorg: Sapling state keeps 21 checkpoints; a 3-block invalidateblock reorg test passes. Maturity 100 (unchanged, tested). SLIP-44 proposal below |
-| 6 | Throwaway Testnet e2e + live rerun | not started |
-| 7 | Packaging | not started |
+| 6 | Throwaway Testnet e2e + live rerun | Live rerun PASSED on the new build (1 mismatch fixed). A private Testnet mine is not feasible; see below |
+| 7 | Packaging | READY to sign (see below) |
 
 ### Item 1 live proof: PASSED (2026-09-24, released build, live Testnet node 33e177f)
 1. Node on 33e177fd7, genesis 004aa9ae..., branch 01524d5a; staged binaries match SHA256SUMS.
@@ -26,6 +26,46 @@
    2 newly matured coinbase). Histories are correct.
 7. A restored from its seed into a spare file: 8.99990000, same 2 addresses, same history.
 8. All numbers exact. No mismatches.
+
+### Item 6: throwaway Testnet node and live rerun on the new build (2026-09-24 night)
+- A private Testnet fork mined from genesis is **not feasible here**. The release zecnerod has
+  no internal miner, so mining went through a local bridge + XMRig with 4 threads on a
+  throwaway node with no peers. Block 1 needs about 2^20 hashes (genesis target 2^236), and
+  timestamps are capped at MTP + 2700 s, so aserti cannot ease the difficulty. 100+ blocks
+  would take hours. I stopped it after 5 minutes (0 blocks). Your miner was untouched.
+- Instead, a throwaway Testnet node (own state, ports 48752/48753, no mining) synced from
+  seed1/seed2 served as a second-node cross-check. The mining flows are covered on Regtest
+  with the Mainnet rule ON. The wallet side of the Mainnet rule is identical on Testnet;
+  only the node rule differs there.
+- **Live rerun, new build (phase2) on your node:** all exact.
+  - Old wallet files (v1) opened and migrated by the new CLI and GUI.
+  - Miner wallet: 90.9375 mined coins shown as "must be shielded", transparent 2.1249.
+  - `shield --from nmNLhptc...`: 16 coinbase inputs (97.0), fee 0.0009 (ZIP-317 18
+    actions), 96.9991 to our Sapling address. txid cc032325..., height 118, 0 transparent
+    outputs, valueBalance -96.9991.
+  - CLI z->z 10 ZMR to A's Sapling address, memo "live rerun v0.2.0": fee 0.0001, change
+    86.999 to our change address. txid 1c94700a..., height 120.
+  - GUI (gui-parity build) A: shielded 10.00000000, transparent 8.9999, total 18.9999. GUI
+    shielded send 1 ZMR with memo "gui to B" to B's Sapling address: fee 0.0001, change
+    8.9999. txid 8a9aba3b..., height 122.
+  - Afterwards: A 8.9999 t + 8.9999 z; B 1 t + 1 z (memo shown); miner z 86.999.
+  - A restored from its seed (birthday 1): 17.9998 total, same history.
+  - **Mismatch found and fixed (3326814):** the GUI labelled A's confirmed z->z send
+    "Moved between your addresses", because the library gave no counterparty for
+    shielded sends. Recipients are now recovered with the OVK; this is verified on the live
+    chain and in the Regtest test.
+  - Second node: the same restored wallet pointed at the throwaway node (which had
+    stalled at 116) showed only the transparent part, because Sapling state rewinds to the
+    node's tip. This is correct and nothing is lost, but it shows a lagging node reports a
+    lower balance.
+
+### Item 7: packaging (ready to sign; not uploaded)
+~/zecnero/wallet-release-staging/ (the old v0.1.0 files moved to v0.1.0/):
+- zecnero-wallet-linux-x86_64, zecnero-wallet.exe (0.2.0, zecnero-wallet debd621)
+- zecnero-wallet-gui-0.2.0-win64.zip: the exe (gui-parity 5815c5f), WebView2Loader.dll,
+  sapling-spend.params, sapling-output.params (BLAKE2b-verified)
+- Built with RUSTFLAGS remap ($HOME=/build first) and -ffile-prefix-map;
+  check-no-build-paths.sh: "no build paths found". See SHA256SUMS there.
 
 ### SLIP-44 proposal (not applied; Mainnet stays refused)
 Propose **8733** (Zecnero's P2P port, easy to remember). Checked 2026-09-24 against the
