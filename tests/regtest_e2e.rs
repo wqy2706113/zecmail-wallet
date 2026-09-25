@@ -123,7 +123,7 @@ fn regtest_mine_mature_send_confirm_sweep() {
     let elsewhere = "nmFjRjhupgdgVhG9GW8USBQyWhoJ84tLMND";
 
     let (mut a, seed_a) = Wallet::create(&dir.path().join("a.wallet"), "pa", Network::Regtest, node.rpc.clone()).unwrap();
-    a.set_regtest_coinbase_spendable(true).unwrap();
+    a.set_allow_unshielded_coinbase(true).unwrap();
     let (mut b, _) = Wallet::create(&dir.path().join("b.wallet"), "pb", Network::Regtest, node.rpc.clone()).unwrap();
     let (mut c, _) = Wallet::create(&dir.path().join("c.wallet"), "pc", Network::Regtest, node.rpc.clone()).unwrap();
     let a0 = a.receive_address().unwrap().address;
@@ -215,7 +215,7 @@ fn regtest_mine_mature_send_confirm_sweep() {
 
     // Restore A from its seed: the gap-limit scan finds receive #1 and change #0.
     let mut r = Wallet::restore(&dir.path().join("r.wallet"), "pr", seed_a.phrase(), Network::Regtest, node.rpc.clone()).unwrap();
-    r.set_regtest_coinbase_spendable(true).unwrap();
+    r.set_allow_unshielded_coinbase(true).unwrap();
     let br = r.balance().unwrap();
     println!("restored A: {br:?}");
     assert_eq!(br.spendable, ba.spendable);

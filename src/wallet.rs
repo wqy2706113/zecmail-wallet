@@ -65,9 +65,8 @@ struct WalletData {
     pending: Vec<PendingTx>,
     #[serde(default)]
     coinbase_cache: BTreeMap<String, bool>,
-    /// Regtest only: the node runs with `should_allow_unshielded_coinbase_spends`.
-    #[serde(default)]
-    regtest_coinbase_spendable: bool,
+    // v1.x files also carry `regtest_coinbase_spendable`; serde ignores it. The
+    // unshielded-coinbase exception is now per session (`set_allow_unshielded_coinbase`).
 }
 
 impl Drop for WalletData {
@@ -190,8 +189,8 @@ pub struct Wallet {
     order: Vec<String>,
     utxos: Vec<Utxo>,
     tip: u32,
-    /// Genesis hash reported by the node at the last sync.
-    node_genesis: Option<String>,
+    /// Session-only opt-in to the Testnet/Regtest unshielded-coinbase exception.
+    allow_unshielded_coinbase: bool,
     /// Exclusive lock on `<wallet>.lock`, held while this Wallet exists.
     _lock: std::fs::File,
     previews: HashMap<String, PreviewState>,
@@ -253,7 +252,6 @@ impl Wallet {
             labels: BTreeMap::new(),
             pending: vec![],
             coinbase_cache: BTreeMap::new(),
-            regtest_coinbase_spendable: false,
         };
         let w = Wallet::from_data(path, passphrase, data, lock)?;
         w.save()?;
@@ -281,7 +279,7 @@ impl Wallet {
             order: vec![],
             utxos: vec![],
             tip: 0,
-            node_genesis: None,
+            allow_unshielded_coinbase: false,
             _lock: lock,
             previews: HashMap::new(),
         };
@@ -385,14 +383,21 @@ impl Wallet {
         self.save()
     }
 
-    /// Regtest only: declare that the node allows spending coinbase into transparent
-    /// outputs (`should_allow_unshielded_coinbase_spends`). (API v1.1 addition.)
+    /// Opt in to spending mature transparent coinbase into transparent outputs, for this
+    /// session only (never saved). Mainnet consensus forbids this (Zcash §7.1.2), so it is
+    /// off by default on every network and mined coins must be shielded first. Zecnero's
+    /// Testnet (zecnerod 19a186671) and a Regtest node configured with
+    /// `should_allow_unshielded_coinbase_spends = true` accept it. There is no Mainnet
+    /// wallet yet; when there is, this must return an error there. (API v2.)
+    pub fn set_allow_unshielded_coinbase(&mut self, on: bool) -> Result<()> {
+        self.allow_unshielded_coinbase = on;
+        Ok(())
+    }
+
+    /// Deprecated v1 name for `set_allow_unshielded_coinbase`. It is now session-only
+    /// and allowed on Testnet as well as Regtest.
     pub fn set_regtest_coinbase_spendable(&mut self, on: bool) -> Result<()> {
-        if on && self.data.network != Network::Regtest {
-            return Err(WalletError::Internal("only valid on Regtest".into()));
-        }
-        self.data.regtest_coinbase_spendable = on;
-        self.save()
+        self.set_allow_unshielded_coinbase(on)
     }
 
     fn rpc(&self) -> Result<Rpc> {
@@ -510,7 +515,6 @@ impl Wallet {
                 node: if is_regtest { "Regtest".into() } else { format!("test (genesis {})", genesis) },
             });
         }
-        self.node_genesis = genesis.as_str().map(str::to_string);
         // The node must be signing-compatible with us: next block's branch id is Zecnero's.
         if let Some(next) = info.pointer("/consensus/nextblock").and_then(Value::as_str) {
             if u32::from_str_radix(next, 16).ok() != Some(crate::params::ZECNERO_BRANCH_ID) {
@@ -615,19 +619,14 @@ impl Wallet {
     /// node config; Testnet is allowed only on the Testnet whose genesis zecnerod ships with
     /// the rule enabled (`params::TESTNET_UNSHIELDED_COINBASE_GENESIS`); anything else
     /// (unknown genesis, not yet synced) is treated as shield-only.
-    /// Public view of the coinbase policy after the last `sync()` (API v1.3): true when mature
-    /// coinbase counts as `spendable`, false when it is `coinbase_shield_only`.
+    /// True when mature coinbase counts as `spendable` (the session opt-in is on), false
+    /// when it is `coinbase_shield_only` (the default, Mainnet rule).
     pub fn transparent_coinbase_spendable(&self) -> bool {
         self.coinbase_spendable()
     }
 
     fn coinbase_spendable(&self) -> bool {
-        match self.data.network {
-            Network::Regtest => self.data.regtest_coinbase_spendable,
-            Network::Testnet => {
-                self.node_genesis.as_deref() == Some(crate::params::TESTNET_UNSHIELDED_COINBASE_GENESIS)
-            }
-        }
+        self.allow_unshielded_coinbase
     }
 
     fn spendable_coins(&self) -> Vec<Coin> {
@@ -967,20 +966,19 @@ mod tests {
     }
 
     #[test]
-    fn coinbase_policy_follows_node_genesis() {
+    fn coinbase_is_shield_only_by_default_on_every_network() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut w, _) = Wallet::create(&dir.path().join("t.wallet"), "pw", Network::Testnet, RpcConfig::default_for(Network::Testnet)).unwrap();
-        assert!(!w.coinbase_spendable(), "not synced: shield-only");
-        w.node_genesis = Some("00".repeat(32));
-        assert!(!w.coinbase_spendable(), "unknown Testnet genesis: shield-only");
-        w.node_genesis = Some(crate::params::TESTNET_UNSHIELDED_COINBASE_GENESIS.into());
-        assert!(w.coinbase_spendable());
-        assert!(w.set_regtest_coinbase_spendable(true).is_err());
-        let (mut r, _) = Wallet::create(&dir.path().join("r.wallet"), "pw", Network::Regtest, RpcConfig::default_for(Network::Regtest)).unwrap();
-        r.node_genesis = Some(crate::params::TESTNET_UNSHIELDED_COINBASE_GENESIS.into());
-        assert!(!r.coinbase_spendable(), "Regtest follows the declared node setting only");
-        r.set_regtest_coinbase_spendable(true).unwrap();
-        assert!(r.coinbase_spendable());
+        for net in [Network::Testnet, Network::Regtest] {
+            let p = dir.path().join(format!("{net}.wallet"));
+            let (mut w, _) = Wallet::create(&p, "pw", net, RpcConfig::default_for(net)).unwrap();
+            assert!(!w.transparent_coinbase_spendable(), "{net}: default is the Mainnet rule");
+            w.set_allow_unshielded_coinbase(true).unwrap();
+            assert!(w.transparent_coinbase_spendable());
+            drop(w);
+            // Never persisted: reopening starts from the Mainnet rule again.
+            let w = Wallet::open(&p, "pw").unwrap();
+            assert!(!w.transparent_coinbase_spendable(), "{net}: opt-in must not persist");
+        }
     }
 
     #[test]

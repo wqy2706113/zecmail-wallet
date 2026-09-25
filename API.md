@@ -271,3 +271,15 @@ pub enum WalletError {
 - v1.3 (2026-09-24), additive: `Wallet::transparent_coinbase_spendable(&self) -> bool`,
   the coinbase policy as of the last sync (false before the first sync). The Testnet genesis
   it keys on is final: `004aa9ae…1df0a8`, zecnerod launch commit 33e177fd7.
+- v2.0 (2026-09-24, phase 2), behaviour change: **Mainnet coinbase rule on every network.**
+  Mature coinbase is `coinbase_shield_only` by default on Testnet and Regtest too; it has to
+  be shielded before it can be spent onward. The genesis-hash detection
+  (`params::TESTNET_UNSHIELDED_COINBASE_GENESIS`) is removed.
+  - New `Wallet::set_allow_unshielded_coinbase(&mut self, on: bool) -> Result<()>`:
+    session-only opt-in (never saved), for Zecnero Testnet and a Regtest node configured with
+    `should_allow_unshielded_coinbase_spends`. CLI: `--testnet-allow-unshielded-coinbase`.
+    Mainnet has no wallet support yet; when it does, this call will return an error there.
+  - `set_regtest_coinbase_spendable` is kept as a deprecated alias of the above, and is now
+    session-only.
+  - `transparent_coinbase_spendable()` reports the opt-in.
+  - GUI: the settings flag must be passed on every unlock. It is not stored in the wallet file.

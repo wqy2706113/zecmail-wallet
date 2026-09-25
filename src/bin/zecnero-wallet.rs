@@ -28,6 +28,11 @@ struct Cli {
     /// Disable cookie auth (node has enable_cookie_auth = false).
     #[arg(long, global = true)]
     no_cookie: bool,
+    /// Allow spending mature coinbase into transparent outputs for this command only.
+    /// Only Zecnero Testnet (and a Regtest node configured for it) accept this; Mainnet
+    /// consensus requires mined coins to be shielded first, so this is refused there.
+    #[arg(long, global = true)]
+    testnet_allow_unshielded_coinbase: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -74,12 +79,6 @@ enum Cmd {
     },
     /// Show the node's status.
     Status,
-    /// Regtest only: declare that the node allows transparent coinbase spends.
-    #[command(hide = true)]
-    RegtestCoinbaseSpendable {
-        #[arg(action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new())]
-        on: bool,
-    },
 }
 
 fn read_secret(prompt: &str, env: &str) -> Result<Zeroizing<String>, WalletError> {
@@ -180,6 +179,9 @@ fn run(cli: Cli) -> Result<(), WalletError> {
     if rpc_overridden {
         w.set_rpc_config(rpc)?;
     }
+    if cli.testnet_allow_unshielded_coinbase {
+        w.set_allow_unshielded_coinbase(true)?;
+    }
 
     match cli.cmd {
         Cmd::New | Cmd::Restore => unreachable!(),
@@ -203,7 +205,7 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             println!("Spendable:         {} ZMR", format_zmr(b.spendable));
             println!("Immature coinbase: {} ZMR (needs {} confirmations)", format_zmr(b.immature), zecnero_wallet::COINBASE_MATURITY);
             if b.coinbase_shield_only > 0 {
-                println!("Coinbase (shield-only): {} ZMR  -- consensus requires mature coinbase to be shielded; this transparent wallet cannot spend it", format_zmr(b.coinbase_shield_only));
+                println!("Mined, must be shielded: {} ZMR  (Mainnet rule; on Testnet, --testnet-allow-unshielded-coinbase spends it directly)", format_zmr(b.coinbase_shield_only));
             }
             println!("Pending change:    {} ZMR", format_zmr(b.pending_incoming));
             println!("Total:             {} ZMR", format_zmr(b.total));
@@ -246,10 +248,6 @@ fn run(cli: Cli) -> Result<(), WalletError> {
         Cmd::Status => {
             let s = w.node_status();
             println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
-        }
-        Cmd::RegtestCoinbaseSpendable { on } => {
-            w.set_regtest_coinbase_spendable(on)?;
-            println!("ok");
         }
     }
     Ok(())
