@@ -4,6 +4,8 @@ pub mod error;
 pub mod keys;
 pub mod params;
 pub mod rpc;
+pub mod sapling;
+pub mod shield;
 pub mod storage;
 pub mod tx;
 pub mod wallet;

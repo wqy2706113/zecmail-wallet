@@ -20,10 +20,16 @@ path = "src/bin/zecnero-wallet.rs"
 # Consensus constants (branch ID 0x01524D5A, N1/N3/nm/n2 prefixes) come from the vendored
 # zcash_protocol in zecnerod via [patch.crates-io] below.
 zcash_protocol = "0.10"
-zcash_primitives = { version = "=0.30.0", default-features = false, features = ["std", "transparent-inputs"] }
+zcash_primitives = { version = "=0.30.0", default-features = false, features = ["std", "transparent-inputs", "circuits", "multicore"] }
+zcash_proofs = { version = "=0.30.0", default-features = false, features = ["local-prover", "multicore"] }
+zcash_note_encryption = "0.4"
+incrementalmerkletree = { version = "0.8", features = ["legacy-api"] }
+blake2b_simd = "1"
+bech32 = "0.11"
+jubjub = "0.10"
 zcash_transparent = { version = "0.10", features = ["transparent-inputs"] }
 zcash_address = "0.13"
-sapling = { package = "sapling-crypto", version = "0.7", default-features = false }
+sapling = { package = "sapling-crypto", version = "0.7" }
 orchard = { version = "=0.15.3", default-features = false }
 zip32 = "0.2"
 secp256k1 = { version = "0.29", features = ["alloc"] }
