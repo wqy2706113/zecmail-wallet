@@ -16,7 +16,7 @@ pub use params::{Network, COINBASE_MATURITY, ZECNERO_BRANCH_ID};
 pub use rpc::RpcConfig;
 pub use tx::FEE_CAP;
 pub use wallet::{
-    default_wallet_path, node_status, AddressInfo, AddressKind, Balance, HistoryEntry, NodeStatus,
+    default_wallet_path, is_synced, node_status, AddressInfo, AddressKind, Balance, HistoryEntry, NodeStatus,
     SendPreview, SentTransaction, SyncReport, Wallet, Zatoshis,
 };
 

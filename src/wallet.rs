@@ -173,9 +173,27 @@ pub struct NodeStatus {
     pub network_matches: bool,
     pub blocks: Option<u32>,
     pub best_block_hash: Option<String>,
+    /// zecnerod's time-based estimate (tip / height expected at 75 s blocks).
+    /// Information only: it stays below 1.0 whenever blocks come slower than
+    /// the target (e.g. while ASERT recovers from a hashrate drop), so it must
+    /// never gate anything.
     pub verification_progress: Option<f64>,
+    /// Connected peers (`getpeerinfo`). zecnerod reports no peer heights.
+    #[serde(default)]
+    pub peers: Option<u32>,
+    /// See [`is_synced`].
     pub synced: bool,
     pub error: Option<String>,
+}
+
+/// Whether the node can be used for sending: reachable, on the wallet's
+/// network, reporting a tip, and (except on Regtest, which has no peers)
+/// connected to at least one peer. Deliberately not based on
+/// `verificationprogress`. zecnerod's `getpeerinfo` has no peer heights,
+/// so "not behind its peers" cannot be checked beyond having peers; the
+/// wallet itself always scans to the node's tip before a preview.
+pub fn is_synced(reachable: bool, network_matches: bool, tip: Option<u32>, network: Network, peers: Option<u32>) -> bool {
+    reachable && network_matches && tip.is_some() && (network == Network::Regtest || peers.unwrap_or(0) > 0)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1428,7 +1446,15 @@ pub fn node_status(rpc_cfg: &RpcConfig, network: Network) -> NodeStatus {
             s.blocks = info.get("blocks").and_then(Value::as_u64).map(|b| b as u32);
             s.best_block_hash = info.get("bestblockhash").and_then(Value::as_str).map(str::to_string);
             s.verification_progress = info.get("verificationprogress").and_then(Value::as_f64);
-            s.synced = s.verification_progress.is_some_and(|p| p >= 0.9999);
+            s.peers = rpc
+                .call("getpeerinfo", serde_json::json!([]))
+                .ok()
+                .and_then(|v| v.as_array().map(|a| {
+                    a.iter()
+                        .filter(|p| p.get("connection_state").and_then(Value::as_str).is_none_or(|c| c == "connected"))
+                        .count() as u32
+                }));
+            s.synced = is_synced(s.reachable, s.network_matches, s.blocks, network, s.peers);
         }
         Err(e) => s.error = Some(e.to_string()),
     }
@@ -1446,6 +1472,22 @@ mod subtle_eq {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn synced_ignores_the_time_estimate() {
+        use super::is_synced;
+        use crate::Network::*;
+        // The user's case: Testnet at its tip with peers, estimate 0.985. Synced.
+        assert!(is_synced(true, true, Some(1051), Testnet, Some(3)));
+        // No peers on Testnet: not usable.
+        assert!(!is_synced(true, true, Some(1051), Testnet, Some(0)));
+        assert!(!is_synced(true, true, Some(1051), Testnet, None));
+        // Regtest has no peers by design.
+        assert!(is_synced(true, true, Some(5), Regtest, Some(0)));
+        assert!(!is_synced(false, true, Some(5), Regtest, None));
+        assert!(!is_synced(true, false, Some(5), Testnet, Some(3)));
+        assert!(!is_synced(true, true, None, Testnet, Some(3)));
+    }
+
     use super::*;
 
     #[test]
