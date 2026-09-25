@@ -64,7 +64,7 @@ b83ace38d8e23e0f3552469673f144c2e0d5342e386807fd026cdddd435a9488      111 -0.000
 9ffedda443bc4055d49082b87d7433be06a775a5d6d46c0b949cad66b9f73c5f      110 +6.25000000 ZMR coinbase
 ```
 
-This session was recorded on a local Regtest node, which is why the addresses start with `nregtestsapling`. On Testnet they start with `nm` (transparent) and `ntestsapling` (Sapling). A block was mined between the shield and the next command, and again after the send. Two addresses are shortened with `…`; nothing else was changed.
+This transcript was recorded on a local Regtest node, which is why the addresses start with `nregtestsapling`. On Testnet they start with `nm` (transparent) and `ntestsapling` (Sapling). A block was mined between the shield and the next command, and again after the send. Two addresses are shortened with `…`; nothing else was changed.
 
 ## Status
 

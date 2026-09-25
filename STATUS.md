@@ -3,10 +3,10 @@
 ## Phase 2 (Mainnet-equivalent wallet): progress 2026-09-24 (evening)
 | # | Item | State |
 |---|------|-------|
-| 1 | Live proof, released build | PASSED (see below). Was WAITING on maturity: live tip 85, the first coinbase matures at tip 100 (blocks are currently ~2-3 min apart). Step 1 passed; the miner WIF is imported into a scratchpad CLI wallet (it resolves to nmNLhptc...); GUI wallet A was created through the released GUI |
+| 1 | Live proof, released build | PASSED (see below). Was WAITING on maturity: live tip 85, the first coinbase matures at tip 100 (blocks are currently ~2-3 min apart). Step 1 passed; the miner WIF is imported into a scratch CLI wallet (it resolves to nmNLhptc...); GUI wallet A was created through the released GUI |
 | 2 | Mainnet coinbase rule on every network | DONE (97f034e). Opt-in `--testnet-allow-unshielded-coinbase`, session-only; genesis detection removed |
 | 3 | Sapling (library + CLI) | DONE for the minimal scope (98993d7): address, scan, balance, shield, z->z with memo, z->t, t->z, rescan, restore with birthday. Regtest e2e with the Mainnet rule ON passes, balances exact |
-| 4 | GUI parity | handed to the GUI agent (API.md v2.1) |
+| 4 | GUI parity | moved to zecnero-wallet-gui (API.md v2.1) |
 | 5 | Reorg <= 20 / maturity / SLIP-44 | Reorg: Sapling state keeps 21 checkpoints; a 3-block invalidateblock reorg test passes. Maturity 100 (unchanged, tested). SLIP-44 proposal below |
 | 6 | Throwaway Testnet e2e + live rerun | Live rerun PASSED on the new build (1 mismatch fixed). A private Testnet mine is not feasible; see below |
 | 7 | Packaging | READY to sign (see below) |
@@ -16,7 +16,7 @@
 2. Wallet A was created in the released GUI (nmJ58SHht8bzf34P2jne7smfe4pPcqj8dka). Wallet B
    is a CLI wallet (nmHnvWdjXTZiwLGrkW4hn2jsiPEcWoHwcWw), because the GUI holds one wallet
    per network at a fixed path.
-3. Miner WIF imported into a scratchpad CLI wallet: spendable 12.12500000 (2 x 6.0625),
+3. Miner WIF imported into a scratch CLI wallet: spendable 12.12500000 (2 x 6.0625),
    shield-only 0.
 4. CLI send 10 ZMR to A: fee 0.0001, change 2.1249 to the wallet, 2 inputs. txid
    554cf6a791062ef5cbd57d10ba982f5a83b819622c7f2e0bf2c7e9abb7cdf339, mined at 102, v5.
@@ -32,12 +32,12 @@
   no internal miner, so mining went through a local bridge + XMRig with 4 threads on a
   throwaway node with no peers. Block 1 needs about 2^20 hashes (genesis target 2^236), and
   timestamps are capped at MTP + 2700 s, so aserti cannot ease the difficulty. 100+ blocks
-  would take hours. I stopped it after 5 minutes (0 blocks). Your miner was untouched.
+  would take hours. It was stopped after 5 minutes (0 blocks). The live miner was untouched.
 - Instead, a throwaway Testnet node (own state, ports 48752/48753, no mining) synced from
   seed1/seed2 served as a second-node cross-check. The mining flows are covered on Regtest
   with the Mainnet rule ON. The wallet side of the Mainnet rule is identical on Testnet;
   only the node rule differs there.
-- **Live rerun, new build (phase2) on your node:** all exact.
+- **Live rerun, new build (phase2) on the live Testnet node:** all exact.
   - Old wallet files (v1) opened and migrated by the new CLI and GUI.
   - Miner wallet: 90.9375 mined coins shown as "must be shielded", transparent 2.1249.
   - `shield --from nmNLhptc...`: 16 coinbase inputs (97.0), fee 0.0009 (ZIP-317 18
@@ -81,7 +81,7 @@
   2. The Mainnet founder script is undecided (`testnet.rs:1351 TODO(zecnero)`).
   3. zecnerod's vendored `constants/mainnet.rs COIN_TYPE` is still 133. The node does not use
      it and the wallet overrides it, but it should be set to 8733 for consistency
-     (Agent 1). The SLIP-44 registration PR upstream is not filed yet.
+     (zecnerod 9f2d000a6). The SLIP-44 registration PR upstream is not filed yet.
   4. No end-to-end run on Mainnet is possible until 1-2 are done. The Mainnet paths are
      covered by unit tests only.
 - The 0.2.0 packages do NOT include this. It ships in the next release.
@@ -117,7 +117,7 @@ against the BLAKE2b-512 hashes pinned in zcash_proofs 0.30 (`src/lib.rs:50-51`);
 downloads.zecnero.org mirror, or bundled in the GUI zip).
 
 ## Estimate
-Given at start (2026-09-24): ~5 h agent time. Actual: done in one session, same day.
+Estimated 2026-09-24: about 5 hours. Done the same day.
 
 ## Progress
 - [x] API.md v1 (early deliverable for the Tauri GUI), now v1.1 (additive only)
@@ -152,7 +152,7 @@ Last results (2026-09-24, after the coinbase/lock change): unit `19 passed; 0 fa
 `1 passed`, e2e `1 passed; 0 failed` (24 s), clippy clean;
 both builds OK. target/ is ~1 GB.
 
-## CLI on Cole's Testnet node
+## CLI on a local Testnet node
 Its cookie is not in zecnerod's default place, so pass it once (it is saved in the wallet):
 ```sh
 zecnero-wallet --network testnet --rpc-url http://127.0.0.1:18732 \
@@ -175,7 +175,7 @@ zecnero-wallet --network testnet --rpc-url http://127.0.0.1:18732 \
 
 ## Coinbase spending (updated after zecnerod 19a186671)
 Zecnero keeps Zcash §7.1.2 on Mainnet: transparent coinbase can only be spent into a
-shielded output. zecnerod 19a186671 (Agent 1) sets `should_allow_unshielded_coinbase_spends`
+shielded output. zecnerod 19a186671 sets `should_allow_unshielded_coinbase_spends`
 to true for the default public Testnet (`zebra-chain/src/parameters/network/testnet.rs`).
 zecnerod exposes that setting over no RPC (checked `zebra-rpc/src`), so the wallet
 decides from the node's genesis hash, `getblockhash 0`:

@@ -75,7 +75,7 @@ impl Network {
         }
     }
 
-    /// BIP-44 / ZIP-32 coin type. Mainnet: 8733, confirmed by Cole on 2026-09-24 and checked
+    /// BIP-44 / ZIP-32 coin type. Mainnet: 8733, decided on 2026-09-24 and checked
     /// as unassigned in SLIP-44. The wallet sets it here instead of reading zecnerod's vendored
     /// `constants/mainnet.rs` `COIN_TYPE`, which still holds Zcash's 133 as a node-side
     /// placeholder that the node never uses. Testnet and Regtest: 1, read from the vendored
