@@ -86,6 +86,15 @@
      covered by unit tests only.
 - The 0.2.0 packages do NOT include this. It ships in the next release.
 
+### 0.2.1 (2026-09-25)
+- CLI double-clicked from Explorer now explains itself and waits for Enter
+  (it used to print usage and exit 2, closing the console at once).
+- `node_status().synced` / `is_synced`: reachable, right network, a tip and
+  a connected peer (Regtest exempt); never verificationprogress.
+- Release profile strips symbols (0.2.0's Windows CLI carried
+  "_head__home_<user>_..." import-stub symbols).
+- Tests: 27 unit + lock, regtest_e2e, regtest_shielded, regtest_reorg pass.
+
 ### Tests (exact commands)
 ```
 cargo test                                                        # 22 unit + lock
