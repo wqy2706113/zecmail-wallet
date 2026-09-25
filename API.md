@@ -283,3 +283,31 @@ pub enum WalletError {
     session-only.
   - `transparent_coinbase_spendable()` reports the opt-in.
   - GUI: the settings flag must be passed on every unlock. It is not stored in the wallet file.
+- v2.1 (2026-09-24), additive only: **Sapling.**
+  - `Wallet::sapling_address(&self) -> Result<AddressInfo>` and
+    `Wallet::new_sapling_address(&mut self) -> Result<AddressInfo>`. The new
+    `AddressKind::Sapling` variant is used for these. `addresses()` still lists
+    transparent addresses only.
+  - `Wallet::preview_shield(&mut self) -> Result<SendPreview>`: all mature coinbase plus
+    spendable transparent coins (max 150 inputs) into the wallet's own Sapling address.
+    This is the "Shield" button for mined coins. Confirm it with `confirm_send`.
+  - `Wallet::preview_send_shielded(&mut self, to: &str, amount: Zatoshis, memo: Option<&str>)`:
+    spends Sapling notes to a transparent or Sapling address. Change goes to the wallet's
+    Sapling change address.
+  - `Wallet::preview_send_memo(&mut self, to, amount, memo)`: as `preview_send`
+    (transparent inputs). `preview_send` now also accepts a Sapling `to`, in which case the
+    change is shielded. A memo with a transparent `to` returns `InvalidAddress`.
+  - `Wallet::restore_with_birthday(path, passphrase, words, network, rpc, birthday: u32)`
+    and `Wallet::rescan(&mut self, birthday: Option<u32>) -> Result<SyncReport>`.
+    New wallets start scanning at the tip, and `restore` scans from height 1.
+  - `Balance` gains `shielded_spendable` and `shielded_pending`. `total` includes them.
+    `spendable` still means transparent spendable.
+  - `SendPreview` gains `kind` ("transparent" | "shield" | "shielded"), `memo` and
+    `notes` (the number of Sapling notes spent). `inputs` counts transparent inputs only.
+  - `HistoryEntry` gains `shielded: bool` and `memos: Vec<String>`. History includes
+    shielded transactions.
+  - Sending from Sapling needs the Groth16 params. They are loaded from `~/.zcash-params`,
+    `<data dir>/zecnero-wallet/params`, or next to the executable (the GUI zip fallback),
+    else downloaded from https://downloads.zecnero.org/. Every copy is BLAKE2b-checked against
+    zcash_proofs' pinned hashes. The first shielded confirm can therefore take a while.
+  - Orchard/unified addresses are refused (`ShieldedNotSupported`): Orchard is gated.

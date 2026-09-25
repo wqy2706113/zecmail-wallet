@@ -48,6 +48,12 @@ struct PendingTx {
     change_address: Option<String>,
     expiry_height: u32,
     created: u64,
+    /// Sapling notes this transaction spends (nullifiers), locked until it settles.
+    #[serde(default)]
+    nullifiers: Vec<String>,
+    /// Sapling change value (to our internal address), shown as pending.
+    #[serde(default)]
+    shielded_change: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,6 +71,9 @@ struct WalletData {
     pending: Vec<PendingTx>,
     #[serde(default)]
     coinbase_cache: BTreeMap<String, bool>,
+    /// Sapling scan state (absent in v1 files: created on open with birthday 1).
+    #[serde(default)]
+    sapling: Option<crate::sapling::SaplingState>,
     // v1.x files also carry `regtest_coinbase_spendable`; serde ignores it. The
     // unshielded-coinbase exception is now per session (`set_allow_unshielded_coinbase`).
 }
@@ -80,6 +89,8 @@ pub enum AddressKind {
     Receive,
     Change,
     Imported,
+    /// A Sapling shielded address (API v2.1).
+    Sapling,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -98,6 +109,11 @@ pub struct Balance {
     pub immature: Zatoshis,
     pub coinbase_shield_only: Zatoshis,
     pub pending_incoming: Zatoshis,
+    /// Sapling notes with at least one confirmation, not locked by a pending send (v2.1).
+    pub shielded_spendable: Zatoshis,
+    /// Sapling change of our own unconfirmed sends (v2.1).
+    pub shielded_pending: Zatoshis,
+    /// Everything: transparent parts plus shielded parts.
     pub total: Zatoshis,
 }
 
@@ -111,6 +127,12 @@ pub struct HistoryEntry {
     pub fee: Option<Zatoshis>,
     pub is_coinbase: bool,
     pub counterparties: Vec<String>,
+    /// The transaction moved Sapling funds of this wallet (v2.1).
+    #[serde(default)]
+    pub shielded: bool,
+    /// Text memos received in this transaction (v2.1).
+    #[serde(default)]
+    pub memos: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -126,6 +148,16 @@ pub struct SendPreview {
     pub dust_added_to_fee: Zatoshis,
     pub is_sweep: bool,
     pub expiry_height: u32,
+    /// "transparent", "shield" (mined/transparent coins into the Sapling pool) or
+    /// "shielded" (spends Sapling notes). v2.1.
+    #[serde(default)]
+    pub kind: String,
+    /// Memo text for a Sapling recipient. v2.1.
+    #[serde(default)]
+    pub memo: Option<String>,
+    /// Number of Sapling notes spent (inputs counts transparent inputs). v2.1.
+    #[serde(default)]
+    pub notes: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -165,11 +197,14 @@ impl Drop for KeyEntry {
     }
 }
 
+enum PlanKind {
+    Transparent { plan: Plan, dest: keys::Destination, change_index: Option<u32> },
+    Shielded(crate::shield::ShieldedPlan),
+}
+
 struct PreviewState {
     preview: SendPreview,
-    plan: Plan,
-    dest: keys::Destination,
-    change_index: Option<u32>,
+    kind: PlanKind,
     created: u64,
     target_height: u32,
 }
@@ -186,6 +221,7 @@ pub struct Wallet {
     passphrase: Zeroizing<String>,
     data: WalletData,
     keys: HashMap<String, KeyEntry>,
+    sapling_keys: crate::sapling::SaplingKeys,
     order: Vec<String>,
     utxos: Vec<Utxo>,
     tip: u32,
@@ -219,7 +255,7 @@ impl Wallet {
 
     pub fn restore(path: &Path, passphrase: &str, words: &str, network: Network, rpc: RpcConfig) -> Result<Wallet> {
         let seed = SeedPhrase::parse(words)?;
-        let mut w = Self::init(path, passphrase, network, rpc, &seed)?;
+        let mut w = Self::init_with(path, passphrase, network, rpc, &seed, Some(1))?;
         // Best effort: the wallet exists even if the node is down; sync() can run later.
         let _ = w.sync();
         Ok(w)
@@ -229,7 +265,34 @@ impl Wallet {
         SeedPhrase::parse(words).map(|_| ())
     }
 
+    /// Restore with a Sapling birthday height: shielded scanning starts there (v2.1).
+    /// Use the height of the wallet's first transaction or earlier; 1 scans everything.
+    pub fn restore_with_birthday(
+        path: &Path,
+        passphrase: &str,
+        words: &str,
+        network: Network,
+        rpc: RpcConfig,
+        birthday: u32,
+    ) -> Result<Wallet> {
+        let seed = SeedPhrase::parse(words)?;
+        let mut w = Self::init_with(path, passphrase, network, rpc, &seed, Some(birthday.max(1)))?;
+        let _ = w.sync();
+        Ok(w)
+    }
+
     fn init(path: &Path, passphrase: &str, network: Network, rpc: RpcConfig, seed: &SeedPhrase) -> Result<Wallet> {
+        Self::init_with(path, passphrase, network, rpc, seed, None)
+    }
+
+    fn init_with(
+        path: &Path,
+        passphrase: &str,
+        network: Network,
+        rpc: RpcConfig,
+        seed: &SeedPhrase,
+        birthday: Option<u32>,
+    ) -> Result<Wallet> {
         check_linked_constants()?;
         rpc.validate()?;
         if passphrase.is_empty() {
@@ -252,7 +315,16 @@ impl Wallet {
             labels: BTreeMap::new(),
             pending: vec![],
             coinbase_cache: BTreeMap::new(),
+            sapling: None,
         };
+        // New wallet: nothing can have been paid to it before the current tip, so scanning
+        // starts there. Restore: the given birthday, or 1 (full scan).
+        let birthday = match birthday {
+            Some(b) => b,
+            None => Rpc::new(data.rpc.clone()).ok().and_then(|r| r.block_count().ok()).map(|t| t + 1).unwrap_or(1),
+        };
+        let mut data = data;
+        data.sapling = Some(crate::sapling::SaplingState::new(birthday));
         let w = Wallet::from_data(path, passphrase, data, lock)?;
         w.save()?;
         Ok(w)
@@ -270,12 +342,18 @@ impl Wallet {
         Wallet::from_data(path, passphrase, data, lock)
     }
 
-    fn from_data(path: &Path, passphrase: &str, data: WalletData, lock: std::fs::File) -> Result<Wallet> {
+    fn from_data(path: &Path, passphrase: &str, mut data: WalletData, lock: std::fs::File) -> Result<Wallet> {
+        if data.sapling.is_none() {
+            data.sapling = Some(crate::sapling::SaplingState::new(1));
+        }
+        let sapling_keys =
+            crate::sapling::SaplingKeys::from_seed(data.network, &SeedPhrase::parse(&data.seed_phrase)?.to_seed()[..]);
         let mut w = Wallet {
             path: path.to_path_buf(),
             passphrase: Zeroizing::new(passphrase.to_string()),
             data,
             keys: HashMap::new(),
+            sapling_keys,
             order: vec![],
             utxos: vec![],
             tip: 0,
@@ -606,19 +684,76 @@ impl Wallet {
 
         self.tip = tip;
         self.utxos = classified;
+        let mut st = self.data.sapling.take().unwrap_or_else(|| crate::sapling::SaplingState::new(1));
+        let res = crate::sapling::scan(&mut st, &self.sapling_keys, &rpc, tip);
+        self.data.sapling = Some(st);
         self.save()?;
+        res?;
         Ok(SyncReport { tip_height: tip, new_addresses, utxos: self.utxos.len() as u32 })
+    }
+
+    fn locked_nullifiers(&self) -> HashSet<String> {
+        self.data.pending.iter().flat_map(|p| p.nullifiers.iter().cloned()).collect()
+    }
+
+    fn spendable_notes(&self) -> Vec<crate::sapling::NoteRec> {
+        let locked = self.locked_nullifiers();
+        let Some(st) = &self.data.sapling else { return vec![] };
+        let Some(h) = st.scanned_height() else { return vec![] };
+        st.notes()
+            .iter()
+            .filter(|n| n.spent_in.is_none() && !locked.contains(&n.nullifier) && n.height <= h)
+            .cloned()
+            .collect()
+    }
+
+    /// The wallet's Sapling receive address (diversifier index 0 or the latest one handed
+    /// out by `new_sapling_address`). v2.1.
+    pub fn sapling_address(&self) -> Result<AddressInfo> {
+        let st = self.data.sapling.as_ref().ok_or_else(|| WalletError::Internal("no sapling state".into()))?;
+        let j = st.next_diversifier.saturating_sub(1);
+        let (j, a) = self.sapling_keys.address_from(j)?;
+        Ok(self.sapling_info(j, &a))
+    }
+
+    /// A fresh diversified Sapling address (all are scanned by the same key). v2.1.
+    pub fn new_sapling_address(&mut self) -> Result<AddressInfo> {
+        let st = self.data.sapling.as_mut().ok_or_else(|| WalletError::Internal("no sapling state".into()))?;
+        let (j, a) = self.sapling_keys.address_from(st.next_diversifier)?;
+        st.next_diversifier = j + 1;
+        self.save()?;
+        Ok(self.sapling_info(j, &a))
+    }
+
+    fn sapling_info(&self, j: u128, a: &sapling::PaymentAddress) -> AddressInfo {
+        AddressInfo {
+            address: crate::sapling::encode_address(self.data.network, a),
+            kind: AddressKind::Sapling,
+            index: u32::try_from(j).ok(),
+            path: Some(format!("m_Sapling/32'/{}'/0' d{}", {
+                use zcash_protocol::consensus::NetworkConstants;
+                self.data.network.params().coin_type()
+            }, j)),
+            label: None,
+        }
+    }
+
+    /// Forget shielded scan state and rescan from `birthday` (default: the current
+    /// birthday). Transparent state always comes fresh from the node. v2.1.
+    pub fn rescan(&mut self, birthday: Option<u32>) -> Result<SyncReport> {
+        let st = self.data.sapling.as_mut().ok_or_else(|| WalletError::Internal("no sapling state".into()))?;
+        let b = birthday.unwrap_or(st.birthday).max(1);
+        let next = st.next_diversifier;
+        *st = crate::sapling::SaplingState::new(b);
+        st.next_diversifier = next;
+        self.save()?;
+        self.sync()
     }
 
     fn locked(&self) -> HashSet<String> {
         self.data.pending.iter().flat_map(|p| p.inputs.iter().cloned()).collect()
     }
 
-    /// Whether the node's consensus lets transparent coinbase be spent to transparent outputs.
-    /// zecnerod exposes no RPC for this, so: Regtest follows the user's declaration of the
-    /// node config; Testnet is allowed only on the Testnet whose genesis zecnerod ships with
-    /// the rule enabled (`params::TESTNET_UNSHIELDED_COINBASE_GENESIS`); anything else
-    /// (unknown genesis, not yet synced) is treated as shield-only.
     /// True when mature coinbase counts as `spendable` (the session opt-in is on), false
     /// when it is `coinbase_shield_only` (the default, Mainnet rule).
     pub fn transparent_coinbase_spendable(&self) -> bool {
@@ -669,7 +804,9 @@ impl Wallet {
             }
         }
         b.pending_incoming = self.data.pending.iter().map(|p| p.change).sum();
-        b.total = b.spendable + b.immature + b.coinbase_shield_only + b.pending_incoming;
+        b.shielded_spendable = self.spendable_notes().iter().map(|n| n.value).sum();
+        b.shielded_pending = self.data.pending.iter().map(|p| p.shielded_change).sum();
+        b.total = b.spendable + b.immature + b.coinbase_shield_only + b.pending_incoming + b.shielded_spendable + b.shielded_pending;
         Ok(b)
     }
 
@@ -677,12 +814,21 @@ impl Wallet {
         self.sync()?;
         let rpc = self.rpc()?;
         let ours: HashSet<String> = self.order.iter().cloned().collect();
-        let mut txids = rpc.address_txids(&self.all_addresses(), 1, self.tip.max(1))?;
-        for p in &self.data.pending {
-            if !txids.contains(&p.txid) {
-                txids.push(p.txid.clone());
+        let mut ids: Vec<String> = rpc.address_txids(&self.all_addresses(), 1, self.tip.max(1))?;
+        let notes: Vec<crate::sapling::NoteRec> =
+            self.data.sapling.as_ref().map(|s| s.notes().to_vec()).unwrap_or_default();
+        for n in &notes {
+            ids.push(n.txid.clone());
+            if let Some(s) = &n.spent_in {
+                ids.push(s.clone());
             }
         }
+        for p in &self.data.pending {
+            ids.push(p.txid.clone());
+        }
+        let mut seen = HashSet::new();
+        ids.retain(|i| seen.insert(i.clone()));
+
         let mut cache: HashMap<String, Value> = HashMap::new();
         let fetch = |id: &str, cache: &mut HashMap<String, Value>| -> Result<Value> {
             if let Some(v) = cache.get(id) {
@@ -692,9 +838,21 @@ impl Wallet {
             cache.insert(id.to_string(), v.clone());
             Ok(v)
         };
+        // Order newest first (unmined first), then take `limit`.
+        let mut dated: Vec<(i64, String)> = vec![];
+        for id in &ids {
+            let h = fetch(id, &mut cache)
+                .ok()
+                .and_then(|t| t.get("height").and_then(Value::as_i64))
+                .filter(|h| *h > 0)
+                .unwrap_or(i64::MAX);
+            dated.push((h, id.clone()));
+        }
+        dated.sort_by(|a, b| b.cmp(a));
+
         let mut out = vec![];
-        for id in txids.iter().rev().take(limit) {
-            let t = match fetch(id, &mut cache) {
+        for (_, id) in dated.into_iter().take(limit) {
+            let t = match fetch(&id, &mut cache) {
                 Ok(t) => t,
                 Err(_) => continue,
             };
@@ -744,20 +902,47 @@ impl Wallet {
                     all_ours = false;
                 }
             }
-            let height = t.get("height").and_then(Value::as_i64).filter(|h| *h >= 0).map(|h| h as u32);
-            let fee = if all_ours && in_total >= out_total { Some((in_total - out_total) as u64) } else { None };
-            if spent == 0 {
+            // Sapling part, from the scanned notes.
+            let z_in: i64 = notes.iter().filter(|n| n.txid == id).map(|n| n.value as i64).sum();
+            let z_spent: i64 = notes.iter().filter(|n| n.spent_in.as_deref() == Some(id.as_str())).map(|n| n.value as i64).sum();
+            let memos: Vec<String> = notes
+                .iter()
+                .filter(|n| n.txid == id && !n.internal)
+                .filter_map(|n| crate::sapling::memo_text(&n.memo))
+                .filter(|m| !m.is_empty())
+                .collect();
+            let n_spends = t.get("vShieldedSpend").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            let our_spends = notes.iter().filter(|n| n.spent_in.as_deref() == Some(id.as_str())).count();
+            if n_spends != our_spends {
+                all_ours = false;
+            }
+            let value_balance = t.get("valueBalanceZat").and_then(Value::as_i64).unwrap_or(0);
+            let height = t.get("height").and_then(Value::as_i64).filter(|h| *h > 0).map(|h| h as u32);
+            let fee = if all_ours && (in_total > 0 || n_spends > 0) {
+                let f = in_total - out_total + value_balance;
+                (f >= 0).then_some(f as u64)
+            } else {
+                None
+            };
+            if spent == 0 && z_spent == 0 {
                 counterparties.clear();
+            }
+            if let Some(p) = self.data.pending.iter().find(|p| p.txid == id) {
+                if spent + z_spent > 0 && !p.to.is_empty() && !counterparties.contains(&p.to) && !ours.contains(&p.to) {
+                    counterparties.push(p.to.clone());
+                }
             }
             out.push(HistoryEntry {
                 txid: id.clone(),
                 height,
                 confirmations: t.get("confirmations").and_then(Value::as_i64).unwrap_or(0).max(0) as u32,
                 time: t.get("time").or_else(|| t.get("blocktime")).and_then(Value::as_i64),
-                net: received - spent,
+                net: received - spent + z_in - z_spent,
                 fee,
                 is_coinbase,
                 counterparties,
+                shielded: z_in > 0 || z_spent > 0,
+                memos,
             });
         }
         Ok(out)
@@ -765,12 +950,29 @@ impl Wallet {
 
     // ------------------------------------------------------------------ sending
 
+    /// Send from transparent funds. `to` may be a transparent or a Sapling address; a
+    /// Sapling recipient makes this a t->z transaction whose change is shielded.
     pub fn preview_send(&mut self, to: &str, amount: Zatoshis) -> Result<SendPreview> {
-        let dest = keys::parse_destination(self.data.network, to)?;
+        self.preview_send_memo(to, amount, None)
+    }
+
+    /// As `preview_send`, with a memo for a Sapling recipient (v2.1). A memo with a
+    /// transparent recipient is refused.
+    pub fn preview_send_memo(&mut self, to: &str, amount: Zatoshis, memo: Option<&str>) -> Result<SendPreview> {
+        let recipient = self.parse_recipient(to, memo)?;
         self.sync()?;
         let coins = self.spendable_coins();
-        let plan = tx::select(&coins, amount)?;
-        self.make_preview(to, dest, plan, false)
+        match recipient {
+            crate::shield::Recipient::Transparent(_) => {
+                let dest = keys::parse_destination(self.data.network, to)?;
+                let plan = tx::select(&coins, amount)?;
+                self.make_preview(to, dest, plan, false)
+            }
+            r @ crate::shield::Recipient::Sapling { .. } => {
+                let plan = self.select_shielded(&coins, &[], Some(r), amount)?;
+                self.make_shielded_preview(to, plan, "transparent", false)
+            }
+        }
     }
 
     pub fn preview_sweep(&mut self, to: &str) -> Result<SendPreview> {
@@ -779,6 +981,192 @@ impl Wallet {
         let coins = self.spendable_coins();
         let plan = tx::select_sweep(&coins)?;
         self.make_preview(to, dest, plan, true)
+    }
+
+    /// Spend Sapling notes to a transparent or Sapling address, with an optional memo for
+    /// a Sapling recipient. Change goes to the wallet's Sapling change address. v2.1.
+    pub fn preview_send_shielded(&mut self, to: &str, amount: Zatoshis, memo: Option<&str>) -> Result<SendPreview> {
+        let recipient = self.parse_recipient(to, memo)?;
+        self.sync()?;
+        let notes = self.spendable_notes();
+        let plan = self.select_shielded(&[], &notes, Some(recipient), amount)?;
+        self.make_shielded_preview(to, plan, "shielded", false)
+    }
+
+    /// Shield mature coinbase (and any other spendable transparent coins) into the
+    /// wallet's own Sapling address. This is how mined coins become spendable under the
+    /// Mainnet rule. v2.1.
+    pub fn preview_shield(&mut self) -> Result<SendPreview> {
+        self.sync()?;
+        let locked = self.locked();
+        let target = self.tip + 1;
+        let mut coins: Vec<Coin> = self
+            .utxos
+            .iter()
+            .filter(|u| !locked.contains(&format!("{}:{}", u.node.txid, u.node.output_index)))
+            .filter(|u| !u.coinbase || target.saturating_sub(u.node.height) >= COINBASE_MATURITY)
+            .map(|u| Coin {
+                txid: u.node.txid.clone(),
+                vout: u.node.output_index,
+                value: u.node.satoshis,
+                address: u.node.address.clone(),
+                height: u.node.height,
+            })
+            .collect();
+        coins.sort_by(|a, b| b.value.cmp(&a.value).then(a.outpoint_key().cmp(&b.outpoint_key())));
+        coins.truncate(tx::MAX_INPUTS);
+        if coins.is_empty() {
+            return Err(WalletError::InsufficientFunds { needed: 1, spendable: 0 });
+        }
+        let total: u64 = coins.iter().map(|c| c.value).sum();
+        let fee = crate::shield::zip317_fee_for(self.data.network, target, &self.sapling_keys, &coins, 0, 0, 1)?;
+        if total < fee + tx::DUST {
+            return Err(WalletError::InsufficientFunds { needed: fee + tx::DUST, spendable: total });
+        }
+        if fee > tx::FEE_CAP {
+            return Err(WalletError::FeeCapExceeded { fee, cap: tx::FEE_CAP });
+        }
+        let plan = crate::shield::ShieldedPlan { t_inputs: coins, notes: vec![], recipient: None, amount: total - fee, change: 0, fee };
+        let own = crate::sapling::encode_address(self.data.network, &self.sapling_keys.change_address());
+        self.make_shielded_preview(&own, plan, "shield", true)
+    }
+
+    fn parse_recipient(&self, to: &str, memo: Option<&str>) -> Result<crate::shield::Recipient> {
+        let to = to.trim();
+        if crate::sapling::decode_address(self.data.network, to).is_some() {
+            let memo_bytes = match memo.filter(|m| !m.is_empty()) {
+                Some(m) => {
+                    let memo: zcash_protocol::memo::Memo = m
+                        .parse()
+                        .map_err(|_| WalletError::InvalidAmount("memo is longer than 512 bytes".into()))?;
+                    zcash_protocol::memo::MemoBytes::from(memo)
+                }
+                None => zcash_protocol::memo::MemoBytes::empty(),
+            };
+            return Ok(crate::shield::Recipient::Sapling { address: to.to_string(), memo_hex: hex::encode(memo_bytes.as_array()) });
+        }
+        // Not Sapling: must be a transparent address of this network (the parser refuses
+        // unified/Orchard and other networks with a clear error).
+        keys::parse_destination(self.data.network, to)?;
+        if memo.is_some_and(|m| !m.is_empty()) {
+            return Err(WalletError::InvalidAddress("a memo needs a shielded (Sapling) recipient".into()));
+        }
+        Ok(crate::shield::Recipient::Transparent(to.to_string()))
+    }
+
+    /// Largest-first selection over Sapling notes, then transparent coins, with the
+    /// ZIP-317 fee computed by zcash_primitives for the resulting shape.
+    fn select_shielded(
+        &self,
+        coins: &[Coin],
+        notes: &[crate::sapling::NoteRec],
+        recipient: Option<crate::shield::Recipient>,
+        amount: u64,
+    ) -> Result<crate::shield::ShieldedPlan> {
+        if amount < tx::DUST {
+            return Err(WalletError::AmountBelowDust { amount, dust: tx::DUST });
+        }
+        let target = self.tip + 1;
+        let (t_out, z_pay) = match &recipient {
+            Some(crate::shield::Recipient::Transparent(_)) => (1, 0),
+            _ => (0, 1),
+        };
+        let mut cs = coins.to_vec();
+        cs.sort_by(|a, b| b.value.cmp(&a.value).then(a.outpoint_key().cmp(&b.outpoint_key())));
+        cs.truncate(tx::MAX_INPUTS);
+        let mut ns = notes.to_vec();
+        ns.sort_by(|a, b| b.value.cmp(&a.value).then(a.nullifier.cmp(&b.nullifier)));
+        ns.truncate(tx::MAX_INPUTS);
+        let available: u64 = cs.iter().map(|c| c.value).sum::<u64>() + ns.iter().map(|n| n.value).sum::<u64>();
+        let mut t_in: Vec<Coin> = vec![];
+        let mut z_in: Vec<crate::sapling::NoteRec> = vec![];
+        let mut total = 0u64;
+        let mut ci = cs.into_iter();
+        let mut ni = ns.into_iter();
+        let net = self.data.network;
+        let k = &self.sapling_keys;
+        loop {
+            let fee_nochange = crate::shield::zip317_fee_for(net, target, k, &t_in, z_in.len(), t_out, z_pay)?;
+            let fee_change = crate::shield::zip317_fee_for(net, target, k, &t_in, z_in.len(), t_out, z_pay + 1)?;
+            if !t_in.is_empty() || !z_in.is_empty() {
+                if total == amount + fee_nochange {
+                    return self.finish_shielded(t_in, z_in, recipient, amount, 0, fee_nochange);
+                }
+                if total >= amount + fee_change + tx::DUST {
+                    let change = total - amount - fee_change;
+                    return self.finish_shielded(t_in, z_in, recipient, amount, change, fee_change);
+                }
+                if total > amount + fee_nochange && total - amount - fee_nochange < tx::DUST {
+                    // Remainder below dust goes to the fee rather than a dust change note.
+                    let fee = total - amount;
+                    return self.finish_shielded(t_in, z_in, recipient, amount, 0, fee);
+                }
+            }
+            if let Some(n) = ni.next() {
+                total += n.value;
+                z_in.push(n);
+            } else if let Some(c) = ci.next() {
+                total += c.value;
+                t_in.push(c);
+            } else {
+                return Err(WalletError::InsufficientFunds { needed: amount + fee_change, spendable: available });
+            }
+        }
+    }
+
+    fn finish_shielded(
+        &self,
+        t_in: Vec<Coin>,
+        z_in: Vec<crate::sapling::NoteRec>,
+        recipient: Option<crate::shield::Recipient>,
+        amount: u64,
+        change: u64,
+        fee: u64,
+    ) -> Result<crate::shield::ShieldedPlan> {
+        if fee > tx::FEE_CAP {
+            return Err(WalletError::FeeCapExceeded { fee, cap: tx::FEE_CAP });
+        }
+        Ok(crate::shield::ShieldedPlan {
+            t_inputs: t_in,
+            notes: z_in.iter().map(|n| crate::shield::NoteRecKey { nullifier: n.nullifier.clone(), value: n.value }).collect(),
+            recipient,
+            amount,
+            change,
+            fee,
+        })
+    }
+
+    fn make_shielded_preview(&mut self, to: &str, plan: crate::shield::ShieldedPlan, kind: &str, is_sweep: bool) -> Result<SendPreview> {
+        let mut idb = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut idb);
+        let target_height = self.tip + 1;
+        let memo = match &plan.recipient {
+            Some(crate::shield::Recipient::Sapling { memo_hex, .. }) => crate::sapling::memo_text(memo_hex),
+            _ => None,
+        };
+        let change_address = (plan.change > 0)
+            .then(|| crate::sapling::encode_address(self.data.network, &self.sapling_keys.change_address()));
+        let preview = SendPreview {
+            id: hex::encode(idb),
+            to: to.trim().to_string(),
+            amount: plan.amount,
+            fee: plan.fee,
+            change: plan.change,
+            change_address,
+            inputs: plan.t_inputs.len() as u32,
+            total_in: plan.t_inputs.iter().map(|c| c.value).sum::<u64>() + plan.notes.iter().map(|n| n.value).sum::<u64>(),
+            dust_added_to_fee: 0,
+            is_sweep,
+            expiry_height: target_height + EXPIRY_DELTA,
+            kind: kind.to_string(),
+            memo,
+            notes: plan.notes.len() as u32,
+        };
+        self.previews.insert(
+            preview.id.clone(),
+            PreviewState { preview: preview.clone(), kind: PlanKind::Shielded(plan), created: now(), target_height },
+        );
+        Ok(preview)
     }
 
     fn make_preview(&mut self, to: &str, dest: keys::Destination, plan: Plan, is_sweep: bool) -> Result<SendPreview> {
@@ -808,10 +1196,18 @@ impl Wallet {
             dust_added_to_fee: plan.dust_added_to_fee,
             is_sweep,
             expiry_height: target_height + EXPIRY_DELTA,
+            kind: "transparent".into(),
+            memo: None,
+            notes: 0,
         };
         self.previews.insert(
             preview.id.clone(),
-            PreviewState { preview: preview.clone(), plan, dest, change_index, created: now(), target_height },
+            PreviewState {
+                preview: preview.clone(),
+                kind: PlanKind::Transparent { plan, dest, change_index },
+                created: now(),
+                target_height,
+            },
         );
         Ok(preview)
     }
@@ -827,68 +1223,118 @@ impl Wallet {
         if now().saturating_sub(st.created) > PREVIEW_TTL_SECS {
             return Err(WalletError::PreviewStale("preview older than 10 minutes".into()));
         }
-        // Inputs must still be unspent and unlocked.
         self.sync()?;
-        let available: HashSet<String> = self.spendable_coins().iter().map(Coin::outpoint_key).collect();
-        if !st.plan.inputs.iter().all(|c| available.contains(&c.outpoint_key())) {
-            return Err(WalletError::PreviewStale("an input was spent or is no longer spendable".into()));
-        }
-        // Persist the change address before anything leaves the wallet.
-        let change_hash = if let Some(ci) = st.change_index {
-            if self.data.next_internal != ci {
-                return Err(WalletError::PreviewStale("change index moved".into()));
+        let (raw, txid, pending) = match st.kind {
+            PlanKind::Transparent { plan, dest, change_index } => {
+                let available: HashSet<String> = self.spendable_coins().iter().map(Coin::outpoint_key).collect();
+                if !plan.inputs.iter().all(|c| available.contains(&c.outpoint_key())) {
+                    return Err(WalletError::PreviewStale("an input was spent or is no longer spendable".into()));
+                }
+                // Persist the change address before anything leaves the wallet.
+                let change_hash = if let Some(ci) = change_index {
+                    if self.data.next_internal != ci {
+                        return Err(WalletError::PreviewStale("change index moved".into()));
+                    }
+                    let (_, addr) = self.derive_next(Chain::Internal)?;
+                    if Some(&addr) != st.preview.change_address.as_ref() {
+                        return Err(WalletError::Internal("change address mismatch".into()));
+                    }
+                    self.save()?;
+                    Some(keys::hash160(&keys::pubkey_of(&self.keys[&addr].sk)))
+                } else {
+                    None
+                };
+                let target = self.tip + 1;
+                let expiry = st.preview.expiry_height.max(target + 1);
+                let keys = &self.keys;
+                let signed = tx::build_and_sign(
+                    self.data.network,
+                    target.max(st.target_height),
+                    expiry,
+                    &plan,
+                    &dest,
+                    change_hash,
+                    &|a: &str| keys.get(a).map(|k| k.sk),
+                )?;
+                let p = PendingTx {
+                    txid: signed.txid.clone(),
+                    inputs: plan.inputs.iter().map(Coin::outpoint_key).collect(),
+                    to: st.preview.to.clone(),
+                    amount: plan.amount,
+                    fee: plan.fee,
+                    change: plan.change,
+                    change_address: st.preview.change_address.clone(),
+                    expiry_height: expiry,
+                    created: now(),
+                    nullifiers: vec![],
+                    shielded_change: 0,
+                };
+                (signed.raw, signed.txid, p)
             }
-            let (_, addr) = self.derive_next(Chain::Internal)?;
-            if Some(&addr) != st.preview.change_address.as_ref() {
-                return Err(WalletError::Internal("change address mismatch".into()));
+            PlanKind::Shielded(plan) => {
+                // Inputs must still be there: transparent coins unspent and unlocked,
+                // notes unspent and unlocked.
+                let locked = self.locked();
+                let utxo_keys: HashSet<String> =
+                    self.utxos.iter().map(|u| format!("{}:{}", u.node.txid, u.node.output_index)).collect();
+                if !plan.t_inputs.iter().all(|c| utxo_keys.contains(&c.outpoint_key()) && !locked.contains(&c.outpoint_key())) {
+                    return Err(WalletError::PreviewStale("an input was spent or is no longer spendable".into()));
+                }
+                let notes = self.spendable_notes();
+                if !plan.notes.iter().all(|k| notes.iter().any(|n| n.nullifier == k.nullifier)) {
+                    return Err(WalletError::PreviewStale("a shielded note was spent or is no longer spendable".into()));
+                }
+                let target = self.tip + 1;
+                let anchor = self.data.sapling.as_ref().expect("set").anchor()?;
+                let prover = crate::sapling::load_prover()?;
+                let keys = &self.keys;
+                let built = crate::shield::build(
+                    self.data.network,
+                    target,
+                    &plan,
+                    &notes,
+                    anchor,
+                    &self.sapling_keys,
+                    &|a: &str| keys.get(a).map(|k| k.sk),
+                    &prover,
+                )?;
+                let p = PendingTx {
+                    txid: built.txid.clone(),
+                    inputs: plan.t_inputs.iter().map(Coin::outpoint_key).collect(),
+                    to: st.preview.to.clone(),
+                    amount: plan.amount,
+                    fee: plan.fee,
+                    change: 0,
+                    change_address: None,
+                    expiry_height: built.expiry_height,
+                    created: now(),
+                    nullifiers: plan.notes.iter().map(|n| n.nullifier.clone()).collect(),
+                    // A shield's whole amount lands in our own Sapling address.
+                    shielded_change: plan.change + if plan.recipient.is_none() { plan.amount } else { 0 },
+                };
+                (built.raw, built.txid, p)
             }
-            self.save()?;
-            Some(keys::hash160(&keys::pubkey_of(&self.keys[&addr].sk)))
-        } else {
-            None
         };
-        let target = self.tip + 1;
-        let expiry = st.preview.expiry_height.max(target + 1);
-        let keys = &self.keys;
-        let signed = tx::build_and_sign(
-            self.data.network,
-            target.max(st.target_height),
-            expiry,
-            &st.plan,
-            &st.dest,
-            change_hash,
-            &|a: &str| keys.get(a).map(|k| k.sk),
-        )?;
         // Record as pending first so a crash after broadcast never double-spends.
-        self.data.pending.push(PendingTx {
-            txid: signed.txid.clone(),
-            inputs: st.plan.inputs.iter().map(Coin::outpoint_key).collect(),
-            to: st.preview.to.clone(),
-            amount: st.plan.amount,
-            fee: st.plan.fee,
-            change: st.plan.change,
-            change_address: st.preview.change_address.clone(),
-            expiry_height: expiry,
-            created: now(),
-        });
+        self.data.pending.push(pending);
         self.save()?;
         let rpc = self.rpc()?;
-        match rpc.send_raw_transaction(&hex::encode(&signed.raw)) {
-            Ok(txid) => {
-                if txid != signed.txid {
-                    return Err(WalletError::Internal(format!("node returned txid {txid}, expected {}", signed.txid)));
+        match rpc.send_raw_transaction(&hex::encode(&raw)) {
+            Ok(t) => {
+                if t != txid {
+                    return Err(WalletError::Internal(format!("node returned txid {t}, expected {txid}")));
                 }
             }
             Err(e) => {
                 // Definitely rejected by the node: unlock the inputs.
                 if matches!(e, WalletError::Rpc { .. }) {
-                    self.data.pending.retain(|p| p.txid != signed.txid);
+                    self.data.pending.retain(|p| p.txid != txid);
                     self.save()?;
                 }
                 return Err(e);
             }
         }
-        Ok(SentTransaction { txid: signed.txid, preview: st.preview })
+        Ok(SentTransaction { txid, preview: st.preview })
     }
 }
 

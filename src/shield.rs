@@ -89,7 +89,7 @@ pub fn zip317_fee_for(
     let mut b = builder(network, target, sapling::Anchor::empty_tree());
     let dummy_pk = pubkey_of(&SecretKey::from_slice(&[1u8; 32]).expect("valid"));
     for (i, c) in t_inputs.iter().enumerate() {
-        let coin = TxOut::new(zats(c.value)?, TransparentAddress::PublicKeyHash([0; 20]).script().into());
+        let coin = TxOut::new(zats(c.value)?, TransparentAddress::PublicKeyHash(hash160(&dummy_pk)).script().into());
         b.add_transparent_p2pkh_input(dummy_pk, OutPoint::new([i as u8; 32], i as u32), coin)
             .map_err(|e| WalletError::Internal(format!("{e:?}")))?;
     }
@@ -120,8 +120,8 @@ pub fn zip317_fee_for(
             .fee_required(
                 &network.params(),
                 BlockHeight::from_u32(target),
-                t_in.into_iter(),
-                t_out.into_iter(),
+                t_in,
+                t_out,
                 n_notes,
                 z_out,
                 0,

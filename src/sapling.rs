@@ -88,7 +88,7 @@ impl SaplingKeys {
             .dfvk
             .find_address(idx)
             .ok_or_else(|| WalletError::Internal("no diversifier found".into()))?;
-        Ok((u128::try_from(i).unwrap_or(j), a))
+        Ok((u128::from(i), a))
     }
 
     pub fn change_address(&self) -> PaymentAddress {

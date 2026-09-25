@@ -42,7 +42,11 @@ enum Cmd {
     /// Create a new wallet and show its 24-word seed once.
     New,
     /// Restore a wallet from a seed phrase (read from the terminal or stdin).
-    Restore,
+    Restore {
+        /// Height to start the shielded scan from (default 1, a full scan).
+        #[arg(long, default_value_t = 1)]
+        birthday: u32,
+    },
     /// Import a WIF private key as printed by zecnero-keygen (read from the terminal or stdin).
     Import {
         #[arg(long)]
@@ -62,11 +66,18 @@ enum Cmd {
         #[arg(long)]
         new: bool,
     },
-    /// Send AMOUNT ZMR to ADDRESS (transparent only).
+    /// Send AMOUNT ZMR to ADDRESS (transparent or Sapling). Spends transparent funds, or
+    /// shielded funds with --from-shielded.
     Send {
         address: String,
         /// Amount in ZMR, e.g. 1.5
         amount: String,
+        /// Text memo (Sapling recipients only, up to 512 bytes).
+        #[arg(long)]
+        memo: Option<String>,
+        /// Spend Sapling notes instead of transparent coins.
+        #[arg(long)]
+        from_shielded: bool,
         /// Skip the confirmation prompt.
         #[arg(long)]
         yes: bool,
@@ -79,6 +90,22 @@ enum Cmd {
     },
     /// Show the node's status.
     Status,
+    /// Show the Sapling (shielded) receive address. --new derives a fresh diversified one.
+    ZAddress {
+        #[arg(long)]
+        new: bool,
+    },
+    /// Shield mined (mature coinbase) and other transparent coins into this wallet's
+    /// Sapling address. Needed before mined coins can be spent (Mainnet rule).
+    Shield {
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Forget shielded scan state and rescan from BIRTHDAY (default: the wallet's birthday).
+    Rescan {
+        #[arg(long)]
+        birthday: Option<u32>,
+    },
 }
 
 fn read_secret(prompt: &str, env: &str) -> Result<Zeroizing<String>, WalletError> {
@@ -109,7 +136,16 @@ fn passphrase(confirm: bool) -> Result<Zeroizing<String>, WalletError> {
 }
 
 fn confirm(p: &SendPreview) -> Result<bool, WalletError> {
+    let what = match p.kind.as_str() {
+        "shield" => "Shield mined/transparent coins into this wallet's Sapling address",
+        "shielded" => "Send from shielded (Sapling) funds",
+        _ => "Send from transparent funds",
+    };
+    println!("  {what}");
     println!("  To:          {}", p.to);
+    if let Some(m) = &p.memo {
+        println!("  Memo:        {m}");
+    }
     println!("  Amount:      {} ZMR", format_zmr(p.amount));
     println!("  Fee:         {} ZMR (ZIP-317{})", format_zmr(p.fee),
         if p.dust_added_to_fee > 0 { format!(", includes {} zats dust change", p.dust_added_to_fee) } else { String::new() });
@@ -117,7 +153,7 @@ fn confirm(p: &SendPreview) -> Result<bool, WalletError> {
         Some(a) => println!("  Change:      {} ZMR -> {} (this wallet)", format_zmr(p.change), a),
         None => println!("  Change:      none"),
     }
-    println!("  Inputs:      {} ({} ZMR)", p.inputs, format_zmr(p.total_in));
+    println!("  Inputs:      {} transparent, {} shielded notes ({} ZMR)", p.inputs, p.notes, format_zmr(p.total_in));
     println!("  Total spent: {} ZMR", format_zmr(p.amount + p.fee));
     print!("Send? Type 'yes' to confirm: ");
     std::io::stdout().flush()?;
@@ -156,11 +192,11 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             println!("\nFirst receive address: {}", w.addresses()[0].address);
             return Ok(());
         }
-        Cmd::Restore => {
+        Cmd::Restore { birthday } => {
             let words = read_secret("Seed phrase (24 words): ", "ZWALLET_SEED")?;
             Wallet::validate_seed_phrase(&words)?;
             let pw = passphrase(true)?;
-            let mut w = Wallet::restore(&path, &pw, &words, network, rpc)?;
+            let mut w = Wallet::restore_with_birthday(&path, &pw, &words, network, rpc, birthday)?;
             println!("Restored {} wallet at {}", network, w.path().display());
             match w.sync() {
                 Ok(r) => println!("Synced to height {}: {} addresses, {} UTXOs", r.tip_height, w.addresses().len(), r.utxos),
@@ -184,7 +220,7 @@ fn run(cli: Cli) -> Result<(), WalletError> {
     }
 
     match cli.cmd {
-        Cmd::New | Cmd::Restore => unreachable!(),
+        Cmd::New | Cmd::Restore { .. } => unreachable!(),
         Cmd::Import { label } => {
             let wif = read_secret("WIF private key: ", "ZWALLET_WIF")?;
             let a = w.import_wif(&wif, label)?;
@@ -208,6 +244,7 @@ fn run(cli: Cli) -> Result<(), WalletError> {
                 println!("Mined, must be shielded: {} ZMR  (Mainnet rule; on Testnet, --testnet-allow-unshielded-coinbase spends it directly)", format_zmr(b.coinbase_shield_only));
             }
             println!("Pending change:    {} ZMR", format_zmr(b.pending_incoming));
+            println!("Shielded (Sapling): {} ZMR spendable, {} ZMR pending", format_zmr(b.shielded_spendable), format_zmr(b.shielded_pending));
             println!("Total:             {} ZMR", format_zmr(b.total));
         }
         Cmd::History { limit } => {
@@ -218,17 +255,24 @@ fn run(cli: Cli) -> Result<(), WalletError> {
                     h.height.map(|x| x.to_string()).unwrap_or_else(|| "pending".into()),
                     sign, format_zmr(h.net.unsigned_abs()),
                     h.fee.map(|f| format!(" fee {}", format_zmr(f))).unwrap_or_default(),
-                    if h.is_coinbase { " coinbase" } else { "" },
+                    if h.is_coinbase { " coinbase" } else if h.shielded { " shielded" } else { "" },
                     if h.counterparties.is_empty() { String::new() } else { format!(" to {}", h.counterparties.join(",")) });
+                for m in &h.memos {
+                    println!("    memo: {m}");
+                }
             }
         }
         Cmd::Receive { new } => {
             let a = if new { w.new_receive_address()? } else { w.receive_address()? };
             println!("{}", a.address);
         }
-        Cmd::Send { address, amount, yes } => {
+        Cmd::Send { address, amount, memo, from_shielded, yes } => {
             let z = parse_zmr(&amount)?;
-            let p = w.preview_send(&address, z)?;
+            let p = if from_shielded {
+                w.preview_send_shielded(&address, z, memo.as_deref())?
+            } else {
+                w.preview_send_memo(&address, z, memo.as_deref())?
+            };
             if !yes && !confirm(&p)? {
                 println!("Cancelled.");
                 return Ok(());
@@ -244,6 +288,23 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             }
             let s = w.confirm_send(&p)?;
             println!("Sent. txid {}", s.txid);
+        }
+        Cmd::ZAddress { new } => {
+            let a = if new { w.new_sapling_address()? } else { w.sapling_address()? };
+            println!("{}", a.address);
+        }
+        Cmd::Shield { yes } => {
+            let p = w.preview_shield()?;
+            if !yes && !confirm(&p)? {
+                println!("Cancelled.");
+                return Ok(());
+            }
+            let s = w.confirm_send(&p)?;
+            println!("Shielding sent. txid {}", s.txid);
+        }
+        Cmd::Rescan { birthday } => {
+            let r = w.rescan(birthday)?;
+            println!("Rescanned to height {}", r.tip_height);
         }
         Cmd::Status => {
             let s = w.node_status();
