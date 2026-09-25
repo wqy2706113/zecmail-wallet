@@ -327,11 +327,64 @@ fn run(cli: Cli) -> Result<(), WalletError> {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::FAILURE
-        }
+    // Double-clicked in Explorer, Windows gives this process a console of its
+    // own and closes it the moment we exit, so the user only saw a flash.
+    // In that case say what this program is and wait for Enter.
+    let own_console = launched_in_own_console() && std::io::stdin().is_terminal();
+    if own_console && std::env::args_os().len() <= 1 {
+        println!("This is the Zecnero command-line wallet. It is used from a terminal, for example:\n");
+        println!("    zecnero-wallet.exe balance");
+        println!("    zecnero-wallet.exe --help\n");
+        println!("Looking for the desktop app? Download zecnero-wallet-gui-<version>-win64.zip,");
+        println!("extract the whole folder and run zecnero-wallet-gui.exe from it.\n");
+        let _ = <Cli as clap::CommandFactory>::command().print_help();
+        pause();
+        return ExitCode::SUCCESS;
     }
+    let code = match Cli::try_parse() {
+        Ok(cli) => match run(cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(e) => {
+            let _ = e.print();
+            if e.use_stderr() {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+    };
+    if own_console {
+        pause();
+    }
+    code
+}
+
+fn pause() {
+    print!("\nPress Enter to close this window.");
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stdin().lock().read_line(&mut String::new());
+}
+
+/// True when this process is the only one attached to its console, which is
+/// what happens when it is started from Explorer rather than a terminal.
+#[cfg(windows)]
+fn launched_in_own_console() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    }
+    let mut ids = [0u32; 2];
+    // SAFETY: the buffer holds `ids.len()` entries.
+    let n = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
+    n == 1
+}
+
+#[cfg(not(windows))]
+fn launched_in_own_console() -> bool {
+    false
 }
