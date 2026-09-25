@@ -222,6 +222,7 @@ pub struct Wallet {
     data: WalletData,
     keys: HashMap<String, KeyEntry>,
     sapling_keys: crate::sapling::SaplingKeys,
+    progress: std::sync::Arc<crate::sapling::ScanProgress>,
     order: Vec<String>,
     utxos: Vec<Utxo>,
     tip: u32,
@@ -354,6 +355,7 @@ impl Wallet {
             data,
             keys: HashMap::new(),
             sapling_keys,
+            progress: Default::default(),
             order: vec![],
             utxos: vec![],
             tip: 0,
@@ -685,7 +687,7 @@ impl Wallet {
         self.tip = tip;
         self.utxos = classified;
         let mut st = self.data.sapling.take().unwrap_or_else(|| crate::sapling::SaplingState::new(1));
-        let res = crate::sapling::scan(&mut st, &self.sapling_keys, &rpc, tip);
+        let res = crate::sapling::scan(&mut st, &self.sapling_keys, &rpc, tip, &self.progress);
         self.data.sapling = Some(st);
         self.save()?;
         res?;
@@ -740,6 +742,13 @@ impl Wallet {
 
     /// Forget shielded scan state and rescan from `birthday` (default: the current
     /// birthday). Transparent state always comes fresh from the node. v2.1.
+    /// A handle for polling scan progress from another thread (`scanned` / `target`
+    /// heights) while `sync`, `rescan` or `balance` runs. Take it before locking the wallet
+    /// for the long call. v2.2.
+    pub fn scan_progress(&self) -> std::sync::Arc<crate::sapling::ScanProgress> {
+        self.progress.clone()
+    }
+
     pub fn rescan(&mut self, birthday: Option<u32>) -> Result<SyncReport> {
         let st = self.data.sapling.as_mut().ok_or_else(|| WalletError::Internal("no sapling state".into()))?;
         let b = birthday.unwrap_or(st.birthday).max(1);
@@ -975,6 +984,28 @@ impl Wallet {
         }
     }
 
+    /// Sweep only the coins of one wallet address (e.g. a just-imported key) to `to`.
+    /// Mature coinbase is included only with the unshielded-coinbase opt-in; otherwise use
+    /// `preview_shield_from`. v2.2.
+    pub fn preview_sweep_from(&mut self, from: &str, to: &str) -> Result<SendPreview> {
+        if !self.keys.contains_key(from.trim()) {
+            return Err(WalletError::InvalidAddress(format!("{from} is not an address of this wallet")));
+        }
+        let dest = keys::parse_destination(self.data.network, to)?;
+        self.sync()?;
+        let coins: Vec<Coin> = self.spendable_coins().into_iter().filter(|c| c.address == from.trim()).collect();
+        let plan = tx::select_sweep(&coins)?;
+        self.make_preview(to, dest, plan, true)
+    }
+
+    /// As `preview_shield`, limited to the coins of one wallet address. v2.2.
+    pub fn preview_shield_from(&mut self, from: &str) -> Result<SendPreview> {
+        if !self.keys.contains_key(from.trim()) {
+            return Err(WalletError::InvalidAddress(format!("{from} is not an address of this wallet")));
+        }
+        self.shield_impl(Some(from.trim().to_string()))
+    }
+
     pub fn preview_sweep(&mut self, to: &str) -> Result<SendPreview> {
         let dest = keys::parse_destination(self.data.network, to)?;
         self.sync()?;
@@ -997,6 +1028,10 @@ impl Wallet {
     /// wallet's own Sapling address. This is how mined coins become spendable under the
     /// Mainnet rule. v2.1.
     pub fn preview_shield(&mut self) -> Result<SendPreview> {
+        self.shield_impl(None)
+    }
+
+    fn shield_impl(&mut self, from: Option<String>) -> Result<SendPreview> {
         self.sync()?;
         let locked = self.locked();
         let target = self.tip + 1;
@@ -1005,6 +1040,7 @@ impl Wallet {
             .iter()
             .filter(|u| !locked.contains(&format!("{}:{}", u.node.txid, u.node.output_index)))
             .filter(|u| !u.coinbase || target.saturating_sub(u.node.height) >= COINBASE_MATURITY)
+            .filter(|u| from.as_ref().is_none_or(|f| &u.node.address == f))
             .map(|u| Coin {
                 txid: u.node.txid.clone(),
                 vout: u.node.output_index,

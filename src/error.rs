@@ -55,6 +55,8 @@ pub enum WalletError {
     NonLoopbackRpc(String),
     #[error("node RPC error {code}: {message}")]
     Rpc { code: i64, message: String },
+    #[error("could not get the Sapling parameters: {0}")]
+    ParamsDownload(String),
     #[error("I/O error: {0}")]
     Io(String),
     #[error("internal error: {0}")]
@@ -88,6 +90,7 @@ impl WalletError {
             NodeNetworkMismatch { .. } => "NodeNetworkMismatch",
             NonLoopbackRpc(_) => "NonLoopbackRpc",
             Rpc { .. } => "Rpc",
+            ParamsDownload(_) => "ParamsDownload",
             Io(_) => "Io",
             Internal(_) => "Internal",
         }

@@ -311,3 +311,15 @@ pub enum WalletError {
     else downloaded from https://downloads.zecnero.org/. Every copy is BLAKE2b-checked against
     zcash_proofs' pinned hashes. The first shielded confirm can therefore take a while.
   - Orchard/unified addresses are refused (`ShieldedNotSupported`): Orchard is gated.
+- v2.2 (2026-09-24), additive only:
+  - New error `WalletError::ParamsDownload(String)` (kind `"ParamsDownload"`). Sapling
+    parameter fetches are now over HTTPS (rustls), and failures are no longer reported as
+    `NodeUnreachable`.
+  - `Wallet::preview_sweep_from(&mut self, from: &str, to: &str)`: sweeps only the coins
+    of one wallet address, e.g. a just-imported key. Coinbase is included only with the
+    opt-in.
+  - `Wallet::preview_shield_from(&mut self, from: &str)`: shields only that address's coins,
+    including mature coinbase.
+  - `Wallet::scan_progress(&self) -> Arc<ScanProgress>` (`scanned`/`target` AtomicU32
+    heights). Take the handle before a long `sync`/`rescan`/`balance` and poll it from
+    another thread.

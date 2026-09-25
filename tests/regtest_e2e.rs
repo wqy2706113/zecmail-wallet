@@ -126,6 +126,12 @@ fn regtest_mine_mature_send_confirm_sweep() {
     a.confirm_send(&p2).unwrap();
     mine(&rpc, 1, elsewhere);
     let before = a.balance().unwrap().spendable;
+    // Sweep limited to the imported key: exactly its one 0.5 ZMR coin.
+    let sw = a.preview_sweep_from(&imported.address, &b0).unwrap();
+    assert_eq!((sw.inputs, sw.amount, sw.fee, sw.change), (1, 50_000_000 - 10_000, 10_000, 0));
+    let sh = a.preview_shield_from(&imported.address).unwrap();
+    assert_eq!((sh.inputs, sh.amount, sh.fee), (1, 50_000_000 - 15_000, 15_000));
+    assert!(a.preview_sweep_from("nmH2sBPxwa1KyUGqPf37WMsk9ZQrWM7uZ68", &b0).is_err());
     assert_eq!(before, ba.spendable - p2.fee); // self-send: only the fee leaves
     // Spend nearly everything: needs every coin, including the imported key's.
     let p3 = a.preview_send(&b0, before - 15_000 - 20_000).unwrap();

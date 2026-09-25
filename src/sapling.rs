@@ -34,6 +34,13 @@ use crate::params::Network;
 use crate::rpc::Rpc;
 
 pub const REORG_DEPTH: u32 = 20;
+
+/// Scan progress readable from another thread while `sync`/`rescan` runs (API v2.2).
+#[derive(Debug, Default)]
+pub struct ScanProgress {
+    pub scanned: std::sync::atomic::AtomicU32,
+    pub target: std::sync::atomic::AtomicU32,
+}
 pub type Tree = CommitmentTree<Node, 32>;
 pub type Witness = IncrementalWitness<Node, 32>;
 
@@ -318,7 +325,15 @@ fn initial_point(rpc: &Rpc, birthday: u32) -> Result<ScanPoint> {
 }
 
 /// Brings `state` up to `tip`, handling reorgs up to REORG_DEPTH.
-pub fn scan(state: &mut SaplingState, keys: &SaplingKeys, rpc: &Rpc, tip: u32) -> Result<ScanReport> {
+pub fn scan(
+    state: &mut SaplingState,
+    keys: &SaplingKeys,
+    rpc: &Rpc,
+    tip: u32,
+    progress: &ScanProgress,
+) -> Result<ScanReport> {
+    use std::sync::atomic::Ordering::Relaxed;
+    progress.target.store(tip, Relaxed);
     let mut report = ScanReport::default();
     if state.tip.is_none() {
         state.tip = Some(initial_point(rpc, state.birthday)?);
@@ -410,6 +425,7 @@ pub fn scan(state: &mut SaplingState, keys: &SaplingKeys, rpc: &Rpc, tip: u32) -
                 n.witness = witness_hex(w);
             }
         }
+        progress.scanned.store(h, Relaxed);
         let point = ScanPoint { height: h, block_hash: block_hash_at(rpc, h)?, tree: tree_hex(&tree), notes: notes.clone() };
         if let Some(old) = state.tip.replace(point) {
             state.history.push_back(old);
@@ -492,23 +508,30 @@ pub fn load_prover() -> Result<zcash_proofs::prover::LocalTxProver> {
 }
 
 fn download(name: &str, hash: &str) -> Result<Vec<u8>> {
-    let url = format!("{PARAMS_MIRROR}/{name}");
+    let dir = dirs::data_dir()
+        .map(|d| d.join("zecnero-wallet").join("params"))
+        .ok_or_else(|| WalletError::ParamsDownload("no data directory to store the parameters in".into()))?;
+    download_to(PARAMS_MIRROR, name, hash, &dir)
+}
+
+/// Downloads `base/name`, checks its BLAKE2b-512 against `hash`, and only then stores it
+/// atomically as `dir/name`. Any failure is `ParamsDownload`, never a node error.
+pub fn download_to(base: &str, name: &str, hash: &str, dir: &Path) -> Result<Vec<u8>> {
+    let url = format!("{base}/{name}");
+    let err = |m: String| WalletError::ParamsDownload(m);
     let resp = ureq::get(&url)
-        .timeout(std::time::Duration::from_secs(600))
+        .timeout(std::time::Duration::from_secs(900))
         .call()
-        .map_err(|e| WalletError::NodeUnreachable(format!("downloading {url}: {e}")))?;
+        .map_err(|e| err(format!("downloading {url}: {e}")))?;
     let mut b = Vec::new();
     resp.into_reader()
         .take(200 * 1024 * 1024)
         .read_to_end(&mut b)
-        .map_err(|e| WalletError::Io(e.to_string()))?;
+        .map_err(|e| err(format!("reading {url}: {e}")))?;
     if blake2b_hex(&b) != hash {
-        return Err(WalletError::Internal(format!("{name} from {url} failed its BLAKE2b check; not used")));
+        return Err(err(format!("{name} from {url} failed its BLAKE2b check ({} bytes); not used", b.len())));
     }
-    if let Some(d) = dirs::data_dir() {
-        let dir = d.join("zecnero-wallet").join("params");
-        let _ = crate::storage::atomic_write(&dir.join(name), &b);
-    }
+    crate::storage::atomic_write(&dir.join(name), &b).map_err(|e| err(format!("saving {name}: {e}")))?;
     Ok(b)
 }
 
@@ -533,6 +556,26 @@ mod tests {
     fn empty_tree_state_parses() {
         let t = tree_from_hex("000000").unwrap();
         assert_eq!(t.size(), 0);
+    }
+
+    /// Real download from the Zecnero mirror into an empty directory. Network test.
+    #[test]
+    #[ignore = "downloads ~51 MB from downloads.zecnero.org"]
+    fn params_download_from_mirror_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, hash) in [("sapling-output.params", SAPLING_OUTPUT_HASH), ("sapling-spend.params", SAPLING_SPEND_HASH)] {
+            let b = download_to(PARAMS_MIRROR, name, hash, dir.path()).unwrap();
+            println!("{name}: {} bytes, BLAKE2b ok", b.len());
+            assert!(read_verified(&dir.path().join(name), hash).is_some());
+        }
+        // A wrong hash is refused and nothing is stored.
+        let d2 = tempfile::tempdir().unwrap();
+        let e = download_to(PARAMS_MIRROR, "sapling-output.params", SAPLING_SPEND_HASH, d2.path()).unwrap_err();
+        assert!(matches!(e, WalletError::ParamsDownload(_)), "{e:?}");
+        assert!(!d2.path().join("sapling-output.params").exists());
+        // An unreachable mirror is a ParamsDownload error, not a node error.
+        let e = download_to("https://127.0.0.1:9", "sapling-output.params", SAPLING_OUTPUT_HASH, d2.path()).unwrap_err();
+        assert!(matches!(e, WalletError::ParamsDownload(_)), "{e:?}");
     }
 
     #[test]
