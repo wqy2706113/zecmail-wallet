@@ -65,6 +65,9 @@ debug = 0
 
 [profile.release]
 debug = 0
+# The mingw import stubs carry the build directory in their COFF symbol
+# names ("_head__home_<user>_..."), which --remap-path-prefix cannot reach.
+strip = "symbols"
 
 [profile.dev.package.argon2]
 opt-level = 3
