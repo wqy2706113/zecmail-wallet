@@ -1,16 +1,31 @@
 # zecnero-wallet status
 
-## Phase 2 (Mainnet-equivalent wallet), estimate 2026-09-24
-| # | Item | Estimate | State |
-|---|------|----------|-------|
-| 1 | Live proof, current release build | ~1.5 h once unblocked | BLOCKED: miner WIF is not in ~/.config/zecnero/ (only zecnerod.toml, zecnero-bridge.toml). Coinbase at height 1 matures at tip 100; tip was 63 (~45 min at 75 s) |
-| 2 | Mainnet coinbase rule by default; opt-in flag; drop genesis detection | 2 h | not started |
-| 3 | Sapling: addresses, scan, witnesses, send, shield, memos, params | 3-4 days | activation checked (below); params decision pending |
-| 4 | GUI parity (WIF sweep, Shield, split balance, birthday restore, rescan) | 1-1.5 days | after 3 |
-| 5 | SLIP-44 proposal, shielded ZIP-317, reorg to 20, maturity | 0.5-1 day | not started |
-| 6 | E2E Regtest + throwaway Testnet with Mainnet rule, then live rerun | 1 day | after 3 |
-| 7 | Packaging, path check, SHA256SUMS | 2 h | last |
-Total: about 6-8 working days. Item 3 is the long pole and the main risk (note witnesses and spend proofs).
+## Phase 2 (Mainnet-equivalent wallet): progress 2026-09-24 (evening)
+| # | Item | State |
+|---|------|-------|
+| 1 | Live proof, released build | WAITING on maturity: live tip 85, the first coinbase matures at tip 100 (blocks are currently ~2-3 min apart). Step 1 passed; the miner WIF is imported into a scratchpad CLI wallet (it resolves to nmNLhptc...); GUI wallet A was created through the released GUI |
+| 2 | Mainnet coinbase rule on every network | DONE (97f034e). Opt-in `--testnet-allow-unshielded-coinbase`, session-only; genesis detection removed |
+| 3 | Sapling (library + CLI) | DONE for the minimal scope (98993d7): address, scan, balance, shield, z->z with memo, z->t, t->z, rescan, restore with birthday. Regtest e2e with the Mainnet rule ON passes, balances exact |
+| 4 | GUI parity | handed to the GUI agent (API.md v2.1) |
+| 5 | Reorg <= 20 / maturity / SLIP-44 | Reorg: Sapling state keeps 21 checkpoints; a 3-block invalidateblock reorg test passes. Maturity 100 (unchanged, tested). SLIP-44 proposal below |
+| 6 | Throwaway Testnet e2e + live rerun | not started |
+| 7 | Packaging | not started |
+
+### SLIP-44 proposal (not applied; Mainnet stays refused)
+Propose **8733** (Zecnero's P2P port, easy to remember). Checked 2026-09-24 against the
+SLIP-44 registry (slip-0044.md, 1521 lines): 8733 is unassigned. Its neighbours 8732 (BLN)
+and 8738 (ALPH) are taken. No existing entry uses the symbol ZMR or the name Zecnero. If
+you confirm, register it upstream with a SLIP-44 PR and change
+`vendor/zcash_protocol/src/constants/mainnet.rs COIN_TYPE` in zecnerod. Only then enable
+Mainnet in the wallet.
+
+### Tests (exact commands)
+```
+cargo test                                                        # 22 unit + lock
+cargo test --release --test regtest_e2e -- --ignored --nocapture       # transparent, node allows unshielded coinbase, wallet opts in
+cargo test --release --test regtest_shielded -- --ignored --nocapture  # Mainnet rule ON: shield, z->z memo, z->t, t->z, restore, rescan
+cargo test --release --test regtest_reorg -- --ignored --nocapture     # 3-block reorg under a shielded note
+```
 
 Sapling activation (item 3 precondition), zecnerod 33e177fd7:
 - `zebra-chain/src/parameters/constants.rs:82` Testnet NU6 = Height(1); `:90` Mainnet NU6 = Height(1).
