@@ -1,4 +1,5 @@
-//! Transparent-only Zecnero wallet. See API.md for the stable public API.
+//! Zecnero wallet: transparent and Sapling, with keys, scanning and signing on this computer.
+//! See API.md for the stable public API.
 
 pub mod error;
 pub mod keys;
@@ -7,16 +8,18 @@ pub mod rpc;
 pub mod sapling;
 pub mod shield;
 pub mod storage;
+pub mod sync;
 pub mod tx;
 pub mod wallet;
 
 pub use error::{Result, WalletError};
 pub use keys::SeedPhrase;
 pub use params::{Network, COINBASE_MATURITY, ZECNERO_BRANCH_ID};
-pub use rpc::RpcConfig;
+pub use rpc::{Health, NodeMode, RpcConfig, PUBLIC_NODE_URL};
+pub use sync::{send_gate, NodeView, SyncJob, SyncOutcome, WalletSyncState};
 pub use tx::FEE_CAP;
 pub use wallet::{
-    default_wallet_path, is_synced, node_status, AddressInfo, AddressKind, Balance, HistoryEntry, NodeStatus, Payment,
+    default_wallet_path, is_synced, is_synced_mode, node_status, AddressInfo, AddressKind, Balance, HistoryEntry, NodeStatus, Payment,
     SendPreview, SentTransaction, SignedTransaction, SyncReport, Wallet, Zatoshis, MAX_RECIPIENTS,
 };
 

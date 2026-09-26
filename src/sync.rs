@@ -1,0 +1,369 @@
+//! Syncing in three steps, so that a caller keeping the wallet behind a lock never holds
+//! that lock during network I/O (API v3):
+//!
+//! 1. [`crate::Wallet::begin_sync`]: local and quick. Copies what the round needs.
+//! 2. [`SyncJob::run`]: all the network I/O, with no access to the wallet.
+//! 3. [`crate::Wallet::finish_sync`]: local and quick. Applies the results and saves.
+//!
+//! One round asks the node for its tip, the transparent state of the wallet's addresses
+//! (by address: the node learns them) and then downloads blocks for the Sapling scan
+//! (every block: the node learns nothing about which notes are the wallet's). A round
+//! stops after its time budget; `done` says whether the wallet has caught up.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ::sapling::zip32::DiversifiableFullViewingKey;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::error::{Result, WalletError};
+use crate::keys::Chain;
+use crate::params::Network;
+use crate::rpc::{Health, NodeMode, NodeUtxo, Rpc, RpcConfig};
+use crate::sapling::{self, SaplingState, ScanProgress, ScanReport, TxInfo, REORG_DEPTH};
+
+/// What the node reported in the last successful round.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct NodeView {
+    pub tip: u32,
+    pub best_block_hash: Option<String>,
+    /// zecnerod's time-based estimate. Information only; never used to decide anything.
+    pub verification_progress: Option<f64>,
+    /// Connected peers: `getpeerinfo` on your own node, `/health` on the public node.
+    pub peers: Option<u32>,
+    /// The public node's `/health`, when it serves one.
+    pub health: Option<Health>,
+    /// Unix seconds.
+    pub at: u64,
+}
+
+/// How far the wallet has got, for status displays and the send gate (API v3).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WalletSyncState {
+    /// First block the Sapling scan covers.
+    pub birthday: u32,
+    /// Last block scanned for Sapling notes (None before the first scan).
+    pub scanned_height: Option<u32>,
+    /// Node tip at the last transparent refresh (0: never).
+    pub transparent_height: u32,
+    /// Node tip at the last successful sync round.
+    pub node_tip: Option<u32>,
+    /// Scanned height and transparent height both equal the node's tip.
+    pub caught_up: bool,
+}
+
+/// How old a node view may be for sending.
+pub const NODE_VIEW_MAX_AGE_SECS: u64 = 600;
+
+/// The send gate: the wallet must have scanned exactly to the node's tip, its transparent
+/// state must be from that tip, and the node must have peers where that is known. It
+/// never looks at zecnerod's time-based `verificationprogress`.
+pub fn send_gate(network: Network, mode: NodeMode, s: &WalletSyncState, node: Option<&NodeView>, now: u64) -> Result<()> {
+    let Some(node) = node else {
+        return Err(WalletError::NotSynced("the wallet has not reached the node yet".into()));
+    };
+    if now.saturating_sub(node.at) > NODE_VIEW_MAX_AGE_SECS {
+        return Err(WalletError::NotSynced("no recent answer from the node".into()));
+    }
+    let tip = node.tip;
+    match s.scanned_height {
+        Some(h) if h == tip => {}
+        Some(h) => return Err(WalletError::NotSynced(format!("the wallet has scanned to block {h} of {tip}"))),
+        None => return Err(WalletError::NotSynced(format!("the wallet has not scanned any blocks yet (node at {tip})"))),
+    }
+    if s.transparent_height != tip {
+        return Err(WalletError::NotSynced(format!(
+            "the transparent balance is from block {}, the node is at {tip}",
+            s.transparent_height
+        )));
+    }
+    let health = node.health.as_ref();
+    match mode {
+        NodeMode::OwnNode => {
+            if network != Network::Regtest && node.peers == Some(0) {
+                return Err(WalletError::NotSynced("your node has no peers, so its tip may be old".into()));
+            }
+        }
+        // A Regtest node never has peers, so it never reports itself synced.
+        NodeMode::Public | NodeMode::Custom if network == Network::Regtest => {}
+        NodeMode::Public | NodeMode::Custom => {
+            let who = if mode == NodeMode::Public { "the public node" } else { "the node" };
+            if health.and_then(|h| h.synced) == Some(false) {
+                return Err(WalletError::NotSynced(format!("{who} is still catching up with the network")));
+            }
+            let peers = health.and_then(|h| h.peers).or(node.peers);
+            if peers == Some(0) {
+                return Err(WalletError::NotSynced(format!("{who} has no peers, so its tip may be old")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A node's answers to the status calls.
+pub(crate) struct Probe {
+    pub view: NodeView,
+    pub chain: String,
+}
+
+/// Asks the node for its tip and checks it serves `network`. The genesis check costs a
+/// call, so the wallet does it once per node.
+pub(crate) fn probe(rpc: &Rpc, network: Network, check_genesis: bool) -> Result<Probe> {
+    let info = rpc.blockchain_info()?;
+    let chain = info.get("chain").and_then(Value::as_str).unwrap_or("").to_string();
+    if chain != network.node_chain_name() {
+        return Err(WalletError::NodeNetworkMismatch { wallet: network, node: chain });
+    }
+    if check_genesis {
+        let genesis = rpc.block_hash(0)?;
+        let is_regtest = genesis == crate::params::REGTEST_GENESIS_HASH;
+        if is_regtest != (network == Network::Regtest) {
+            return Err(WalletError::NodeNetworkMismatch {
+                wallet: network,
+                node: if is_regtest { "Regtest".into() } else { format!("test (genesis {genesis})") },
+            });
+        }
+    }
+    // The node must be signing-compatible with us: next block's branch id is Zecnero's.
+    if let Some(next) = info.pointer("/consensus/nextblock").and_then(Value::as_str) {
+        if u32::from_str_radix(next, 16).ok() != Some(crate::params::ZECNERO_BRANCH_ID) {
+            return Err(WalletError::Internal(format!("node reports next-block branch id {next}, expected 01524d5a")));
+        }
+    }
+    let tip = info
+        .get("blocks")
+        .and_then(Value::as_u64)
+        .map(|b| b as u32)
+        .ok_or_else(|| WalletError::Internal("getblockchaininfo without blocks".into()))?;
+    let peer_count = || {
+        rpc.call("getpeerinfo", json!([])).ok().and_then(|v| {
+            v.as_array().map(|a| {
+                a.iter()
+                    .filter(|p| p.get("connection_state").and_then(Value::as_str).is_none_or(|c| c == "connected"))
+                    .count() as u32
+            })
+        })
+    };
+    let (peers, health) = match rpc.config().mode {
+        NodeMode::OwnNode => (peer_count(), None),
+        // The public node does not allow getpeerinfo (it lists peer IPs): /health only.
+        NodeMode::Public => match rpc.health() {
+            Ok(h) => (h.as_ref().and_then(|h| h.peers), h),
+            Err(e @ WalletError::NodeBusy(_)) => return Err(e),
+            Err(_) => (None, None),
+        },
+        NodeMode::Custom => match rpc.health() {
+            Ok(Some(h)) => (h.peers, Some(h)),
+            _ => (peer_count(), None),
+        },
+    };
+    Ok(Probe {
+        view: NodeView {
+            tip,
+            best_block_hash: info.get("bestblockhash").and_then(Value::as_str).map(str::to_string),
+            verification_progress: info.get("verificationprogress").and_then(Value::as_f64),
+            peers,
+            health,
+            at: crate::wallet::now(),
+        },
+        chain,
+    })
+}
+
+/// Everything one sync round needs, copied out of the wallet (no secrets beyond the
+/// Sapling viewing key).
+pub struct SyncJob {
+    pub(crate) network: Network,
+    pub(crate) rpc: RpcConfig,
+    pub(crate) check_genesis: bool,
+    /// Every transparent address of the wallet.
+    pub(crate) known: Vec<String>,
+    /// The next unused addresses of each chain (gap limit).
+    pub(crate) lookahead: Vec<(Chain, u32, String)>,
+    /// Transparent transactions already on file, with their heights.
+    pub(crate) stored: HashMap<String, Option<u32>>,
+    pub(crate) pending: Vec<String>,
+    pub(crate) sapling: SaplingState,
+    pub(crate) sapling_gen: u64,
+    pub(crate) dfvk: DiversifiableFullViewingKey,
+    pub(crate) progress: Arc<ScanProgress>,
+}
+
+pub(crate) struct TransparentFetch {
+    pub tip: u32,
+    /// Look-ahead addresses that turned out to be used.
+    pub used: Vec<(Chain, u32)>,
+    /// Every transaction of the known addresses, and of their unspent outputs.
+    pub txids: Vec<String>,
+    pub utxos: Vec<NodeUtxo>,
+    pub fetched: Vec<TxInfo>,
+}
+
+/// The network results of a round, applied by [`crate::Wallet::finish_sync`].
+pub struct SyncOutcome {
+    pub(crate) probe: Result<Probe>,
+    pub(crate) transparent: Option<Result<TransparentFetch>>,
+    pub(crate) mempool: Option<HashSet<String>>,
+    pub(crate) sapling: SaplingState,
+    pub(crate) sapling_gen: u64,
+    pub(crate) scan: Option<Result<ScanReport>>,
+    pub(crate) rpc: RpcConfig,
+}
+
+impl SyncJob {
+    /// Runs the round's network I/O. The Sapling scan stops after about `budget`.
+    pub fn run(self, budget: Option<Duration>) -> SyncOutcome {
+        let mut out = SyncOutcome {
+            probe: Err(WalletError::Internal("not run".into())),
+            transparent: None,
+            mempool: None,
+            sapling: self.sapling.clone(),
+            sapling_gen: self.sapling_gen,
+            scan: None,
+            rpc: self.rpc.clone(),
+        };
+        let rpc = match Rpc::new(self.rpc.clone()) {
+            Ok(r) => r,
+            Err(e) => {
+                out.probe = Err(e);
+                return out;
+            }
+        };
+        out.probe = probe(&rpc, self.network, self.check_genesis);
+        let Ok(p) = &out.probe else { return out };
+        let tip = p.view.tip;
+        out.transparent = Some(self.fetch_transparent(&rpc, tip));
+        if !self.pending.is_empty() {
+            out.mempool = rpc.raw_mempool().ok().map(|v| v.into_iter().collect());
+        }
+        let mut st = self.sapling;
+        out.scan = Some(sapling::scan(&mut st, self.network, &self.dfvk, &rpc, tip, &self.progress, budget));
+        out.sapling = st;
+        out
+    }
+
+    fn fetch_transparent(&self, rpc: &Rpc, tip: u32) -> Result<TransparentFetch> {
+        let end = tip.max(1);
+        // Gap limit: which look-ahead addresses have any transaction. One call for all of
+        // them; per address only when that finds something.
+        let all: Vec<String> = self.lookahead.iter().map(|(_, _, a)| a.clone()).collect();
+        let mut used = vec![];
+        if !rpc.address_txids(&all, 1, end)?.is_empty() {
+            let calls: Vec<(&str, Value)> = self
+                .lookahead
+                .iter()
+                .map(|(_, _, a)| ("getaddresstxids", json!([{"addresses": [a], "start": 1, "end": end}])))
+                .collect();
+            for ((chain, i, _), r) in self.lookahead.iter().zip(rpc.batch(&calls)?) {
+                if r?.as_array().is_some_and(|a| !a.is_empty()) {
+                    used.push((*chain, *i));
+                }
+            }
+        }
+        let mut txids = rpc.address_txids(&self.known, 1, end)?;
+        let utxos = rpc.address_utxos(&self.known)?;
+        // A coin's own transaction is needed too (coinbase or not), listed or not.
+        for u in &utxos {
+            if !txids.contains(&u.txid) {
+                txids.push(u.txid.clone());
+            }
+        }
+        // Details only for transactions that are new or still within reorg reach.
+        let settled = |h: Option<u32>| h.is_some_and(|h| h + REORG_DEPTH < tip);
+        let mut want: Vec<&String> = txids.iter().filter(|t| !self.stored.get(*t).is_some_and(|h| settled(*h))).collect();
+        want.sort();
+        want.dedup();
+        let calls: Vec<(&str, Value)> = want.iter().map(|t| ("getrawtransaction", json!([t, 1]))).collect();
+        let mut fetched = vec![];
+        for (t, r) in want.iter().zip(rpc.batch(&calls)?) {
+            fetched.push(tx_info_from_verbose(self.network, &r?, &self.dfvk).map_err(|e| {
+                WalletError::Internal(format!("transaction {t}: {e}"))
+            })?);
+        }
+        Ok(TransparentFetch { tip, used, txids, utxos, fetched })
+    }
+}
+
+/// A `getrawtransaction <txid> 1` answer as a history record (parsed from its `hex`).
+pub fn tx_info_from_verbose(network: Network, v: &Value, dfvk: &DiversifiableFullViewingKey) -> Result<TxInfo> {
+    let raw = v
+        .get("hex")
+        .and_then(Value::as_str)
+        .and_then(|h| hex::decode(h).ok())
+        .ok_or_else(|| WalletError::Internal("getrawtransaction without hex".into()))?;
+    let tx = zcash_primitives::transaction::Transaction::read(&raw[..], zcash_protocol::consensus::BranchId::Nu6)
+        .map_err(|e| WalletError::Internal(format!("tx parse: {e}")))?;
+    let height = v.get("height").and_then(Value::as_i64).filter(|h| *h > 0).map(|h| h as u32);
+    let time = v.get("blocktime").or_else(|| v.get("time")).and_then(Value::as_i64);
+    Ok(sapling::tx_info(network, &tx, height, time, dfvk))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(tip: u32, peers: Option<u32>, health: Option<Health>) -> NodeView {
+        NodeView { tip, best_block_hash: None, verification_progress: Some(0.97), peers, health, at: 1000 }
+    }
+
+    fn state(scanned: Option<u32>, t: u32) -> WalletSyncState {
+        WalletSyncState { birthday: 1, scanned_height: scanned, transparent_height: t, node_tip: None, caught_up: false }
+    }
+
+    fn not_synced(r: Result<()>) -> bool {
+        matches!(r, Err(WalletError::NotSynced(_)))
+    }
+
+    #[test]
+    fn gate_own_node() {
+        let m = NodeMode::OwnNode;
+        let net = Network::Testnet;
+        // At the tip with peers: open, whatever verificationprogress says (0.97 here).
+        assert!(send_gate(net, m, &state(Some(2134), 2134), Some(&view(2134, Some(3), None)), 1000).is_ok());
+        // Still scanning, or transparent state from an older tip.
+        assert!(not_synced(send_gate(net, m, &state(Some(2050), 2134), Some(&view(2134, Some(3), None)), 1000)));
+        assert!(not_synced(send_gate(net, m, &state(None, 2134), Some(&view(2134, Some(3), None)), 1000)));
+        assert!(not_synced(send_gate(net, m, &state(Some(2134), 2133), Some(&view(2134, Some(3), None)), 1000)));
+        // No peers on Testnet: closed. Unknown peer count: not held against the node.
+        assert!(not_synced(send_gate(net, m, &state(Some(2134), 2134), Some(&view(2134, Some(0), None)), 1000)));
+        assert!(send_gate(net, m, &state(Some(2134), 2134), Some(&view(2134, None, None)), 1000).is_ok());
+        // Regtest has no peers by design.
+        assert!(send_gate(Network::Regtest, m, &state(Some(5), 5), Some(&view(5, Some(0), None)), 1000).is_ok());
+        // Never reached the node, or a stale answer.
+        assert!(not_synced(send_gate(net, m, &state(Some(5), 5), None, 1000)));
+        assert!(not_synced(send_gate(net, m, &state(Some(5), 5), Some(&view(5, Some(3), None)), 1000 + 601)));
+    }
+
+    #[test]
+    fn gate_public_node() {
+        let m = NodeMode::Public;
+        let net = Network::Testnet;
+        let h = |peers, synced| Some(Health { height: Some(2134), peers: Some(peers), synced: Some(synced), network_height: None });
+        assert!(send_gate(net, m, &state(Some(2134), 2134), Some(&view(2134, Some(8), h(8, true))), 1000).is_ok());
+        assert!(not_synced(send_gate(net, m, &state(Some(2133), 2134), Some(&view(2134, Some(8), h(8, true))), 1000)));
+        // The public node says it is behind, or has no peers.
+        assert!(not_synced(send_gate(net, m, &state(Some(2134), 2134), Some(&view(2134, Some(8), h(8, false))), 1000)));
+        assert!(not_synced(send_gate(net, m, &state(Some(2134), 2134), Some(&view(2134, Some(0), h(0, true))), 1000)));
+        // No /health answer: the scan-equals-tip rule still holds.
+        assert!(send_gate(net, m, &state(Some(2134), 2134), Some(&view(2134, None, None)), 1000).is_ok());
+        assert!(not_synced(send_gate(net, m, &state(Some(10), 2134), Some(&view(2134, None, None)), 1000)));
+        // A Regtest gateway has no peers and says so; that is not held against it.
+        let r = Some(Health { height: Some(5), peers: Some(0), synced: Some(false), network_height: None });
+        assert!(send_gate(Network::Regtest, m, &state(Some(5), 5), Some(&view(5, Some(0), r)), 1000).is_ok());
+    }
+
+    #[test]
+    fn gate_custom_node() {
+        let m = NodeMode::Custom;
+        let net = Network::Testnet;
+        // A plain zecnerod behind TLS: peers from getpeerinfo, no /health.
+        assert!(send_gate(net, m, &state(Some(90), 90), Some(&view(90, Some(2), None)), 1000).is_ok());
+        assert!(not_synced(send_gate(net, m, &state(Some(90), 90), Some(&view(90, Some(0), None)), 1000)));
+        assert!(not_synced(send_gate(net, m, &state(Some(89), 90), Some(&view(90, Some(2), None)), 1000)));
+        // A gateway with /health.
+        let h = Some(Health { height: Some(90), peers: Some(4), synced: Some(false), network_height: Some(120) });
+        assert!(not_synced(send_gate(net, m, &state(Some(90), 90), Some(&view(90, Some(4), h)), 1000)));
+    }
+}

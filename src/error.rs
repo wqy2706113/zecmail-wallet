@@ -47,6 +47,16 @@ pub enum WalletError {
     PreviewStale(String),
     #[error("node unreachable: {0}")]
     NodeUnreachable(String),
+    /// The node (usually the public one) is rate-limiting this wallet; try again shortly.
+    #[error("node busy: {0}")]
+    NodeBusy(String),
+    #[error("node URL must use https (http only on 127.0.0.1/localhost/[::1]): {0}")]
+    InvalidNodeUrl(String),
+    #[error("there is no public node for {0} yet; use your own node")]
+    NoPublicNode(Network),
+    /// Sending needs the wallet scanned up to the node's tip and a node that is synced.
+    #[error("not ready to send: {0}")]
+    NotSynced(String),
     #[error("cannot read RPC cookie: {0}")]
     CookieUnreadable(String),
     #[error("node is on chain '{node}', wallet is {wallet}")]
@@ -86,6 +96,10 @@ impl WalletError {
             TooManyInputs { .. } => "TooManyInputs",
             PreviewStale(_) => "PreviewStale",
             NodeUnreachable(_) => "NodeUnreachable",
+            NodeBusy(_) => "NodeBusy",
+            InvalidNodeUrl(_) => "InvalidNodeUrl",
+            NoPublicNode(_) => "NoPublicNode",
+            NotSynced(_) => "NotSynced",
             CookieUnreadable(_) => "CookieUnreadable",
             NodeNetworkMismatch { .. } => "NodeNetworkMismatch",
             NonLoopbackRpc(_) => "NonLoopbackRpc",

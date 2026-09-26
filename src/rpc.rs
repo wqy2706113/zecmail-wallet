@@ -1,6 +1,19 @@
-//! Minimal blocking JSON-RPC client for a local zecnerod, with cookie auth.
+//! Blocking JSON-RPC client for zecnerod.
+//!
+//! Three ways to reach a node ([`NodeMode`]): the public Zecnero node over HTTPS (no
+//! credentials, peer count from `GET /health`), zecnerod on this computer (loopback URL,
+//! cookie auth), or a custom URL (HTTPS, or HTTP on loopback). Keys, scanning and signing
+//! never leave the wallet in any mode; see API.md "Node modes" for what a node learns.
+//!
+//! Plain-HTTP (loopback) requests open a fresh connection each time. Measured from Windows
+//! against zecnerod in WSL: a reused keep-alive connection took 46-50 ms per request,
+//! because the request goes out as two writes (headers, then body) and the WSL localhost
+//! relay holds the second one until the first is acknowledged; a fresh connection took
+//! about 1 ms. HTTPS connections are reused (the TLS handshake is the expensive part).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -11,12 +24,65 @@ use zeroize::Zeroizing;
 use crate::error::{Result, WalletError};
 use crate::params::Network;
 
+/// The public Zecnero node (a JSON-RPC gateway with a method allowlist in front of a
+/// seed node's zecnerod). Testnet only for now.
+pub const PUBLIC_NODE_URL: &str = "https://node.zecnero.org";
+
+/// Largest JSON-RPC batch the wallet sends.
+pub const MAX_BATCH: usize = 50;
+/// Most addresses in one `getaddresstxids` / `getaddressutxos` call.
+pub const MAX_ADDRESSES_PER_CALL: usize = 200;
+
+/// Pause before each retry of a transient failure (unreachable, HTTP 429/502/503/504).
+const BACKOFF_SECS: [u64; 4] = [1, 2, 4, 8];
+/// Longest `Retry-After` the wallet honours.
+const MAX_RETRY_AFTER_SECS: u64 = 60;
+
+/// How the wallet reaches a node (API v3).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum NodeMode {
+    /// The public Zecnero node ([`PUBLIC_NODE_URL`]). No credentials are sent.
+    Public,
+    /// zecnerod on this computer: loopback URL and cookie auth. Wallet files written
+    /// before node modes existed open in this mode.
+    #[default]
+    OwnNode,
+    /// Another node chosen by the user: `https://`, or `http://` on loopback only. No
+    /// credentials are sent.
+    Custom,
+}
+
+impl std::fmt::Display for NodeMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            NodeMode::Public => "public",
+            NodeMode::OwnNode => "own",
+            NodeMode::Custom => "custom",
+        })
+    }
+}
+
+impl std::str::FromStr for NodeMode {
+    type Err = WalletError;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "public" => Ok(NodeMode::Public),
+            "own" | "own-node" | "local" => Ok(NodeMode::OwnNode),
+            "custom" => Ok(NodeMode::Custom),
+            other => Err(WalletError::InvalidNodeUrl(format!("unknown node mode {other}; use public, own or custom"))),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct RpcConfig {
     pub url: String,
+    /// zecnerod's `.cookie` file. Only read in [`NodeMode::OwnNode`].
     pub cookie_path: Option<PathBuf>,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
+    #[serde(default)]
+    pub mode: NodeMode,
 }
 
 fn default_timeout() -> u64 {
@@ -24,117 +90,352 @@ fn default_timeout() -> u64 {
 }
 
 impl RpcConfig {
+    /// zecnerod on this computer at the network's default RPC port, with zecnerod's
+    /// default cookie file (`dirs::cache_dir()/zebra/.cookie`).
     pub fn default_for(network: Network) -> RpcConfig {
         RpcConfig {
             url: format!("http://127.0.0.1:{}", network.default_rpc_port()),
-            // zecnerod's default cookie_dir is dirs::cache_dir()/zebra.
             cookie_path: dirs::cache_dir().map(|d| d.join("zebra").join(".cookie")),
             timeout_secs: default_timeout(),
+            mode: NodeMode::OwnNode,
         }
     }
 
-    /// Only loopback nodes are allowed: the wallet never talks to a remote server.
-    pub fn validate(&self) -> Result<()> {
-        let u = url::Url::parse(&self.url).map_err(|_| WalletError::NonLoopbackRpc(self.url.clone()))?;
-        if u.scheme() != "http" && u.scheme() != "https" {
-            return Err(WalletError::NonLoopbackRpc(self.url.clone()));
+    /// Same as [`RpcConfig::default_for`].
+    pub fn own_node(network: Network) -> RpcConfig {
+        Self::default_for(network)
+    }
+
+    /// The public node for `network`. Only Testnet has one.
+    pub fn public(network: Network) -> Result<RpcConfig> {
+        match network {
+            Network::Testnet => Ok(RpcConfig {
+                url: PUBLIC_NODE_URL.into(),
+                cookie_path: None,
+                timeout_secs: 30,
+                mode: NodeMode::Public,
+            }),
+            other => Err(WalletError::NoPublicNode(other)),
         }
-        let ok = match u.host() {
+    }
+
+    /// A node at `url`: `https://`, or `http://` on 127.0.0.1 / localhost / [::1].
+    pub fn custom(url: &str) -> Result<RpcConfig> {
+        let c = RpcConfig {
+            url: url.trim().trim_end_matches('/').to_string(),
+            cookie_path: None,
+            timeout_secs: 30,
+            mode: NodeMode::Custom,
+        };
+        c.validate()?;
+        Ok(c)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let u = url::Url::parse(&self.url).map_err(|_| self.bad_url())?;
+        if !u.username().is_empty() || u.password().is_some() || u.query().is_some() {
+            return Err(self.bad_url());
+        }
+        let loopback = match u.host() {
             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
             Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-            None => false,
+            None => return Err(self.bad_url()),
         };
-        if !ok {
-            return Err(WalletError::NonLoopbackRpc(self.url.clone()));
+        match (self.mode, u.scheme()) {
+            // Own node: loopback only, as before node modes existed.
+            (NodeMode::OwnNode, "http" | "https") if loopback => Ok(()),
+            (NodeMode::OwnNode, _) => Err(WalletError::NonLoopbackRpc(self.url.clone())),
+            // Anything that leaves this computer must be encrypted.
+            (_, "https") => Ok(()),
+            (_, "http") if loopback => Ok(()),
+            _ => Err(self.bad_url()),
         }
-        Ok(())
+    }
+
+    fn bad_url(&self) -> WalletError {
+        match self.mode {
+            NodeMode::OwnNode => WalletError::NonLoopbackRpc(self.url.clone()),
+            _ => WalletError::InvalidNodeUrl(self.url.clone()),
+        }
+    }
+
+    fn is_remote(&self) -> bool {
+        !self.url.starts_with("http://")
+    }
+
+    /// A short description for status lines, never containing credentials.
+    pub fn describe(&self) -> String {
+        match self.mode {
+            NodeMode::Public => format!("public node {}", self.url),
+            NodeMode::OwnNode => format!("your node at {}", self.url),
+            NodeMode::Custom => format!("node at {}", self.url),
+        }
+    }
+}
+
+/// `GET /health` of the public node (and of custom nodes that serve it).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Health {
+    /// The node's tip.
+    pub height: Option<u32>,
+    /// Connected peers.
+    pub peers: Option<u32>,
+    /// The node's own view of whether it has caught up with its peers.
+    pub synced: Option<bool>,
+    /// The best tip its peers announce (`peer_best_height`), when the gateway knows it.
+    pub network_height: Option<u32>,
+}
+
+impl Health {
+    fn from_json(v: &Value) -> Health {
+        let num = |keys: &[&str]| keys.iter().find_map(|k| v.get(*k).and_then(Value::as_u64)).map(|x| x as u32);
+        Health {
+            height: num(&["height", "blocks", "node_height"]),
+            peers: num(&["peers", "peer_count", "connections"]),
+            synced: v.get("synced").and_then(Value::as_bool),
+            network_height: num(&["peer_best_height", "network_height"]),
+        }
     }
 }
 
 pub struct Rpc {
     cfg: RpcConfig,
     agent: ureq::Agent,
+    auth: Mutex<Option<Zeroizing<String>>>,
+    batch_ok: AtomicBool,
+    next_id: AtomicU64,
+    retries: bool,
 }
+
+/// One call's outcome inside a batch.
+pub type CallResult = Result<Value>;
 
 impl Rpc {
     pub fn new(cfg: RpcConfig) -> Result<Rpc> {
         cfg.validate()?;
-        let agent = ureq::AgentBuilder::new()
+        let mut b = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
-            .build();
-        Ok(Rpc { cfg, agent })
+            .user_agent(concat!("zecnero-wallet/", env!("CARGO_PKG_VERSION")));
+        if !cfg.is_remote() {
+            b = b.max_idle_connections(0);
+        }
+        // An unreachable own node is not transient: fail at once. A remote node may be
+        // briefly unreachable or rate-limiting; retry with backoff.
+        let retries = cfg.mode != NodeMode::OwnNode;
+        Ok(Rpc { agent: b.build(), cfg, auth: Mutex::new(None), batch_ok: AtomicBool::new(true), next_id: AtomicU64::new(1), retries })
     }
 
-    fn auth_header(&self) -> Result<Option<Zeroizing<String>>> {
-        let Some(p) = &self.cfg.cookie_path else { return Ok(None) };
-        let c = Zeroizing::new(
-            std::fs::read_to_string(p)
-                .map_err(|e| WalletError::CookieUnreadable(format!("{}: {e}", p.display())))?,
-        );
-        let c = c.trim();
-        if !c.contains(':') {
-            return Err(WalletError::CookieUnreadable(format!("{}: unexpected format", p.display())));
+    pub fn config(&self) -> &RpcConfig {
+        &self.cfg
+    }
+
+    /// Turns retries off (or on). Tests use it to see the first failure.
+    pub fn set_retries(&mut self, on: bool) {
+        self.retries = on;
+    }
+
+    fn auth_header(&self, reload: bool) -> Result<Option<Zeroizing<String>>> {
+        if self.cfg.mode != NodeMode::OwnNode {
+            return Ok(None);
         }
-        Ok(Some(Zeroizing::new(format!("Basic {}", B64.encode(c.as_bytes())))))
+        let Some(p) = &self.cfg.cookie_path else { return Ok(None) };
+        let mut cached = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+        if reload || cached.is_none() {
+            let c = Zeroizing::new(
+                std::fs::read_to_string(p)
+                    .map_err(|e| WalletError::CookieUnreadable(format!("{}: {e}", p.display())))?,
+            );
+            let c = c.trim();
+            if !c.contains(':') {
+                return Err(WalletError::CookieUnreadable(format!("{}: unexpected format", p.display())));
+            }
+            *cached = Some(Zeroizing::new(format!("Basic {}", B64.encode(c.as_bytes()))));
+        }
+        Ok(cached.clone())
+    }
+
+    /// POSTs `body` and returns the parsed JSON, retrying transient failures when
+    /// `idempotent`. zecnerod rotates its cookie on restart, so a 401 re-reads it once.
+    fn post(&self, body: &Value, idempotent: bool) -> Result<Value> {
+        let mut reloaded = false;
+        let mut attempt = 0usize;
+        loop {
+            let auth = self.auth_header(reloaded)?;
+            let mut req = self.agent.post(&self.cfg.url).set("content-type", "application/json");
+            if let Some(a) = &auth {
+                req = req.set("authorization", a);
+            }
+            let err = match req.send_json(body) {
+                Ok(r) => {
+                    return r.into_json::<Value>().map_err(|e| WalletError::NodeUnreachable(format!("bad JSON from the node: {e}")));
+                }
+                Err(e) => e,
+            };
+            let (retry_after, final_err) = match err {
+                ureq::Error::Status(401, _) if self.cfg.mode == NodeMode::OwnNode && !reloaded => {
+                    reloaded = true;
+                    continue;
+                }
+                ureq::Error::Status(401, _) => {
+                    return Err(WalletError::CookieUnreadable("node rejected the cookie (401)".into()));
+                }
+                ureq::Error::Status(429, r) => {
+                    let after = r.header("retry-after").and_then(|s| s.trim().parse::<u64>().ok());
+                    (after, WalletError::NodeBusy(format!("{} is rate-limiting requests (HTTP 429)", self.cfg.describe())))
+                }
+                ureq::Error::Status(code @ (502..=504), r) => {
+                    // A gateway may have forwarded the request before failing: only
+                    // idempotent calls are retried.
+                    let text = r.into_string().unwrap_or_default();
+                    (None, WalletError::NodeUnreachable(format!("{}: HTTP {code} {}", self.cfg.describe(), clip(&text))))
+                }
+                ureq::Error::Status(code, r) => {
+                    // JSON-RPC errors may come back with a non-200 status.
+                    let text = r.into_string().unwrap_or_default();
+                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                        return Ok(v);
+                    }
+                    return Err(WalletError::NodeUnreachable(format!("{}: HTTP {code}: {}", self.cfg.describe(), clip(&text))));
+                }
+                ureq::Error::Transport(t) => {
+                    let nothing_sent = t.kind() == ureq::ErrorKind::ConnectionFailed || t.kind() == ureq::ErrorKind::Dns;
+                    let e = WalletError::NodeUnreachable(format!("{}: {t}", self.cfg.describe()));
+                    if !idempotent && !nothing_sent {
+                        return Err(e);
+                    }
+                    (None, e)
+                }
+            };
+            let retryable = self.retries && (idempotent || matches!(final_err, WalletError::NodeBusy(_)));
+            if !retryable || attempt >= BACKOFF_SECS.len() {
+                return Err(match final_err {
+                    WalletError::NodeBusy(m) if attempt > 0 => WalletError::NodeBusy(format!("{m}; gave up after {} tries", attempt + 1)),
+                    WalletError::NodeUnreachable(m) if attempt > 0 => {
+                        WalletError::NodeUnreachable(format!("{m}; gave up after {} tries", attempt + 1))
+                    }
+                    e => e,
+                });
+            }
+            let wait = retry_after.unwrap_or(BACKOFF_SECS[attempt]).min(MAX_RETRY_AFTER_SECS);
+            std::thread::sleep(Duration::from_secs(wait));
+            attempt += 1;
+        }
+    }
+
+    fn request(&self, method: &str, params: Value) -> Value {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
     }
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-        let mut req = self.agent.post(&self.cfg.url).set("content-type", "application/json");
-        let auth = self.auth_header()?;
-        if let Some(a) = &auth {
-            req = req.set("authorization", a);
-        }
-        let resp = match req.send_json(body) {
-            Ok(r) => r,
-            Err(ureq::Error::Status(code, r)) => {
-                // JSON-RPC errors may come back with a non-200 status.
-                let text = r.into_string().unwrap_or_default();
-                if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                    if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
-                        return Err(rpc_err(e));
+        let v = self.post(&self.request(method, params), true)?;
+        result_of(&v)
+    }
+
+    /// `sendrawtransaction` and anything else that must not be repeated blindly: only
+    /// retried when nothing can have reached the node (connection refused, HTTP 429).
+    pub fn call_once(&self, method: &str, params: Value) -> Result<Value> {
+        let v = self.post(&self.request(method, params), false)?;
+        result_of(&v)
+    }
+
+    /// Sends the calls as one JSON-RPC batch and returns their results in order. Falls back
+    /// to single calls (for the rest of this `Rpc`'s life) if the node refuses batches.
+    pub fn batch(&self, calls: &[(&str, Value)]) -> Result<Vec<CallResult>> {
+        let mut out = Vec::with_capacity(calls.len());
+        for chunk in calls.chunks(MAX_BATCH) {
+            if chunk.len() > 1 && self.batch_ok.load(Ordering::Relaxed) {
+                let reqs: Vec<Value> = chunk.iter().map(|(m, p)| self.request(m, p.clone())).collect();
+                let ids: Vec<u64> = reqs.iter().map(|r| r["id"].as_u64().unwrap_or(0)).collect();
+                match self.post(&Value::Array(reqs), true) {
+                    Ok(Value::Array(items)) if items.len() == chunk.len() => {
+                        let mut by_id: std::collections::HashMap<u64, Value> =
+                            items.into_iter().filter_map(|v| Some((v.get("id")?.as_u64()?, v))).collect();
+                        for id in ids {
+                            out.push(match by_id.remove(&id) {
+                                Some(v) => result_of(&v),
+                                None => Err(WalletError::Internal("batch answer without a matching id".into())),
+                            });
+                        }
+                        continue;
                     }
+                    Ok(_) => self.batch_ok.store(false, Ordering::Relaxed),
+                    Err(e @ (WalletError::NodeBusy(_) | WalletError::NodeUnreachable(_) | WalletError::CookieUnreadable(_))) => {
+                        return Err(e)
+                    }
+                    Err(_) => self.batch_ok.store(false, Ordering::Relaxed),
                 }
-                if code == 401 {
-                    return Err(WalletError::CookieUnreadable("node rejected the cookie (401)".into()));
-                }
-                return Err(WalletError::NodeUnreachable(format!("HTTP {code}: {text}")));
             }
-            Err(e) => return Err(WalletError::NodeUnreachable(e.to_string())),
-        };
-        let v: Value = resp
-            .into_json()
-            .map_err(|e| WalletError::NodeUnreachable(format!("bad JSON from node: {e}")))?;
-        if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
-            return Err(rpc_err(e));
+            for (m, p) in chunk {
+                out.push(self.call(m, p.clone()));
+            }
         }
-        Ok(v.get("result").cloned().unwrap_or(Value::Null))
+        Ok(out)
+    }
+
+    /// `GET <url>/health`. `Ok(None)` when the node does not serve it.
+    pub fn health(&self) -> Result<Option<Health>> {
+        let url = format!("{}/health", self.cfg.url.trim_end_matches('/'));
+        match self.agent.get(&url).call() {
+            Ok(r) => {
+                let v: Value = r.into_json().map_err(|e| WalletError::NodeUnreachable(format!("bad /health answer: {e}")))?;
+                Ok(Some(Health::from_json(&v)))
+            }
+            // zecnerod answers every GET with an error status: it has no /health.
+            Err(ureq::Error::Status(429, _)) => {
+                Err(WalletError::NodeBusy(format!("{} is rate-limiting requests (HTTP 429)", self.cfg.describe())))
+            }
+            Err(ureq::Error::Status(code, _)) if (500..600).contains(&code) && self.cfg.mode == NodeMode::Public => {
+                Err(WalletError::NodeUnreachable(format!("{}: /health HTTP {code}", self.cfg.describe())))
+            }
+            Err(ureq::Error::Status(_, _)) => Ok(None),
+            Err(ureq::Error::Transport(t)) => Err(WalletError::NodeUnreachable(format!("{}: {t}", self.cfg.describe()))),
+        }
     }
 
     pub fn blockchain_info(&self) -> Result<Value> {
         self.call("getblockchaininfo", json!([]))
     }
 
+    /// The node's tip, from `getblockchaininfo` (the public node does not allow
+    /// `getblockcount`).
     pub fn block_count(&self) -> Result<u32> {
-        let v = self.call("getblockcount", json!([]))?;
-        v.as_u64().map(|x| x as u32).ok_or_else(|| WalletError::Internal("bad getblockcount".into()))
+        let v = self.blockchain_info()?;
+        v.get("blocks")
+            .and_then(Value::as_u64)
+            .map(|x| x as u32)
+            .ok_or_else(|| WalletError::Internal("getblockchaininfo without blocks".into()))
+    }
+
+    pub fn block_hash(&self, height: u32) -> Result<String> {
+        self.call("getblockhash", json!([height]))?
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| WalletError::Internal("bad getblockhash".into()))
     }
 
     pub fn address_utxos(&self, addrs: &[String]) -> Result<Vec<NodeUtxo>> {
-        if addrs.is_empty() {
-            return Ok(vec![]);
+        let mut out = vec![];
+        for chunk in addrs.chunks(MAX_ADDRESSES_PER_CALL) {
+            let v = self.call("getaddressutxos", json!([{"addresses": chunk}]))?;
+            let mut part: Vec<NodeUtxo> =
+                serde_json::from_value(v).map_err(|e| WalletError::Internal(format!("getaddressutxos: {e}")))?;
+            out.append(&mut part);
         }
-        let v = self.call("getaddressutxos", json!([{"addresses": addrs}]))?;
-        serde_json::from_value(v).map_err(|e| WalletError::Internal(format!("getaddressutxos: {e}")))
+        Ok(out)
     }
 
     pub fn address_txids(&self, addrs: &[String], start: u32, end: u32) -> Result<Vec<String>> {
-        if addrs.is_empty() {
-            return Ok(vec![]);
+        let mut out: Vec<String> = vec![];
+        let mut seen = std::collections::HashSet::new();
+        for chunk in addrs.chunks(MAX_ADDRESSES_PER_CALL) {
+            let v = self.call("getaddresstxids", json!([{"addresses": chunk, "start": start, "end": end}]))?;
+            let part: Vec<String> =
+                serde_json::from_value(v).map_err(|e| WalletError::Internal(format!("getaddresstxids: {e}")))?;
+            out.extend(part.into_iter().filter(|t| seen.insert(t.clone())));
         }
-        let v = self.call("getaddresstxids", json!([{"addresses": addrs, "start": start, "end": end}]))?;
-        serde_json::from_value(v).map_err(|e| WalletError::Internal(format!("getaddresstxids: {e}")))
+        Ok(out)
     }
 
     pub fn raw_transaction_verbose(&self, txid: &str) -> Result<Value> {
@@ -146,9 +447,29 @@ impl Rpc {
         serde_json::from_value(v).map_err(|e| WalletError::Internal(format!("getrawmempool: {e}")))
     }
 
-    pub fn send_raw_transaction(&self, hex: &str) -> Result<String> {
-        let v = self.call("sendrawtransaction", json!([hex]))?;
-        v.as_str().map(str::to_string).ok_or_else(|| WalletError::Internal("bad sendrawtransaction".into()))
+    /// Broadcasts a raw transaction. "Already in the mempool" counts as success.
+    pub fn send_raw_transaction(&self, hex: &str, txid: &str) -> Result<String> {
+        match self.call_once("sendrawtransaction", json!([hex])) {
+            Ok(v) => v.as_str().map(str::to_string).ok_or_else(|| WalletError::Internal("bad sendrawtransaction".into())),
+            Err(WalletError::Rpc { message, .. }) if message.contains("already exists in mempool") => Ok(txid.to_string()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn result_of(v: &Value) -> Result<Value> {
+    if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+        return Err(rpc_err(e));
+    }
+    Ok(v.get("result").cloned().unwrap_or(Value::Null))
+}
+
+fn clip(s: &str) -> String {
+    let s = s.trim();
+    if s.chars().count() > 200 {
+        format!("{}…", s.chars().take(200).collect::<String>())
+    } else {
+        s.to_string()
     }
 }
 
@@ -159,7 +480,7 @@ fn rpc_err(e: &Value) -> WalletError {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeUtxo {
     pub address: String,
     pub txid: String,
@@ -174,16 +495,69 @@ pub struct NodeUtxo {
 mod tests {
     use super::*;
     #[test]
-    fn loopback_only() {
+    fn own_node_is_loopback_only() {
         let mut c = RpcConfig::default_for(Network::Testnet);
+        assert_eq!(c.mode, NodeMode::OwnNode);
         assert!(c.validate().is_ok());
         c.url = "http://localhost:1".into();
         assert!(c.validate().is_ok());
         c.url = "http://[::1]:1".into();
         assert!(c.validate().is_ok());
-        for bad in ["http://10.0.0.1:18732", "http://example.com", "http://127.0.0.1.evil.com", "file:///etc"] {
+        for bad in ["http://10.0.0.1:18732", "http://example.com", "https://example.com", "http://127.0.0.1.evil.com", "file:///etc"] {
             c.url = bad.into();
-            assert!(c.validate().is_err(), "{bad}");
+            assert!(matches!(c.validate(), Err(WalletError::NonLoopbackRpc(_))), "{bad}");
         }
+    }
+
+    #[test]
+    fn public_and_custom_need_tls_off_loopback() {
+        let p = RpcConfig::public(Network::Testnet).unwrap();
+        assert_eq!((p.url.as_str(), p.mode, p.cookie_path.clone()), (PUBLIC_NODE_URL, NodeMode::Public, None));
+        assert!(p.validate().is_ok());
+        assert!(matches!(RpcConfig::public(Network::Regtest), Err(WalletError::NoPublicNode(_))));
+        assert!(matches!(RpcConfig::public(Network::Mainnet), Err(WalletError::NoPublicNode(_))));
+        for ok in ["https://node.example.org", "https://node.example.org:8443/", "http://127.0.0.1:38800", "http://localhost:1"] {
+            assert!(RpcConfig::custom(ok).is_ok(), "{ok}");
+        }
+        for bad in ["http://node.example.org", "http://10.0.0.1:18732", "ftp://x", "https://user:pw@node.example.org", "https://n.org/?k=1"] {
+            assert!(matches!(RpcConfig::custom(bad), Err(WalletError::InvalidNodeUrl(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn old_files_open_as_own_node() {
+        let c: RpcConfig =
+            serde_json::from_str(r#"{"url":"http://127.0.0.1:18732","cookie_path":"/c","timeout_secs":15}"#).unwrap();
+        assert_eq!(c.mode, NodeMode::OwnNode);
+    }
+
+    #[test]
+    fn no_auth_header_outside_own_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let ck = dir.path().join(".cookie");
+        std::fs::write(&ck, "__cookie__:secret").unwrap();
+        let mut c = RpcConfig::custom("http://127.0.0.1:1").unwrap();
+        c.cookie_path = Some(ck.clone());
+        assert!(Rpc::new(c).unwrap().auth_header(false).unwrap().is_none());
+        let mut p = RpcConfig::public(Network::Testnet).unwrap();
+        p.cookie_path = Some(ck.clone());
+        assert!(Rpc::new(p).unwrap().auth_header(false).unwrap().is_none());
+        let mut o = RpcConfig::default_for(Network::Regtest);
+        o.cookie_path = Some(ck);
+        assert!(Rpc::new(o).unwrap().auth_header(false).unwrap().is_some());
+    }
+
+    #[test]
+    fn health_fields() {
+        let h = Health::from_json(&json!({"height": 2134, "peers": 8, "synced": true}));
+        assert_eq!(h, Health { height: Some(2134), peers: Some(8), synced: Some(true), network_height: None });
+        // zecnero-gateway 0.1.0.
+        let h = Health::from_json(
+            &json!({"status":"ok","height":2412,"peers":7,"peer_best_height":2413,"synced":true,"chain":"test","gateway_version":"0.1.0"}),
+        );
+        assert_eq!(h, Health { height: Some(2412), peers: Some(7), synced: Some(true), network_height: Some(2413) });
+        assert_eq!(Health::from_json(&json!({"height": 1, "peers": 0, "synced": null})).synced, None);
+        let h = Health::from_json(&json!({"blocks": 5, "peer_count": 0}));
+        assert_eq!((h.height, h.peers, h.synced), (Some(5), Some(0), None));
     }
 }

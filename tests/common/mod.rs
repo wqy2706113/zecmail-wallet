@@ -83,6 +83,7 @@ filter = "warn"
         url: format!("http://127.0.0.1:{rpcp}"),
         cookie_path: Some(dir.path().join(".cookie")),
         timeout_secs: 120,
+        mode: zecnero_wallet::NodeMode::OwnNode,
     };
     let node = Node { child, rpc, _dir: dir };
     let t = Instant::now();

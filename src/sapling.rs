@@ -1,19 +1,29 @@
 //! Sapling: ZIP-32 keys, full-node note scanning, witnesses, and Groth16 parameters.
 //!
-//! Scanning reads whole blocks from the local zecnerod (`getblock <h> 0`), so there is
-//! no light-wallet server. For every Sapling output in chain order the note commitment is
-//! appended to the wallet's copy of the Sapling commitment tree and to every witness the
-//! wallet holds; outputs that decrypt with the wallet's external or internal IVK become
-//! notes with a fresh witness. Spends are recognized by nullifier.
+//! Scanning reads whole blocks from the node (`getblock <h> 0`), so there is no
+//! light-wallet server and the node never learns which outputs are the wallet's: every
+//! block from the wallet's birthday is downloaded, and trial decryption happens here.
+//! For every Sapling output in chain order the note commitment is appended to the
+//! wallet's copy of the Sapling commitment tree and to every witness the wallet holds;
+//! outputs that decrypt with the wallet's external or internal IVK become notes with a
+//! fresh witness. Spends are recognized by nullifier.
 //!
-//! Reorgs: the state after each of the last `REORG_DEPTH + 1` blocks is kept, with the
-//! block hash. If the node's hash at the scanned height differs, the wallet rewinds to
-//! the newest checkpoint still on the node's chain (zecnerod refuses reorgs deeper than
-//! 20 blocks, spec "Reorg limit").
+//! Blocks are fetched in JSON-RPC batches by a prefetch thread while the previous batch
+//! is decrypted. Each block's hash is computed from its header (SHA256d of the full
+//! header, spec "Block ID") and its previous-block hash must match the block before it,
+//! so no `getblockhash` call is needed per block.
+//!
+//! Reorgs: the state after each of the last `REORG_DEPTH + 1` blocks below the node's tip
+//! is kept, with the block hash. If the node's hash at the scanned height differs, the
+//! wallet rewinds to the newest checkpoint still on the node's chain (zecnerod refuses
+//! reorgs deeper than 20 blocks, spec "Reorg limit"). Blocks deeper than that are final,
+//! so a catch-up scan keeps no state for them.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use incrementalmerkletree::frontier::CommitmentTree;
 use incrementalmerkletree::witness::IncrementalWitness;
@@ -22,6 +32,7 @@ use sapling::note_encryption::{try_sapling_note_decryption, try_sapling_output_r
 use sapling::zip32::{DiversifiableFullViewingKey, ExtendedSpendingKey};
 use sapling::{Node, Note, PaymentAddress, Rseed};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zcash_primitives::merkle_tree::{
     read_commitment_tree, read_incremental_witness, write_commitment_tree, write_incremental_witness,
 };
@@ -225,11 +236,22 @@ pub struct SaplingState {
     pub tip: Option<ScanPoint>,
     /// States after the previous blocks, newest last, at most REORG_DEPTH + 1.
     pub history: VecDeque<ScanPoint>,
+    /// Transactions that received or spent this wallet's notes, by txid (for history
+    /// without asking the node about them).
+    #[serde(default)]
+    pub txs: BTreeMap<String, TxInfo>,
 }
 
 impl SaplingState {
     pub fn new(birthday: u32) -> SaplingState {
-        SaplingState { birthday: birthday.max(1), next_diversifier: 0, current_diversifier: None, tip: None, history: VecDeque::new() }
+        SaplingState {
+            birthday: birthday.max(1),
+            next_diversifier: 0,
+            current_diversifier: None,
+            tip: None,
+            history: VecDeque::new(),
+            txs: BTreeMap::new(),
+        }
     }
 
     pub fn notes(&self) -> &[NoteRec] {
@@ -247,32 +269,122 @@ impl SaplingState {
     }
 }
 
+/// A transaction as the wallet's history needs it. Built from the raw transaction, so a
+/// scanned block and a `getrawtransaction` answer give the same record.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TxInfo {
+    pub txid: String,
+    /// None while unmined.
+    pub height: Option<u32>,
+    /// Block time, unix seconds.
+    pub time: Option<i64>,
+    pub coinbase: bool,
+    /// Transparent inputs as (previous txid, output index).
+    pub inputs: Vec<(String, u32)>,
+    /// Transparent outputs by index: value and address (P2PKH/P2SH only).
+    pub outputs: Vec<(u64, Option<String>)>,
+    pub sapling_spends: u32,
+    /// Sapling value balance (positive: value leaving the Sapling pool).
+    pub sapling_value_balance: i64,
+    /// Sapling outputs to others, recovered with the wallet's outgoing viewing key.
+    pub sent_to: Vec<(String, u64)>,
+}
+
+/// The transparent address a standard output script pays, if it is P2PKH or P2SH.
+pub fn script_address(network: Network, script: &[u8]) -> Option<String> {
+    let p = network.params();
+    let (prefix, hash) = match script {
+        [0x76, 0xa9, 0x14, h @ .., 0x88, 0xac] if h.len() == 20 => (p.b58_pubkey_address_prefix(), h),
+        [0xa9, 0x14, h @ .., 0x87] if h.len() == 20 => (p.b58_script_address_prefix(), h),
+        _ => return None,
+    };
+    let mut v = prefix.to_vec();
+    v.extend_from_slice(hash);
+    Some(bs58::encode(v).with_check().into_string())
+}
+
+/// Builds the history record of `tx`. `dfvk` recovers the recipients of our own Sapling
+/// sends (outputs to our own addresses are left out).
+pub fn tx_info(network: Network, tx: &Transaction, height: Option<u32>, time: Option<i64>, dfvk: &DiversifiableFullViewingKey) -> TxInfo {
+    let (mut inputs, mut outputs, mut coinbase) = (vec![], vec![], false);
+    if let Some(b) = tx.transparent_bundle() {
+        coinbase = b.is_coinbase();
+        if !coinbase {
+            for i in &b.vin {
+                let mut h = *i.prevout().hash();
+                h.reverse();
+                inputs.push((hex::encode(h), i.prevout().n()));
+            }
+        }
+        for o in &b.vout {
+            outputs.push((o.value().into_u64(), script_address(network, &o.script_pubkey().0 .0)));
+        }
+    }
+    let (mut sapling_spends, mut sapling_value_balance, mut sent_to) = (0, 0, vec![]);
+    if let Some(b) = tx.sapling_bundle() {
+        sapling_spends = b.shielded_spends().len() as u32;
+        sapling_value_balance = i64::from(*b.value_balance());
+        let ovk = dfvk.to_ovk(Scope::External);
+        for (addr, v, _) in recover_outputs(tx, &ovk).into_iter().flatten() {
+            if v == 0 || dfvk.decrypt_diversifier(&addr).is_some() {
+                continue;
+            }
+            sent_to.push((encode_address(network, &addr), v));
+        }
+    }
+    TxInfo { txid: tx.txid().to_string(), height, time, coinbase, inputs, outputs, sapling_spends, sapling_value_balance, sent_to }
+}
+
 /// Outcome of a scan.
 #[derive(Debug, Default)]
 pub struct ScanReport {
     pub scanned_to: u32,
     pub rewound_from: Option<u32>,
     pub new_notes: u32,
+    /// The scan reached the tip it was given.
+    pub done: bool,
 }
 
-/// Minimal Zecnero block parser: 140-byte header, empty Equihash solution (a single 0x00
-/// compact size, spec "Header"), then the transactions.
-pub fn parse_block_txs(raw: &[u8]) -> Result<Vec<Transaction>> {
+/// What the wallet reads from a block header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockHeader {
+    /// Display (byte-reversed) hex, as zecnerod prints it.
+    pub hash: String,
+    pub prev_hash: String,
+    pub time: u32,
+}
+
+/// Minimal Zecnero block parser: 140-byte header, the Equihash solution field (empty in
+/// Zecnero: a single 0x00 compact size, spec "Header"), then the transactions. The block
+/// hash is SHA256d of the header including the solution field (spec "Block ID").
+pub fn parse_block(raw: &[u8]) -> Result<(BlockHeader, Vec<Transaction>)> {
     let mut r = raw;
     let mut hdr = [0u8; 140];
     r.read_exact(&mut hdr).map_err(|_| WalletError::Internal("short block".into()))?;
     let sol = read_compact(&mut r)?;
     let mut skip = vec![0u8; sol as usize];
     r.read_exact(&mut skip).map_err(|_| WalletError::Internal("short block".into()))?;
+    let header_len = raw.len() - r.len();
+    let mut hash: [u8; 32] = Sha256::digest(Sha256::digest(&raw[..header_len])).into();
+    hash.reverse();
+    let mut prev = [0u8; 32];
+    prev.copy_from_slice(&hdr[4..36]);
+    prev.reverse();
+    let time = u32::from_le_bytes(hdr[100..104].try_into().expect("4 bytes"));
     let n = read_compact(&mut r)?;
-    let mut txs = Vec::with_capacity(n as usize);
+    let mut txs = Vec::with_capacity(n.min(10_000) as usize);
     for _ in 0..n {
         txs.push(Transaction::read(&mut r, BranchId::Nu6).map_err(|e| WalletError::Internal(format!("tx parse: {e}")))?);
     }
     if !r.is_empty() {
         return Err(WalletError::Internal("trailing bytes in block".into()));
     }
-    Ok(txs)
+    Ok((BlockHeader { hash: hex::encode(hash), prev_hash: hex::encode(prev), time }, txs))
+}
+
+/// The transactions of a raw block.
+pub fn parse_block_txs(raw: &[u8]) -> Result<Vec<Transaction>> {
+    parse_block(raw).map(|(_, t)| t)
 }
 
 fn read_compact(r: &mut &[u8]) -> Result<u64> {
@@ -298,13 +410,6 @@ fn read_compact(r: &mut &[u8]) -> Result<u64> {
     })
 }
 
-fn block_hash_at(rpc: &Rpc, h: u32) -> Result<String> {
-    rpc.call("getblockhash", serde_json::json!([h]))?
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| WalletError::Internal("getblockhash".into()))
-}
-
 /// Initial tree state before block `birthday` (the node's `z_gettreestate` at
 /// `birthday - 1`).
 fn initial_point(rpc: &Rpc, birthday: u32) -> Result<ScanPoint> {
@@ -324,31 +429,50 @@ fn initial_point(rpc: &Rpc, birthday: u32) -> Result<ScanPoint> {
             return Err(WalletError::Internal(format!("tree root mismatch at {h}: node {root}")));
         }
     }
-    Ok(ScanPoint { height: h, block_hash: block_hash_at(rpc, h)?, tree: tree_hex(&tree), notes: vec![] })
+    Ok(ScanPoint { height: h, block_hash: rpc.block_hash(h)?, tree: tree_hex(&tree), notes: vec![] })
 }
 
-/// Brings `state` up to `tip`, handling reorgs up to REORG_DEPTH.
+/// Blocks per `getblock` batch.
+const BLOCK_BATCH: u32 = 20;
+
+type FetchedBatch = Result<Vec<(u32, Vec<u8>)>>;
+
+/// Brings `state` up to `tip`, handling reorgs up to REORG_DEPTH. With a `budget` the scan
+/// stops after about that long (`done` is then false) with `state` consistent at the last
+/// block scanned, so the caller can save and continue. On an error `state` is also left
+/// consistent at the last block scanned.
 pub fn scan(
     state: &mut SaplingState,
-    keys: &SaplingKeys,
+    network: Network,
+    dfvk: &DiversifiableFullViewingKey,
     rpc: &Rpc,
     tip: u32,
     progress: &ScanProgress,
+    budget: Option<Duration>,
 ) -> Result<ScanReport> {
     use std::sync::atomic::Ordering::Relaxed;
+    let started = Instant::now();
     progress.target.store(tip, Relaxed);
     let mut report = ScanReport::default();
+    if state.birthday > tip + 1 {
+        return Err(WalletError::NotSynced(format!(
+            "the node is at block {tip}, before this wallet's first block {}",
+            state.birthday
+        )));
+    }
     if state.tip.is_none() {
         state.tip = Some(initial_point(rpc, state.birthday)?);
     }
     // Reorg check: walk back until our recorded hash matches the node's.
     loop {
         let cur = state.tip.as_ref().expect("set");
-        if cur.height > tip || block_hash_at(rpc, cur.height)? != cur.block_hash {
+        if cur.height > tip || rpc.block_hash(cur.height)? != cur.block_hash {
             let from = cur.height;
             match state.history.pop_back() {
                 Some(prev) => {
                     report.rewound_from.get_or_insert(from);
+                    let h = prev.height;
+                    state.txs.retain(|_, t| t.height.is_none_or(|x| x <= h));
                     state.tip = Some(prev);
                 }
                 None => {
@@ -362,48 +486,145 @@ pub fn scan(
         }
     }
 
-    let ivks = keys.ivks();
-    let nks = [
-        (Scope::External, keys.dfvk.to_nk(Scope::External)),
-        (Scope::Internal, keys.dfvk.to_nk(Scope::Internal)),
-    ];
     let cur = state.tip.clone().expect("set");
-    let mut tree = tree_from_hex(&cur.tree)?;
-    let mut notes = cur.notes.clone();
-    let mut witnesses: Vec<Option<Witness>> =
-        notes.iter().map(|n| if n.spent_in.is_none() { n.witness().ok() } else { None }).collect();
+    progress.scanned.store(cur.height, Relaxed);
+    let start = cur.height + 1;
+    if start > tip {
+        report.scanned_to = cur.height;
+        report.done = true;
+        return Ok(report);
+    }
+    let ivks = [
+        (Scope::External, PreparedIncomingViewingKey::new(&dfvk.to_ivk(Scope::External))),
+        (Scope::Internal, PreparedIncomingViewingKey::new(&dfvk.to_ivk(Scope::Internal))),
+    ];
+    let nks = [(Scope::External, dfvk.to_nk(Scope::External)), (Scope::Internal, dfvk.to_nk(Scope::Internal))];
+    // Blocks at or above this height may still be reorganized: keep a checkpoint for each.
+    let checkpoint_from = tip.saturating_sub(REORG_DEPTH);
 
-    for h in cur.height + 1..=tip {
-        let raw_hex = rpc.call("getblock", serde_json::json!([h.to_string(), 0]))?;
-        let raw = hex::decode(raw_hex.as_str().unwrap_or("")).map_err(|_| WalletError::Internal("getblock hex".into()))?;
-        let txs = parse_block_txs(&raw)?;
-        for tx in &txs {
-            let txid = tx.txid().to_string();
+    let mut scan = Scanning {
+        tree: tree_from_hex(&cur.tree)?,
+        witnesses: cur.notes.iter().map(|n| if n.spent_in.is_none() { n.witness().ok() } else { None }).collect(),
+        notes: cur.notes,
+        new_txs: vec![],
+        last: (cur.height, cur.block_hash),
+        committed: cur.height,
+    };
+
+    let stop = AtomicBool::new(false);
+    let outcome: Result<()> = std::thread::scope(|s| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<FetchedBatch>(3);
+        let stop = &stop;
+        s.spawn(move || {
+            let mut h = start;
+            while h <= tip && !stop.load(Ordering::Relaxed) {
+                let end = (h + BLOCK_BATCH - 1).min(tip);
+                let calls: Vec<(&str, serde_json::Value)> =
+                    (h..=end).map(|x| ("getblock", serde_json::json!([x.to_string(), 0]))).collect();
+                let got = rpc.batch(&calls).and_then(|rs| {
+                    rs.into_iter()
+                        .zip(h..=end)
+                        .map(|(r, x)| {
+                            let v = r?;
+                            let raw = hex::decode(v.as_str().unwrap_or(""))
+                                .map_err(|_| WalletError::Internal(format!("getblock {x}: bad hex")))?;
+                            Ok((x, raw))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                });
+                let failed = got.is_err();
+                if tx.send(got).is_err() || failed {
+                    return;
+                }
+                h = end + 1;
+            }
+        });
+        let result = (|| {
+            for batch in rx.iter() {
+                for (h, raw) in batch? {
+                    let (hdr, txs) = parse_block(&raw)?;
+                    if hdr.prev_hash != scan.last.1 {
+                        // The node's chain changed under us; the next scan rewinds.
+                        return Ok(());
+                    }
+                    scan.block(network, dfvk, &ivks, &nks, h, &hdr, &txs, &mut report)?;
+                    progress.scanned.store(h, Relaxed);
+                    if h >= checkpoint_from {
+                        scan.commit(state);
+                    }
+                    if h < tip && budget.is_some_and(|b| started.elapsed() >= b) {
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        drop(rx);
+        result
+    });
+    if scan.committed != scan.last.0 {
+        scan.commit(state);
+    }
+    report.scanned_to = scan.committed;
+    report.done = scan.committed == tip;
+    outcome.map(|_| report)
+}
+
+/// Scan state between checkpoints.
+struct Scanning {
+    tree: Tree,
+    notes: Vec<NoteRec>,
+    witnesses: Vec<Option<Witness>>,
+    new_txs: Vec<TxInfo>,
+    /// Height and hash of the last block processed.
+    last: (u32, String),
+    /// Height of the last block written into the state.
+    committed: u32,
+}
+
+impl Scanning {
+    #[allow(clippy::too_many_arguments)]
+    fn block(
+        &mut self,
+        network: Network,
+        dfvk: &DiversifiableFullViewingKey,
+        ivks: &[(Scope, PreparedIncomingViewingKey); 2],
+        nks: &[(Scope, sapling::keys::NullifierDerivingKey); 2],
+        h: u32,
+        hdr: &BlockHeader,
+        txs: &[Transaction],
+        report: &mut ScanReport,
+    ) -> Result<()> {
+        for tx in txs {
             let Some(bundle) = tx.sapling_bundle() else { continue };
+            let mut ours = false;
+            let mut txid = None;
             for sp in bundle.shielded_spends() {
                 let nf = hex::encode(sp.nullifier().0);
-                for (i, n) in notes.iter_mut().enumerate() {
+                for (i, n) in self.notes.iter_mut().enumerate() {
                     if n.nullifier == nf && n.spent_in.is_none() {
-                        n.spent_in = Some(txid.clone());
+                        n.spent_in = Some(txid.get_or_insert_with(|| tx.txid().to_string()).clone());
                         n.spent_height = Some(h);
-                        witnesses[i] = None;
+                        self.witnesses[i] = None;
+                        ours = true;
                     }
                 }
             }
             for (oi, out) in bundle.shielded_outputs().iter().enumerate() {
                 let node = Node::from_cmu(out.cmu());
-                tree.append(node).map_err(|_| WalletError::Internal("tree full".into()))?;
-                for w in witnesses.iter_mut().flatten() {
+                self.tree.append(node).map_err(|_| WalletError::Internal("tree full".into()))?;
+                for w in self.witnesses.iter_mut().flatten() {
                     w.append(node).map_err(|_| WalletError::Internal("witness full".into()))?;
                 }
-                for (scope, ivk) in &ivks {
+                for (scope, ivk) in ivks {
                     if let Some((note, _addr, memo)) = try_sapling_note_decryption(ivk, out, Zip212Enforcement::On) {
-                        let w = Witness::from_tree(tree.clone()).ok_or_else(|| WalletError::Internal("witness".into()))?;
+                        let w = Witness::from_tree(self.tree.clone()).ok_or_else(|| WalletError::Internal("witness".into()))?;
                         let pos = u64::from(w.witnessed_position());
                         let nk = &nks.iter().find(|(s, _)| s == scope).expect("both scopes").1;
                         let nf = note.nf(nk, pos);
-                        notes.push(NoteRec {
-                            txid: txid.clone(),
+                        self.notes.push(NoteRec {
+                            txid: txid.get_or_insert_with(|| tx.txid().to_string()).clone(),
                             output_index: oi as u32,
                             height: h,
                             value: note.value().inner(),
@@ -412,33 +633,44 @@ pub fn scan(
                             rseed: rseed_hex(note.rseed()),
                             nullifier: hex::encode(nf.0),
                             memo: hex::encode(memo),
-                            witness: witness_hex(&w),
+                            witness: String::new(),
                             spent_in: None,
                             spent_height: None,
                         });
-                        witnesses.push(Some(w));
+                        self.witnesses.push(Some(w));
                         report.new_notes += 1;
+                        ours = true;
                         break;
                     }
                 }
             }
+            if ours {
+                self.new_txs.push(tx_info(network, tx, Some(h), Some(i64::from(hdr.time)), dfvk));
+            }
         }
-        for (n, w) in notes.iter_mut().zip(&witnesses) {
+        self.last = (h, hdr.hash.clone());
+        Ok(())
+    }
+
+    /// Writes the scan position into `state` as its new tip.
+    fn commit(&mut self, state: &mut SaplingState) {
+        for (n, w) in self.notes.iter_mut().zip(&self.witnesses) {
             if let Some(w) = w {
                 n.witness = witness_hex(w);
             }
         }
-        progress.scanned.store(h, Relaxed);
-        let point = ScanPoint { height: h, block_hash: block_hash_at(rpc, h)?, tree: tree_hex(&tree), notes: notes.clone() };
+        let point = ScanPoint { height: self.last.0, block_hash: self.last.1.clone(), tree: tree_hex(&self.tree), notes: self.notes.clone() };
         if let Some(old) = state.tip.replace(point) {
             state.history.push_back(old);
             while state.history.len() > REORG_DEPTH as usize + 1 {
                 state.history.pop_front();
             }
         }
+        for t in self.new_txs.drain(..) {
+            state.txs.insert(t.txid.clone(), t);
+        }
+        self.committed = self.last.0;
     }
-    report.scanned_to = state.tip.as_ref().map(|t| t.height).unwrap_or(0);
-    Ok(report)
 }
 
 /// Decodes a 512-byte memo into text if it is a text memo.
