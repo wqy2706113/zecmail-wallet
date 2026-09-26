@@ -90,8 +90,9 @@ impl Network {
     pub fn default_rpc_port(&self) -> u16 {
         match self {
             Network::Testnet => 18732,
-            // zecnerod's Regtest has no fixed RPC port; tests pass one explicitly.
-            Network::Regtest => 18232,
+            // zecnerod's Regtest has no port of its own in the specification;
+            // `zecnerod generate --network regtest` uses the Testnet one.
+            Network::Regtest => 18732,
             Network::Mainnet => 8732,
         }
     }

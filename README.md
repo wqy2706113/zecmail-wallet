@@ -284,7 +284,7 @@ This is a full-node wallet. It has no server of its own; everything comes from y
 
 | | Testnet | Regtest | Mainnet |
 |---|---|---|---|
-| Default RPC URL | `http://127.0.0.1:18732` | `http://127.0.0.1:18232` | `http://127.0.0.1:8732` |
+| Default RPC URL | `http://127.0.0.1:18732` | `http://127.0.0.1:18732` | `http://127.0.0.1:8732` |
 
 The default cookie path is zecnerod's default: `~/.cache/zebra/.cookie` on Linux, `%LOCALAPPDATA%\zebra\.cookie` on Windows. `--rpc-url` and `--cookie` are saved in the wallet file the first time you pass them.
 
