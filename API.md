@@ -1,14 +1,16 @@
 # zecnero-wallet library API (for the Tauri command layer)
 
-Status: **v1.3, stable** (v1.1 to v1.3 only add; nothing from v1 changed shape). Changes after this version are listed in the changelog at
-the bottom. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
+Status: **v3.0** (2026-09-26). The body below describes v1.3; every change since then is in the
+changelog at the bottom, and v3.0 there is the current contract for node modes, syncing and the
+send gate. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
 
 ## Ground rules
 
 - **Blocking, not async.** Every call that touches the node does blocking HTTP
   (`ureq`) with a timeout (default 15 s). From Tauri, call it inside
   `tauri::async_runtime::spawn_blocking` (or `std::thread`), never on the main
-  thread.
+  thread. Since v3.0 a caller that keeps the wallet behind a lock should not
+  hold that lock during network I/O at all: see "Syncing without the lock" below.
 - `Wallet` is `Send` but not `Sync`: keep it in `Mutex<Option<Wallet>>` in Tauri
   state. `None` means locked. Dropping the `Wallet` locks it (secrets zeroized).
 - All amounts are `u64` **zatoshis** (1 ZMR = 100,000,000). Use
@@ -232,6 +234,56 @@ pub enum WalletError {
 }
 ```
 
+## Node modes (v3.0)
+
+`RpcConfig.mode` says how the wallet reaches a node:
+
+| Mode | URL | Credentials | Peers / synced |
+|---|---|---|---|
+| `Public` | `PUBLIC_NODE_URL` (`https://node.zecnero.org`, Testnet only) | none, ever | `GET /health` |
+| `OwnNode` | loopback only | zecnerod's cookie | `getpeerinfo` |
+| `Custom` | `https://`, or `http://` on loopback | none | `/health` if served, else `getpeerinfo` |
+
+`RpcConfig::public(network)`, `RpcConfig::own_node(network)` (= `default_for`) and
+`RpcConfig::custom(url)` build them; wallet files from before v3.0 have no `mode` and open as
+`OwnNode`. TLS is rustls with the webpki roots. Transient failures (unreachable, HTTP 429 with
+`Retry-After`, 502-504) are retried after 1, 2, 4 and 8 s in `Public` and `Custom` mode, then
+reported as `NodeUnreachable` or `NodeBusy`; `sendrawtransaction` is never repeated once the
+request may have reached the node. The exact calls and their parameters are listed in
+`~/zecnero/gateway-methods.md` (the public node's allowlist).
+
+What a node that is not yours learns: the IP address; every transaction sent through it; the
+wallet's transparent addresses, including the 20 unused look-ahead addresses of each chain,
+because transparent coins and history are looked up by address (so it can link them to each
+other and to the IP); and the range of blocks the wallet downloads (from its birthday). It does
+not learn the keys, which shielded addresses or notes are the wallet's, the shielded balance,
+or any shielded amount or memo: every block is downloaded and trial-decrypted locally, and the
+node is never asked about a shielded transaction.
+
+## Syncing without the lock (v3.0)
+
+`Wallet::sync()` still does everything. A caller that keeps the wallet behind a mutex (the GUI)
+runs rounds in three steps instead, and holds the lock only for the first and the last:
+
+```rust
+let job: SyncJob = wallet.begin_sync()?;                 // local, quick, under the lock
+let out: SyncOutcome = job.run(Some(Duration::from_secs(3))); // network I/O, no wallet access
+let report: SyncReport = wallet.finish_sync(out)?;       // local, quick, saves, under the lock
+```
+
+`report.done` is true once the wallet has caught up. With `wallet.set_auto_sync(false)`,
+`balance`, `history`, the previews and `sign_send` use the last round and never touch the
+network; `local_balance()`, `local_history(n)`, `current_addresses()`, `sync_state()` and
+`last_node_view()` never do in any case. Signing happens under the lock (`sign_send`),
+broadcasting without it (`SignedTransaction::send(&RpcConfig)`), then
+`wallet.record_broadcast(&signed, &result)` applies the outcome.
+
+**Send gate.** Every preview and `sign_send` requires that the wallet has scanned exactly to
+the node's tip, that its transparent state is from that tip, and that the node has peers
+(own node: `getpeerinfo`; public node: `/health` peers and `synced` != false). Regtest is
+exempt from the peer checks. zecnerod's time-based `verificationprogress` is never used.
+Otherwise `WalletError::NotSynced(reason)`.
+
 ## Safety properties the GUI can rely on
 
 - Change always goes to a fresh wallet change address (`m/44'/c'/0'/1/i`),
@@ -354,3 +406,33 @@ pub enum WalletError {
     a signed transaction that is never broadcast unlocks its inputs after its expiry height.
   - `shield::ShieldedPlan` gains `more: Vec<PlannedPayment>` (serde default), and `payments()` /
     `paid()` helpers.
+- v3.0 (2026-09-26): **node modes, syncing without holding the wallet, local reads.** Breaking:
+  `RpcConfig` gained `mode: NodeMode` (serde default `OwnNode`, so old files still open, but a
+  struct literal needs it); `receive_address` no longer asks the node (first address with no
+  known transaction, from local data); `rpc::Rpc::send_raw_transaction` takes the txid too.
+  - `NodeMode { Public, OwnNode, Custom }`, `PUBLIC_NODE_URL`, `RpcConfig::public`, `::own_node`,
+    `::custom`, `::describe`; `rpc::Health` from `GET /health`; `Rpc::batch`, `Rpc::health`,
+    `Rpc::call_once`. See "Node modes".
+  - `Wallet::begin_sync`, `SyncJob::run`, `Wallet::finish_sync`, `Wallet::set_auto_sync`,
+    `Wallet::sync_state() -> WalletSyncState`, `Wallet::last_node_view() -> Option<&NodeView>`,
+    `Wallet::check_send_gate`, `sync::send_gate`. `SyncReport` gained `done` and
+    `scanned_height`. See "Syncing without the lock".
+  - Local reads: `local_balance`, `local_history`, `current_addresses`. Transparent coins and
+    transactions are kept in the wallet file, and every transaction that received or spent a
+    note is recorded by the scan, so history needs no `getrawtransaction` for shielded
+    transactions and nothing at all once a transaction is 21 blocks deep.
+  - `SignedTransaction::send(&RpcConfig)` and `Wallet::record_broadcast` (the parts of
+    `broadcast`, so broadcasting can happen without the wallet's lock); "transaction already
+    exists in mempool" counts as sent.
+  - `Wallet::reset_scan(birthday)` (rescan without syncing) and
+    `Wallet::restore_without_sync(path, passphrase, words, network, rpc, birthday)`.
+  - New errors: `NodeBusy`, `InvalidNodeUrl`, `NoPublicNode`, `NotSynced`. `NodeStatus` gained
+    `mode`, `health`, `rate_limited`; `is_synced_mode` covers all modes.
+  - Scanning: blocks come in JSON-RPC batches of 20 from a prefetch thread; the block hash is
+    computed from the header with the previous-hash chain checked (no `getblockhash` per
+    block); checkpoints only for the last 21 blocks; `sapling::scan` takes the network, the
+    viewing key and a time budget. Plain-HTTP requests use a fresh connection (a reused one
+    cost 46-50 ms per request from Windows to zecnerod in WSL). Blocks 1-2100 of Testnet:
+    10.6 -> 4,355 blocks/s from Windows, 3,406 -> 11,354 on Linux.
+  - A node more than 20 blocks behind the wallet is treated as lagging (`NotSynced`), not as a
+    reorg: the wallet keeps its state.

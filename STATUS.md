@@ -1,5 +1,70 @@
 # zecnero-wallet status
 
+## 0.2.1, rebuilt (2026-09-26): node modes, sync without the lock, fast scan
+
+The first 0.2.1 build was never uploaded; this rebuild replaces it (API v3.0, see API.md).
+
+**Scan speed.** From Windows to zecnerod in WSL every RPC call took 46-50 ms on a reused
+keep-alive connection: the request goes out as two writes (headers, then body) and the WSL
+localhost relay holds the second until the first is acknowledged. A fresh connection takes
+about 1 ms, a single-write request 0.1 ms. The old scan made two calls per block (`getblock`,
+`getblockhash`), each sync made about 50 more (40 single gap-limit lookups), and one GUI poll
+ran two full syncs. Now: fresh connections for plain HTTP, `getblock` in batches of 20 from a
+prefetch thread, block hashes computed from headers, one look-ahead call, checkpoints only in
+reorg reach, saves only when something changed, history and balances from local data.
+
+Same range (Testnet blocks 1-2100, throwaway node on 38732, `abandon ... art` seed):
+
+| | before | after |
+|---|---|---|
+| Windows exe -> WSL node, `sapling::scan` | 10.6 blocks/s (199 s) | 4,355 blocks/s (0.48 s) |
+| Windows, restore with birthday 1 incl. first sync | 208 s | 0.84 s |
+| Windows, sync with no new blocks | 2,448 ms | 20 ms |
+| Windows, one GUI overview refresh | 4,563 ms (node_status + balance + history) | 0.4 ms (snapshot) + a 20 ms background round |
+| Linux, `sapling::scan` | 3,406 blocks/s | 11,354 blocks/s |
+| Windows via a local zecnero-gateway (default limits) | n/a | 19.5 blocks/s (the gateway's 20 calls/s) |
+| Windows CLI, restore from block 1 via https://node.zecnero.org | n/a | 2,238 blocks in 138 s |
+
+**Node modes.** Public node (default for new Testnet wallets), own node (loopback and cookie;
+old files keep it), custom URL (https, or http on loopback). No auth header except to your own
+node. Retries with backoff on unreachable / 429 / 502-504, then a plain error.
+`~/zecnero/gateway-methods.md` lists the nine methods; zecnero-gateway allows exactly those.
+
+**Send gate** in every mode: scanned height = transparent height = node tip, plus peers (own
+node) or `/health` (public node). One unit test per mode (`sync::tests::gate_*`).
+
+**Lagging node.** A node more than 20 blocks behind the wallet is lagging, not a reorg: the
+wallet keeps its state and says so (it used to rewind its checkpoints and report a reorg
+deeper than 20 blocks, and showed the lagging node's lower balance).
+
+Tests at 18bc6f3 (all pass):
+```
+cargo test                                                                # 34 unit (+1 ignored download test), lock
+export ZECNEROD_BIN=~/zecnero/releases/testnet-v0.1.1/zecnerod
+export ZECNERO_GATEWAY_BIN=../zecnero-gateway/target/release/zecnero-gateway
+cargo test --release --test regtest_e2e -- --ignored        # transparent
+cargo test --release --test regtest_shielded -- --ignored   # Mainnet rule, shield, z->z, z->t, t->z, restore, rescan
+cargo test --release --test regtest_reorg -- --ignored      # 3-block reorg under a shielded note
+cargo test --release --test regtest_batch -- --ignored      # pool payouts (API v2.4)
+cargo test --release --test regtest_node_modes -- --ignored --test-threads 1
+```
+`regtest_node_modes`: one wallet mines, shields and sends through zecnero-gateway as its
+public node (100 requests, all 200), then reads identical balances as a custom URL and from its
+own node, and restores from block 1 through the gateway; an unreachable public node gives up
+after 5 tries in 15.0 s; a node answering 429 gives "rate-limiting" after 4.0 s; a gateway
+tighter than the wallet's batches (burst 10, 5/s, batch 10) is still synced through; a node 30
+blocks behind leaves the wallet untouched (NotSynced).
+
+Public node, live (2026-09-26): the release CLI restored the `abandon ... art` wallet from block
+1 through https://node.zecnero.org (TLS, 7 peers, synced) in 138 s; the GUI test is in the GUI's
+STATUS. The faucet at https://faucet.zecnero.org is up but needs a Cloudflare Turnstile captcha
+per claim, so receiving from it needs a person; it was not automated.
+
+Packaging: `~/zecnero/wallet-release-staging/v0.2.1/` (the old unuploaded files replaced).
+Built with `--remap-path-prefix` (`$HOME=/build` first, then cargo registry, rustup, sources
+and target dir) and the same maps as `-ffile-prefix-map`; `check-no-build-paths.sh`: no build
+paths found.
+
 ## Phase 2 (Mainnet-equivalent wallet): progress 2026-09-24 (evening)
 | # | Item | State |
 |---|------|-------|

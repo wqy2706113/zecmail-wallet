@@ -1,6 +1,6 @@
 # zecnero-wallet
 
-Command-line wallet and Rust library for Zecnero (ZMR). It holds your keys and talks only to your own zecnerod.
+Command-line wallet and Rust library for Zecnero (ZMR). It holds your keys, scans for your coins and signs on your computer, and reaches the network through the public node, your own zecnerod, or a node URL you choose.
 
 [![License: MIT OR Apache-2.0](docs/badges/license.svg)](#license)
 [![Release 0.2.1](docs/badges/release.svg)](https://zecnero.org/wallets)
@@ -14,16 +14,22 @@ zecnero-wallet --network regtest status
 
 ```text
 Wallet passphrase:
+Node: your node at http://127.0.0.1:38752
 {
   "reachable": true,
   "chain": "test",
   "network_matches": true,
-  "blocks": 110,
-  "best_block_hash": "827068e6ca4cb7eb47faeab2e86abd73234263a0028532aeb4544ae2ca555028",
+  "blocks": 105,
+  "best_block_hash": "82b235f53e472432d1e4aaf2cd525dcf94470c93c7cb36c8dd6e59a62b783756",
   "verification_progress": 1.0,
+  "peers": 0,
   "synced": true,
-  "error": null
+  "error": null,
+  "mode": "OwnNode",
+  "health": null,
+  "rate_limited": false
 }
+Wallet: scanned to 105, transparent as of 105 (birthday 106)
 ```
 
 ```sh
@@ -105,13 +111,13 @@ b83ace38d8e23e0f3552469673f144c2e0d5342e386807fd026cdddd435a9488      111 -0.000
 9ffedda443bc4055d49082b87d7433be06a775a5d6d46c0b949cad66b9f73c5f      110 +6.25000000 ZMR coinbase
 ```
 
-These were recorded on a local Regtest node, which is why the addresses start with `nregtestsapling`. On Testnet they start with `nm` (transparent) and `ntestsapling` (Sapling). A block was mined between the shield and the next command, and again after the send. Two addresses are shortened with `…`; nothing else was changed.
+These were recorded on a local Regtest node (a Regtest node has no peers, so `peers` is 0), which is why the addresses start with `nregtestsapling`. The `status` output is from 0.2.1 as rebuilt on 2026-09-26, on a different Regtest node from the other commands. On Testnet they start with `nm` (transparent) and `ntestsapling` (Sapling). A block was mined between the shield and the next command, and again after the send. Two addresses are shortened with `…`; nothing else was changed.
 
 ## Status
 
 | | |
 |---|---|
-| **Works today** | Transparent and Sapling addresses from one 24-word seed. Balances, history, shielding mined coins, sends to transparent and Sapling addresses, memos (up to 512 bytes, Sapling recipients only), importing a `zecnero-keygen` key, restore with a birthday height, rescan. The wallet syncs from your own zecnerod; there is no light server. |
+| **Works today** | Transparent and Sapling addresses from one 24-word seed. Balances, history, shielding mined coins, sends to transparent and Sapling addresses, memos (up to 512 bytes, Sapling recipients only), importing a `zecnero-keygen` key, restore with a birthday height, rescan. New wallets use the public node at node.zecnero.org by default; your own zecnerod or another node URL work too. There is no light server: the wallet downloads whole blocks and finds its notes itself. |
 | **Not yet** | Orchard and unified addresses: the wallet refuses them. Mainnet: not launched. |
 | **Network** | Testnet only. Testnet coins have no value. |
 
@@ -164,9 +170,38 @@ If the signature is bad or the hash does not match, delete the file and do not r
 
 ## Quick start
 
-From nothing to a received Testnet payment, on Linux or in WSL2. You need a Testnet zecnerod with RPC on.
+From nothing to a received Testnet payment. No node is needed: a new wallet uses the public node.
 
-**1. Run a Testnet node.** Download and verify `zecnerod` as in steps 02 and 03 of the [mining guide](https://zecnero.org/mine). Then give it a config with RPC on loopback and start it:
+**1. Create a wallet.** It asks for a passphrase twice, then shows the 24 words once. Write them down.
+
+```sh
+./zecnero-wallet-linux-x86_64 new
+```
+
+On Windows, run `.\zecnero-wallet.exe new` in PowerShell.
+
+**2. Get an address and check the balance.** `balance` first brings the wallet up to date with the network.
+
+```sh
+./zecnero-wallet-linux-x86_64 z-address
+./zecnero-wallet-linux-x86_64 balance
+```
+
+`z-address` prints your Sapling address (`ntestsapling1…`). `receive` prints a transparent one (`nm…`) if the sender cannot pay a Sapling address. A new wallet shows `Total: 0.00000000 ZMR`.
+
+**3. Receive coins.** Paste your `ntestsapling1…` address into the faucet at [faucet.zecnero.org](https://faucet.zecnero.org) (it asks you to pass a captcha first), mine some with the [mining guide](https://zecnero.org/mine) and import the key with `import`, or ask someone on Testnet to send you some. Once the payment has one confirmation, `balance` shows it under `Shielded (Sapling)`, and `history` shows the transaction and its memo.
+
+`status` shows the node, its peers, and how far the wallet has scanned. Sending waits until the wallet has scanned up to the node's tip.
+
+### Which node, and what it can see
+
+`--node public` (the default for a new Testnet wallet), `--node own` (zecnerod on this computer, with its cookie; `--rpc-url` and `--cookie` imply it) or `--node custom --node-url https://...` (http only for 127.0.0.1). The choice is saved in the wallet file; an existing wallet keeps its node until you pass one of these flags.
+
+A node you do not run can see your IP address; every transaction you send, and when; and your transparent addresses with their balances and history, because the wallet looks up their coins by address, so the node can tell that they belong together. It also sees which blocks the wallet downloads, which shows roughly when the wallet was created. It cannot see your keys or recovery phrase, which shielded addresses and notes are yours, your shielded balance, or the amounts and memos of shielded transactions, which stay encrypted: the wallet downloads every block and finds its notes itself. The public node is run by the Zecnero project behind Cloudflare. For full privacy, run your own node.
+
+### Your own node
+
+You need a Testnet zecnerod with RPC on. Download and verify `zecnerod` as in steps 02 and 03 of the [mining guide](https://zecnero.org/mine). Then give it a config with RPC on loopback and start it:
 
 ```sh
 mkdir -p ~/.config/zecnero
@@ -181,32 +216,9 @@ EOF
 ./zecnerod --config ~/.config/zecnero/zecnerod.toml start
 ```
 
-If you already run a node from the mining guide, add the `[rpc]` section to its config instead: without it the node opens no RPC port and the wallet cannot reach it. The node writes its cookie to `~/.cache/zebra/.cookie`, which is where the wallet looks by default.
+If you already run a node from the mining guide, add the `[rpc]` section to its config instead: without it the node opens no RPC port and the wallet cannot reach it. The node writes its cookie to `~/.cache/zebra/.cookie`, which is where the wallet looks by default. Then create the wallet with `new --node own`, or switch an existing one with `--node own balance`.
 
-**2. Create a wallet** in a second terminal. It asks for a passphrase twice, then shows the 24 words once. Write them down.
-
-```sh
-./zecnero-wallet-linux-x86_64 new
-```
-
-**3. Wait for the node to catch up.** `blocks` should reach the height shown on [explorer.zecnero.org](https://explorer.zecnero.org).
-
-```sh
-./zecnero-wallet-linux-x86_64 status
-```
-
-`synced` only turns `true` when the node's `verificationprogress` reaches 0.9999. That figure is estimated from the clock and the 75-second block target, and Testnet blocks come slower than that today, so `synced` can stay `false` at the tip. Go by `blocks`.
-
-**4. Get an address and check the balance.**
-
-```sh
-./zecnero-wallet-linux-x86_64 z-address
-./zecnero-wallet-linux-x86_64 balance
-```
-
-`z-address` prints your Sapling address (`ntestsapling1…`). `receive` prints a transparent one (`nm…`) if the sender cannot pay a Sapling address. A new wallet shows `Total: 0.00000000 ZMR`.
-
-**5. Receive coins.** Paste your `ntestsapling1…` address into the faucet at [faucet.zecnero.org](https://faucet.zecnero.org). The faucet is not running yet. Until it is, mine some coins with the [mining guide](https://zecnero.org/mine) and import the key with `import`, or ask someone on Testnet to send you some. Once the payment has one confirmation, `balance` shows it under `Shielded (Sapling)`, and `history` shows the transaction and its memo.
+`status` shows `synced: true` when the node reports a tip and has at least one connected peer. It never uses the node's `verificationprogress`, which is estimated from the clock and the 75-second block target and stays below 1.0 whenever blocks come slower than that.
 
 On Windows, the node runs in WSL2 and `zecnero-wallet.exe` runs in PowerShell. Pass the cookie through the WSL share once; it is saved in the wallet file:
 
@@ -218,7 +230,7 @@ Replace `Ubuntu-22.04` with your distro name (`wsl -l`) and `you` with your WSL 
 
 ### Commands
 
-`zecnero-wallet --help` lists them. All take `--network` (`testnet` is the default), `--wallet`, `--rpc-url`, `--cookie` and `--no-cookie`.
+`zecnero-wallet --help` lists them. All take `--network` (`testnet` is the default), `--wallet`, `--node`, `--node-url`, `--rpc-url`, `--cookie` and `--no-cookie`.
 
 | Command | What it does |
 |---|---|
@@ -234,7 +246,8 @@ Replace `Ubuntu-22.04` with your distro name (`wsl -l`) and `you` with your WSL 
 | `sweep ADDRESS [--from A] [--yes]` | Send all spendable transparent funds |
 | `shield [--from A] [--yes]` | Move mature mined coins and other transparent coins to your Sapling address |
 | `rescan [--birthday H]` | Drop the shielded scan state and scan again |
-| `status` | Node status as JSON |
+| `status` | Node status as JSON, and how far the wallet has scanned |
+| `sync` | Bring the wallet up to date now (other commands do this when they need it) |
 
 Mined coins must be shielded before they can be spent. That is the Mainnet rule, and the wallet applies it on Testnet too. `--testnet-allow-unshielded-coinbase` lifts it for one command on Testnet.
 
@@ -280,13 +293,16 @@ If the build links upstream Zcash's `zcash_protocol` instead of the vendored one
 
 ## How it works
 
-This is a full-node wallet. It has no server of its own; everything comes from your zecnerod over JSON-RPC, using the node's cookie file for auth. It refuses any RPC URL that is not loopback (`127.0.0.1`, `::1` or `localhost`).
+This is a full-node wallet: there is no light server. Everything comes from a zecnerod over JSON-RPC: the public node (`https://node.zecnero.org`, a gateway that answers only the nine calls this wallet makes, with no credentials sent), your own node (loopback only, with the node's cookie file for auth), or a custom URL (`https://`, or `http://` on loopback). The wallet downloads every block from its birthday on, trial-decrypts the Sapling outputs itself, and asks the node about transparent coins by address. Keys and signing never leave your computer.
 
 | | Testnet | Regtest | Mainnet |
 |---|---|---|---|
-| Default RPC URL | `http://127.0.0.1:18732` | `http://127.0.0.1:18732` | `http://127.0.0.1:8732` |
+| Default node for a new wallet | public node | your own node | your own node |
+| Own node RPC URL | `http://127.0.0.1:18732` | `http://127.0.0.1:18732` | `http://127.0.0.1:8732` |
 
-The default cookie path is zecnerod's default: `~/.cache/zebra/.cookie` on Linux, `%LOCALAPPDATA%\zebra\.cookie` on Windows. `--rpc-url` and `--cookie` are saved in the wallet file the first time you pass them.
+The default cookie path is zecnerod's default: `~/.cache/zebra/.cookie` on Linux, `%LOCALAPPDATA%\zebra\.cookie` on Windows. `--node`, `--node-url`, `--rpc-url` and `--cookie` are saved in the wallet file when you pass them. Wallet files from before the node setting existed keep using your own node.
+
+Sending waits until the wallet has scanned exactly to the node's tip, its transparent balance is from that tip, and the node has peers. It never goes by the node's time-based `verificationprogress`.
 
 Keys come from one BIP-39 seed of 24 words:
 
@@ -308,7 +324,7 @@ The desktop wallet uses the same file, so the CLI and the GUI see the same walle
 
 ## Security
 
-- **Where keys are stored.** The seed phrase, imported keys and wallet state are kept in the wallet file, encrypted. The wallet talks to your own node and, once, to downloads.zecnero.org for the Sapling parameters. Private keys never leave your machine.
+- **Where keys are stored.** The seed phrase, imported keys and wallet state are kept in the wallet file, encrypted. The wallet talks to the node you chose (the public node, your own, or a custom URL) and, once, to downloads.zecnero.org for the Sapling parameters. Private keys never leave your machine; see "Which node, and what it can see" for what a node learns.
 - **Encryption.** Your passphrase goes through Argon2id (64 MiB memory, 3 passes, 1 lane, 16-byte random salt) to a 256-bit key. The wallet data is sealed with XChaCha20-Poly1305 under a random 24-byte nonce. The file header (format, version, network, KDF parameters, nonce) is authenticated as associated data, so it cannot be changed without the file failing to open. Every save draws a fresh salt and nonce and writes atomically (temp file, fsync, rename). On Linux the file is created with mode 0600.
 - **Backup.** The 24 words are the backup. `new` shows them once; write them down offline. Anyone with the words can spend your coins. Keys imported with `import` are not derived from the seed, so keep your `zecnero-keygen` output as well.
 - **Restore.** `restore` reads the words from the terminal and asks for a new passphrase. Pass `--birthday` with a height from before the wallet's first transaction to make the shielded scan faster; the default of 1 scans the whole chain.
