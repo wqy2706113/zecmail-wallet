@@ -6,8 +6,13 @@ Command-line wallet and Rust library for Zecnero (ZMR). It holds your keys and t
 [![Release 0.2.1](docs/badges/release.svg)](https://zecnero.org/wallets)
 [![Status: testnet beta](docs/badges/testnet-beta.svg)](#status)
 
-```console
-$ zecnero-wallet --network regtest status
+Each command is followed by what it printed.
+
+```sh
+zecnero-wallet --network regtest status
+```
+
+```text
 Wallet passphrase:
 {
   "reachable": true,
@@ -19,7 +24,13 @@ Wallet passphrase:
   "synced": true,
   "error": null
 }
-$ zecnero-wallet --network regtest balance
+```
+
+```sh
+zecnero-wallet --network regtest balance
+```
+
+```text
 Wallet passphrase:
 Height:            110
 Spendable:         0.00000000 ZMR
@@ -28,13 +39,31 @@ Mined, must be shielded: 68.75000000 ZMR  (Mainnet rule; on Testnet, --testnet-a
 Pending change:    0.00000000 ZMR
 Shielded (Sapling): 0.00000000 ZMR spendable, 0.00000000 ZMR pending
 Total:             687.50000000 ZMR
-$ zecnero-wallet --network regtest receive
+```
+
+```sh
+zecnero-wallet --network regtest receive
+```
+
+```text
 Wallet passphrase:
 nmJDopRZi8ptEh7LEkq97qC8Z2VwZtbSDCu
-$ zecnero-wallet --network regtest z-address
+```
+
+```sh
+zecnero-wallet --network regtest z-address
+```
+
+```text
 Wallet passphrase:
 nregtestsapling1khdgm6vv9l6nt6vs3pkavkwsm9rhuadrcy3s4k766q4d3njqu09jpxcrgh9k8sn57tvqy4khzna
-$ zecnero-wallet --network regtest shield
+```
+
+```sh
+zecnero-wallet --network regtest shield
+```
+
+```text
 Wallet passphrase:
   Shield mined/transparent coins into this wallet's Sapling address
   To:          nregtestsapling1hcxm5tw3j6cvzgraytfkzems4z9xhs734an4udehalsnt7cfq9jseklyhcxegvtwk0zrwn2gple
@@ -45,7 +74,13 @@ Wallet passphrase:
   Total spent: 68.75000000 ZMR
 Send? Type 'yes' to confirm: yes
 Shielding sent. txid b83ace38d8e23e0f3552469673f144c2e0d5342e386807fd026cdddd435a9488
-$ zecnero-wallet --network regtest send nregtestsapling1706vzcj709humn4ctu27pk0s9ql8ughg0683m9w9sm5xwhr2v4g9kwt56m65mp6crx3kwrj8usp 1.5 --from-shielded --memo 'Thanks for the coffee'
+```
+
+```sh
+zecnero-wallet --network regtest send nregtestsapling1706vzcj709humn4ctu27pk0s9ql8ughg0683m9w9sm5xwhr2v4g9kwt56m65mp6crx3kwrj8usp 1.5 --from-shielded --memo 'Thanks for the coffee'
+```
+
+```text
 Wallet passphrase:
   Send from shielded (Sapling) funds
   To:          nregtestsapling1706vzcj709humn4ctu27pk0s9ql8ughg0683m9w9sm5xwhr2v4g9kwt56m65mp6crx3kwrj8usp
@@ -57,14 +92,20 @@ Wallet passphrase:
   Total spent: 1.50010000 ZMR
 Send? Type 'yes' to confirm: yes
 Sent. txid ea26167292b5a503952093591f69a6201f6d80db9181c6a65e43e653f7cbb9e9
-$ zecnero-wallet --network regtest history --limit 3
+```
+
+```sh
+zecnero-wallet --network regtest history --limit 3
+```
+
+```text
 Wallet passphrase:
 ea26167292b5a503952093591f69a6201f6d80db9181c6a65e43e653f7cbb9e9      112 -1.50010000 ZMR fee 0.00010000 shielded to nregtestsapling1706vzcj…8usp
 b83ace38d8e23e0f3552469673f144c2e0d5342e386807fd026cdddd435a9488      111 -0.00065000 ZMR fee 0.00065000 shielded
 9ffedda443bc4055d49082b87d7433be06a775a5d6d46c0b949cad66b9f73c5f      110 +6.25000000 ZMR coinbase
 ```
 
-This transcript was recorded on a local Regtest node, which is why the addresses start with `nregtestsapling`. On Testnet they start with `nm` (transparent) and `ntestsapling` (Sapling). A block was mined between the shield and the next command, and again after the send. Two addresses are shortened with `…`; nothing else was changed.
+These were recorded on a local Regtest node, which is why the addresses start with `nregtestsapling`. On Testnet they start with `nm` (transparent) and `ntestsapling` (Sapling). A block was mined between the shield and the next command, and again after the send. Two addresses are shortened with `…`; nothing else was changed.
 
 ## Status
 
