@@ -387,6 +387,20 @@ impl Wallet {
         Ok(w)
     }
 
+    /// As `restore_with_birthday` (birthday 1 when `None`), without the first sync: the
+    /// caller syncs, e.g. on a background thread with progress. No network I/O. API v3.
+    pub fn restore_without_sync(
+        path: &Path,
+        passphrase: &str,
+        words: &str,
+        network: Network,
+        rpc: RpcConfig,
+        birthday: Option<u32>,
+    ) -> Result<Wallet> {
+        let seed = SeedPhrase::parse(words)?;
+        Self::init_with(path, passphrase, network, rpc, &seed, Some(birthday.unwrap_or(1).max(1)))
+    }
+
     fn init(path: &Path, passphrase: &str, network: Network, rpc: RpcConfig, seed: &SeedPhrase) -> Result<Wallet> {
         Self::init_with(path, passphrase, network, rpc, seed, None)
     }
@@ -802,6 +816,15 @@ impl Wallet {
         let mut more = false;
 
         match out.transparent {
+            // As for the scan: a node more than a reorg behind is lagging; keep what we have.
+            Some(Ok(t)) if t.tip + crate::sapling::REORG_DEPTH < self.data.transparent.height => {
+                first_err = Some(WalletError::NotSynced(format!(
+                    "the node is at block {}, more than {} blocks behind this wallet (block {})",
+                    t.tip,
+                    crate::sapling::REORG_DEPTH,
+                    self.data.transparent.height
+                )));
+            }
             Some(Ok(t)) => {
                 // Gap limit: derive up to the highest used look-ahead index of each chain.
                 for chain in [Chain::External, Chain::Internal] {

@@ -463,6 +463,14 @@ pub fn scan(
     if state.tip.is_none() {
         state.tip = Some(initial_point(rpc, state.birthday)?);
     }
+    // A node further behind than any reorg can reach is lagging (still syncing, or cut
+    // off from its peers), not on another chain: keep our state and wait for it.
+    let scanned = state.tip.as_ref().map(|t| t.height).unwrap_or(0);
+    if scanned > tip + REORG_DEPTH {
+        return Err(WalletError::NotSynced(format!(
+            "the node is at block {tip}, more than {REORG_DEPTH} blocks behind this wallet (block {scanned})"
+        )));
+    }
     // Reorg check: walk back until our recorded hash matches the node's.
     loop {
         let cur = state.tip.as_ref().expect("set");

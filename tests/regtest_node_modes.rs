@@ -223,4 +223,19 @@ fn public_node_unreachable_and_rate_limited() {
     let batch_refused = log.lines().filter(|l| l.contains(" 400 ")).count();
     println!("tight gateway: {refused} answers 429, {batch_refused} batches refused (400)");
     assert!(refused > 0, "the limit was actually hit");
+
+    // Pointed at a node far behind it (a fresh one at block 0), the wallet keeps what it
+    // has and says the node is not synced; it neither rewinds nor shows a lower balance.
+    let fresh = start_node(false);
+    t.set_rpc_config(fresh.rpc.clone()).unwrap();
+    let e = t.sync().unwrap_err();
+    println!("behind node: {e}");
+    assert!(matches!(e, WalletError::NotSynced(_)), "{e:?}");
+    assert_eq!(t.local_balance(), b);
+    assert_eq!(t.sync_state().scanned_height, Some(30));
+    assert!(matches!(t.check_send_gate(), Err(WalletError::NotSynced(_))));
+    // Back on a node that has the chain (directly: the choked gateway above may still
+    // answer "busy" for a while, which is tested already).
+    t.set_rpc_config(node.rpc.clone()).unwrap();
+    assert_eq!(t.balance().unwrap(), b);
 }
