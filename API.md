@@ -338,3 +338,19 @@ pub enum WalletError {
   returns an error on Mainnet. Testnet and Regtest keep coin type 1, and their derived
   addresses are unchanged. New `Network::coin_type()` and `params::MAINNET_COIN_TYPE`.
   `parse_zmr`, `"mainnet".parse::<Network>()` and the CLI `--network mainnet` are accepted.
+- v2.4 (2026-09-26), additive only, for the pool's payouts:
+  - `Wallet::preview_send_many_shielded(&mut self, payments: &[Payment]) -> Result<SendPreview>`:
+    spends Sapling notes to up to `MAX_RECIPIENTS` (50) distinct transparent or Sapling addresses
+    in one transaction. `Payment { to, amount, memo: Option<String> }`. Change goes to the
+    wallet's Sapling change address, as for `preview_send_shielded`.
+  - `SendPreview` gains `recipients: Vec<Payment>`, filled for a multi-recipient preview (then
+    `to` is the first recipient and `amount` the total) and empty otherwise.
+  - `Wallet::sign_send(&mut self, &SendPreview) -> Result<SignedTransaction>` signs and records
+    the transaction as pending (its inputs are locked) without broadcasting it.
+    `SignedTransaction { txid, raw_hex, expiry_height, preview }`.
+    `Wallet::broadcast(&mut self, &SignedTransaction) -> Result<SentTransaction>` sends it, and
+    unlocks the inputs if the node rejects it. `confirm_send` is now exactly `sign_send` then
+    `broadcast`, with unchanged behaviour. A caller can store the txid before broadcasting, and
+    a signed transaction that is never broadcast unlocks its inputs after its expiry height.
+  - `shield::ShieldedPlan` gains `more: Vec<PlannedPayment>` (serde default), and `payments()` /
+    `paid()` helpers.

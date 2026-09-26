@@ -38,10 +38,38 @@ pub struct ShieldedPlan {
     pub notes: Vec<NoteRecKey>,
     /// None for shielding (everything goes to the wallet's own Sapling address).
     pub recipient: Option<Recipient>,
+    /// What `recipient` receives. The payments in `more` are on top of it.
     pub amount: u64,
+    /// Further payments in the same transaction, after `recipient` (API v2.4).
+    #[serde(default)]
+    pub more: Vec<PlannedPayment>,
     /// To the wallet's Sapling internal address.
     pub change: u64,
     pub fee: u64,
+}
+
+impl ShieldedPlan {
+    /// Every payment of the plan, `recipient` first. Empty for a shield.
+    pub fn payments(&self) -> Vec<PlannedPayment> {
+        let mut all = vec![];
+        if let Some(r) = &self.recipient {
+            all.push(PlannedPayment { recipient: r.clone(), amount: self.amount });
+        }
+        all.extend(self.more.iter().cloned());
+        all
+    }
+
+    /// What the plan pays out, change and fee excluded.
+    pub fn paid(&self) -> u64 {
+        self.amount + self.more.iter().map(|p| p.amount).sum::<u64>()
+    }
+}
+
+/// One payment of a multi-recipient plan (API v2.4).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlannedPayment {
+    pub recipient: Recipient,
+    pub amount: u64,
 }
 
 /// Identifies a note by its nullifier.
@@ -145,7 +173,7 @@ pub fn build(
     prover: &zcash_proofs::prover::LocalTxProver,
 ) -> Result<Built> {
     let in_total: u64 = plan.t_inputs.iter().map(|c| c.value).sum::<u64>() + plan.notes.iter().map(|n| n.value).sum::<u64>();
-    if in_total != plan.amount + plan.change + plan.fee {
+    if in_total != plan.paid() + plan.change + plan.fee {
         return Err(WalletError::Internal("shielded plan does not balance".into()));
     }
     if plan.fee > FEE_CAP {
@@ -178,23 +206,25 @@ pub fn build(
     let ext_ovk = keys.ovk(Scope::External);
     let int_ovk = keys.ovk(Scope::Internal);
     let own = keys.change_address();
-    match &plan.recipient {
-        None => {
-            b.add_sapling_output::<std::convert::Infallible>(Some(int_ovk), own, zats(plan.amount)?, MemoBytes::empty())
-                .map_err(|e| WalletError::Internal(format!("output: {e:?}")))?;
-        }
-        Some(Recipient::Transparent(a)) => {
-            let d = crate::keys::parse_destination(network, a)?;
-            b.add_transparent_output(&d.to_transparent(), zats(plan.amount)?)
-                .map_err(|e| WalletError::Internal(format!("output: {e:?}")))?;
-        }
-        Some(Recipient::Sapling { address, memo_hex }) => {
-            let to = crate::sapling::decode_address(network, address)
-                .ok_or_else(|| WalletError::InvalidAddress(address.clone()))?;
-            let memo = MemoBytes::from_bytes(&hex::decode(memo_hex).map_err(|_| WalletError::Internal("memo".into()))?)
-                .map_err(|_| WalletError::Internal("memo".into()))?;
-            b.add_sapling_output::<std::convert::Infallible>(Some(ext_ovk), to, zats(plan.amount)?, memo)
-                .map_err(|e| WalletError::Internal(format!("output: {e:?}")))?;
+    if plan.recipient.is_none() {
+        b.add_sapling_output::<std::convert::Infallible>(Some(int_ovk), own, zats(plan.amount)?, MemoBytes::empty())
+            .map_err(|e| WalletError::Internal(format!("output: {e:?}")))?;
+    }
+    for p in plan.payments() {
+        match &p.recipient {
+            Recipient::Transparent(a) => {
+                let d = crate::keys::parse_destination(network, a)?;
+                b.add_transparent_output(&d.to_transparent(), zats(p.amount)?)
+                    .map_err(|e| WalletError::Internal(format!("output: {e:?}")))?;
+            }
+            Recipient::Sapling { address, memo_hex } => {
+                let to = crate::sapling::decode_address(network, address)
+                    .ok_or_else(|| WalletError::InvalidAddress(address.clone()))?;
+                let memo = MemoBytes::from_bytes(&hex::decode(memo_hex).map_err(|_| WalletError::Internal("memo".into()))?)
+                    .map_err(|_| WalletError::Internal("memo".into()))?;
+                b.add_sapling_output::<std::convert::Infallible>(Some(ext_ovk), to, zats(p.amount)?, memo)
+                    .map_err(|e| WalletError::Internal(format!("output: {e:?}")))?;
+            }
         }
     }
     if plan.change > 0 {
@@ -249,14 +279,16 @@ fn verify(network: Network, raw: &[u8], plan: &ShieldedPlan, keys: &SaplingKeys)
     if t_in != plan.t_inputs.len() {
         return Err(WalletError::Internal("transparent input count mismatch".into()));
     }
-    // Expected transparent outputs.
+    // Expected transparent outputs, in the order they were added.
     let mut want_t = vec![];
-    if let Some(Recipient::Transparent(a)) = &plan.recipient {
-        let d: Destination = crate::keys::parse_destination(network, a)?;
-        let script: zcash_transparent::address::Script = d.to_transparent().script().into();
-        let mut s = vec![];
-        script.write(&mut s).expect("vec");
-        want_t.push((s, plan.amount));
+    for p in plan.payments() {
+        if let Recipient::Transparent(a) = &p.recipient {
+            let d: Destination = crate::keys::parse_destination(network, a)?;
+            let script: zcash_transparent::address::Script = d.to_transparent().script().into();
+            let mut s = vec![];
+            script.write(&mut s).expect("vec");
+            want_t.push((s, p.amount));
+        }
     }
     if t_out != want_t {
         return Err(WalletError::Internal("transparent outputs differ from the plan".into()));
@@ -265,13 +297,16 @@ fn verify(network: Network, raw: &[u8], plan: &ShieldedPlan, keys: &SaplingKeys)
     // multiset of (recipient, value) must equal the plan's.
     let own = keys.change_address();
     let mut want_z: Vec<(sapling::PaymentAddress, u64)> = vec![];
-    match &plan.recipient {
-        None => want_z.push((own, plan.amount)),
-        Some(Recipient::Sapling { address, .. }) => want_z.push((
-            crate::sapling::decode_address(network, address).ok_or_else(|| WalletError::InvalidAddress(address.clone()))?,
-            plan.amount,
-        )),
-        _ => {}
+    if plan.recipient.is_none() {
+        want_z.push((own, plan.amount));
+    }
+    for p in plan.payments() {
+        if let Recipient::Sapling { address, .. } = &p.recipient {
+            want_z.push((
+                crate::sapling::decode_address(network, address).ok_or_else(|| WalletError::InvalidAddress(address.clone()))?,
+                p.amount,
+            ));
+        }
     }
     if plan.change > 0 {
         want_z.push((own, plan.change));

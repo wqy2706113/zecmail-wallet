@@ -158,6 +158,21 @@ pub struct SendPreview {
     /// Number of Sapling notes spent (inputs counts transparent inputs). v2.1.
     #[serde(default)]
     pub notes: u32,
+    /// Every payment of a multi-recipient send, in output order; empty for a
+    /// single-recipient preview. `to` is then the first recipient and `amount` the total.
+    /// v2.4.
+    #[serde(default)]
+    pub recipients: Vec<Payment>,
+}
+
+/// One payment of a multi-recipient send (API v2.4).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Payment {
+    pub to: String,
+    pub amount: Zatoshis,
+    /// Memo text, for a Sapling recipient only.
+    #[serde(default)]
+    pub memo: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -165,6 +180,20 @@ pub struct SentTransaction {
     pub txid: String,
     pub preview: SendPreview,
 }
+
+/// A signed transaction that has not been broadcast (API v2.4). Its inputs are locked in
+/// the wallet file, exactly as for a sent one, until it confirms or passes `expiry_height`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SignedTransaction {
+    pub txid: String,
+    pub raw_hex: String,
+    pub expiry_height: u32,
+    pub preview: SendPreview,
+}
+
+/// Most recipients in one multi-recipient send. At ZIP-317 rates this stays far below the
+/// fee cap.
+pub const MAX_RECIPIENTS: usize = 50;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct NodeStatus {
@@ -1074,6 +1103,40 @@ impl Wallet {
         self.make_shielded_preview(to, plan, "shielded", false)
     }
 
+    /// Spend Sapling notes to several transparent or Sapling addresses in one transaction,
+    /// for example a pool's batch payout. Recipients must be distinct. Change goes to the
+    /// wallet's Sapling change address. v2.4.
+    pub fn preview_send_many_shielded(&mut self, payments: &[Payment]) -> Result<SendPreview> {
+        if payments.is_empty() {
+            return Err(WalletError::InvalidAmount("no payments".into()));
+        }
+        if payments.len() > MAX_RECIPIENTS {
+            return Err(WalletError::InvalidAmount(format!("more than {MAX_RECIPIENTS} recipients")));
+        }
+        let mut seen = HashSet::new();
+        let mut planned = Vec::with_capacity(payments.len());
+        for p in payments {
+            if !seen.insert(p.to.trim().to_string()) {
+                return Err(WalletError::InvalidAddress(format!("{} appears twice", p.to.trim())));
+            }
+            let recipient = self.parse_recipient(&p.to, p.memo.as_deref())?;
+            planned.push(crate::shield::PlannedPayment { recipient, amount: p.amount });
+        }
+        self.sync()?;
+        let notes = self.spendable_notes();
+        let plan = self.select_shielded_payments(&[], &notes, planned)?;
+        let mut preview = self.make_shielded_preview(&payments[0].to, plan, "shielded", false)?;
+        let recipients: Vec<Payment> = payments
+            .iter()
+            .map(|p| Payment { to: p.to.trim().to_string(), amount: p.amount, memo: p.memo.clone().filter(|m| !m.is_empty()) })
+            .collect();
+        if let Some(st) = self.previews.get_mut(&preview.id) {
+            st.preview.recipients = recipients.clone();
+        }
+        preview.recipients = recipients;
+        Ok(preview)
+    }
+
     /// Shield mature coinbase (and any other spendable transparent coins) into the
     /// wallet's own Sapling address. This is how mined coins become spendable under the
     /// Mainnet rule. v2.1.
@@ -1112,7 +1175,8 @@ impl Wallet {
         if fee > tx::FEE_CAP {
             return Err(WalletError::FeeCapExceeded { fee, cap: tx::FEE_CAP });
         }
-        let plan = crate::shield::ShieldedPlan { t_inputs: coins, notes: vec![], recipient: None, amount: total - fee, change: 0, fee };
+        let plan =
+            crate::shield::ShieldedPlan { t_inputs: coins, notes: vec![], recipient: None, amount: total - fee, more: vec![], change: 0, fee };
         let own = crate::sapling::encode_address(self.data.network, &self.sapling_keys.change_address());
         self.make_shielded_preview(&own, plan, "shield", true)
     }
@@ -1149,14 +1213,26 @@ impl Wallet {
         recipient: Option<crate::shield::Recipient>,
         amount: u64,
     ) -> Result<crate::shield::ShieldedPlan> {
-        if amount < tx::DUST {
-            return Err(WalletError::AmountBelowDust { amount, dust: tx::DUST });
+        let recipient = recipient.ok_or_else(|| WalletError::Internal("a send needs a recipient".into()))?;
+        self.select_shielded_payments(coins, notes, vec![crate::shield::PlannedPayment { recipient, amount }])
+    }
+
+    /// As `select_shielded`, for one or more payments.
+    fn select_shielded_payments(
+        &self,
+        coins: &[Coin],
+        notes: &[crate::sapling::NoteRec],
+        payments: Vec<crate::shield::PlannedPayment>,
+    ) -> Result<crate::shield::ShieldedPlan> {
+        for p in &payments {
+            if p.amount < tx::DUST {
+                return Err(WalletError::AmountBelowDust { amount: p.amount, dust: tx::DUST });
+            }
         }
+        let amount: u64 = payments.iter().map(|p| p.amount).sum();
         let target = self.tip + 1;
-        let (t_out, z_pay) = match &recipient {
-            Some(crate::shield::Recipient::Transparent(_)) => (1, 0),
-            _ => (0, 1),
-        };
+        let t_out = payments.iter().filter(|p| matches!(p.recipient, crate::shield::Recipient::Transparent(_))).count();
+        let z_pay = payments.len() - t_out;
         let mut cs = coins.to_vec();
         cs.sort_by(|a, b| b.value.cmp(&a.value).then(a.outpoint_key().cmp(&b.outpoint_key())));
         cs.truncate(tx::MAX_INPUTS);
@@ -1176,16 +1252,16 @@ impl Wallet {
             let fee_change = crate::shield::zip317_fee_for(net, target, k, &t_in, z_in.len(), t_out, z_pay + 1)?;
             if !t_in.is_empty() || !z_in.is_empty() {
                 if total == amount + fee_nochange {
-                    return self.finish_shielded(t_in, z_in, recipient, amount, 0, fee_nochange);
+                    return self.finish_shielded(t_in, z_in, payments, 0, fee_nochange);
                 }
                 if total >= amount + fee_change + tx::DUST {
                     let change = total - amount - fee_change;
-                    return self.finish_shielded(t_in, z_in, recipient, amount, change, fee_change);
+                    return self.finish_shielded(t_in, z_in, payments, change, fee_change);
                 }
                 if total > amount + fee_nochange && total - amount - fee_nochange < tx::DUST {
                     // Remainder below dust goes to the fee rather than a dust change note.
                     let fee = total - amount;
-                    return self.finish_shielded(t_in, z_in, recipient, amount, 0, fee);
+                    return self.finish_shielded(t_in, z_in, payments, 0, fee);
                 }
             }
             if let Some(n) = ni.next() {
@@ -1204,19 +1280,21 @@ impl Wallet {
         &self,
         t_in: Vec<Coin>,
         z_in: Vec<crate::sapling::NoteRec>,
-        recipient: Option<crate::shield::Recipient>,
-        amount: u64,
+        payments: Vec<crate::shield::PlannedPayment>,
         change: u64,
         fee: u64,
     ) -> Result<crate::shield::ShieldedPlan> {
         if fee > tx::FEE_CAP {
             return Err(WalletError::FeeCapExceeded { fee, cap: tx::FEE_CAP });
         }
+        let mut payments = payments.into_iter();
+        let first = payments.next().ok_or_else(|| WalletError::Internal("a send needs a recipient".into()))?;
         Ok(crate::shield::ShieldedPlan {
             t_inputs: t_in,
             notes: z_in.iter().map(|n| crate::shield::NoteRecKey { nullifier: n.nullifier.clone(), value: n.value }).collect(),
-            recipient,
-            amount,
+            recipient: Some(first.recipient),
+            amount: first.amount,
+            more: payments.collect(),
             change,
             fee,
         })
@@ -1235,7 +1313,7 @@ impl Wallet {
         let preview = SendPreview {
             id: hex::encode(idb),
             to: to.trim().to_string(),
-            amount: plan.amount,
+            amount: plan.paid(),
             fee: plan.fee,
             change: plan.change,
             change_address,
@@ -1247,6 +1325,7 @@ impl Wallet {
             kind: kind.to_string(),
             memo,
             notes: plan.notes.len() as u32,
+            recipients: vec![],
         };
         self.previews.insert(
             preview.id.clone(),
@@ -1285,6 +1364,7 @@ impl Wallet {
             kind: "transparent".into(),
             memo: None,
             notes: 0,
+            recipients: vec![],
         };
         self.previews.insert(
             preview.id.clone(),
@@ -1298,7 +1378,19 @@ impl Wallet {
         Ok(preview)
     }
 
+    /// Signs and broadcasts exactly the previewed transaction: `sign_send`, then
+    /// `broadcast`.
     pub fn confirm_send(&mut self, preview: &SendPreview) -> Result<SentTransaction> {
+        let signed = self.sign_send(preview)?;
+        self.broadcast(&signed)
+    }
+
+    /// Signs exactly the previewed transaction and records it as pending in the wallet file,
+    /// which locks its inputs, but does not broadcast it (API v2.4). A caller that must
+    /// record the txid before anything leaves the machine (a pool's payout ledger) stores
+    /// the result, then calls `broadcast`. A signed transaction that is never broadcast
+    /// unlocks its inputs once the tip passes its expiry height.
+    pub fn sign_send(&mut self, preview: &SendPreview) -> Result<SignedTransaction> {
         let st = self
             .previews
             .remove(&preview.id)
@@ -1402,10 +1494,18 @@ impl Wallet {
             }
         };
         // Record as pending first so a crash after broadcast never double-spends.
+        let expiry_height = pending.expiry_height;
         self.data.pending.push(pending);
         self.save()?;
+        Ok(SignedTransaction { txid, raw_hex: hex::encode(&raw), expiry_height, preview: st.preview })
+    }
+
+    /// Broadcasts a transaction from `sign_send` (API v2.4). If the node rejects it, its
+    /// inputs are unlocked again, as `confirm_send` always did.
+    pub fn broadcast(&mut self, signed: &SignedTransaction) -> Result<SentTransaction> {
+        let txid = signed.txid.clone();
         let rpc = self.rpc()?;
-        match rpc.send_raw_transaction(&hex::encode(&raw)) {
+        match rpc.send_raw_transaction(&signed.raw_hex) {
             Ok(t) => {
                 if t != txid {
                     return Err(WalletError::Internal(format!("node returned txid {t}, expected {txid}")));
@@ -1420,7 +1520,7 @@ impl Wallet {
                 return Err(e);
             }
         }
-        Ok(SentTransaction { txid, preview: st.preview })
+        Ok(SentTransaction { txid, preview: signed.preview.clone() })
     }
 }
 
