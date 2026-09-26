@@ -1,4 +1,6 @@
-//! zecnero-wallet CLI: a transparent-only wallet for a local zecnerod.
+//! zecnero-wallet CLI: a Zecnero wallet (transparent and Sapling) that talks to the public
+//! node, your own zecnerod, or a node at a URL you choose. Keys, scanning and signing stay
+//! on this computer in every case.
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
@@ -6,12 +8,17 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use zecnero_wallet::{
-    default_wallet_path, format_zmr, parse_zmr, Network, RpcConfig, SendPreview, Wallet, WalletError,
+    default_wallet_path, format_zmr, parse_zmr, Network, NodeMode, RpcConfig, SendPreview, Wallet, WalletError,
 };
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
-#[command(name = "zecnero-wallet", version, about = "Transparent-only Zecnero wallet (talks to a local zecnerod)")]
+#[command(
+    name = "zecnero-wallet",
+    version,
+    about = "Zecnero wallet: transparent and Sapling, using the public node, your own zecnerod or a node URL",
+    after_help = PRIVACY
+)]
 struct Cli {
     /// testnet, regtest or mainnet.
     #[arg(long, global = true, default_value = "testnet")]
@@ -19,10 +26,17 @@ struct Cli {
     /// Wallet file (default: <data dir>/zecnero-wallet/<network>.wallet).
     #[arg(long, global = true)]
     wallet: Option<PathBuf>,
-    /// zecnerod RPC URL (loopback only). Saved into the wallet when given.
+    /// How to reach a node: public (the default for new Testnet wallets), own (zecnerod on
+    /// this computer, with its cookie) or custom (--node-url). Saved into the wallet.
+    #[arg(long, global = true)]
+    node: Option<String>,
+    /// Node URL for --node custom: https://..., or http:// on 127.0.0.1 only.
+    #[arg(long, global = true)]
+    node_url: Option<String>,
+    /// Your own zecnerod's RPC URL (loopback only); implies --node own. Saved into the wallet.
     #[arg(long, global = true)]
     rpc_url: Option<String>,
-    /// Path to zecnerod's .cookie file. Saved into the wallet when given.
+    /// Path to your own zecnerod's .cookie file; implies --node own. Saved into the wallet.
     #[arg(long, global = true)]
     cookie: Option<PathBuf>,
     /// Disable cookie auth (node has enable_cookie_auth = false).
@@ -91,8 +105,10 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
-    /// Show the node's status.
+    /// Show the node's status and how far the wallet has scanned.
     Status,
+    /// Sync with the node now (normally every command that needs it does this).
+    Sync,
     /// Show the Sapling (shielded) receive address. --new derives a fresh diversified one.
     ZAddress {
         #[arg(long)]
@@ -168,20 +184,60 @@ fn confirm(p: &SendPreview) -> Result<bool, WalletError> {
     Ok(s.trim() == "yes")
 }
 
+const PRIVACY: &str = "Privacy: with the public node (and any node that is not yours), keys, \
+balances, and which notes are yours stay on this computer, and shielded amounts and memos stay \
+encrypted. The node sees your IP address, every transaction you send, your transparent addresses \
+(the wallet asks for their coins by address) and the range of blocks the wallet downloads. Run \
+your own zecnerod (--node own) to keep all of that to yourself.";
+
+/// The node settings asked for on the command line, if any.
+fn requested_node(cli: &Cli, network: Network) -> Result<Option<RpcConfig>, WalletError> {
+    let own_flags = cli.rpc_url.is_some() || cli.cookie.is_some() || cli.no_cookie;
+    let mode = match cli.node.as_deref() {
+        Some(m) => Some(m.parse::<NodeMode>()?),
+        None if own_flags => Some(NodeMode::OwnNode),
+        None if cli.node_url.is_some() => Some(NodeMode::Custom),
+        None => None,
+    };
+    let Some(mode) = mode else { return Ok(None) };
+    if own_flags && mode != NodeMode::OwnNode {
+        return Err(WalletError::InvalidNodeUrl("--rpc-url, --cookie and --no-cookie are for --node own".into()));
+    }
+    Ok(Some(match mode {
+        NodeMode::Public => RpcConfig::public(network)?,
+        NodeMode::Custom => {
+            let u = cli
+                .node_url
+                .as_deref()
+                .ok_or_else(|| WalletError::InvalidNodeUrl("--node custom needs --node-url".into()))?;
+            RpcConfig::custom(u)?
+        }
+        NodeMode::OwnNode => {
+            let mut rpc = RpcConfig::default_for(network);
+            if let Some(u) = &cli.rpc_url {
+                rpc.url = u.clone();
+            }
+            if let Some(c) = &cli.cookie {
+                rpc.cookie_path = Some(c.clone());
+            }
+            if cli.no_cookie {
+                rpc.cookie_path = None;
+            }
+            rpc
+        }
+    }))
+}
+
+/// A new wallet uses the public node where there is one, else your own node.
+fn default_node(network: Network) -> RpcConfig {
+    RpcConfig::public(network).unwrap_or_else(|_| RpcConfig::default_for(network))
+}
+
 fn run(cli: Cli) -> Result<(), WalletError> {
     let network: Network = cli.network.parse()?;
     let path = cli.wallet.clone().unwrap_or_else(|| default_wallet_path(network));
-    let mut rpc = RpcConfig::default_for(network);
-    let rpc_overridden = cli.rpc_url.is_some() || cli.cookie.is_some() || cli.no_cookie;
-    if let Some(u) = &cli.rpc_url {
-        rpc.url = u.clone();
-    }
-    if let Some(c) = &cli.cookie {
-        rpc.cookie_path = Some(c.clone());
-    }
-    if cli.no_cookie {
-        rpc.cookie_path = None;
-    }
+    let requested = requested_node(&cli, network)?;
+    let rpc = requested.clone().unwrap_or_else(|| default_node(network));
 
     match cli.cmd {
         Cmd::New => {
@@ -196,6 +252,10 @@ fn run(cli: Cli) -> Result<(), WalletError> {
                 }
             }
             println!("\nFirst receive address: {}", w.addresses()[0].address);
+            println!("Node: {}", w.rpc_config().describe());
+            if w.rpc_config().mode != NodeMode::OwnNode {
+                println!("\n{PRIVACY}");
+            }
             return Ok(());
         }
         Cmd::Restore { birthday } => {
@@ -218,8 +278,8 @@ fn run(cli: Cli) -> Result<(), WalletError> {
     if w.network() != network {
         return Err(WalletError::WrongNetwork { expected: network, found: w.network().to_string() });
     }
-    if rpc_overridden {
-        w.set_rpc_config(rpc)?;
+    if let Some(r) = requested {
+        w.set_rpc_config(r)?;
     }
     if cli.testnet_allow_unshielded_coinbase {
         w.set_allow_unshielded_coinbase(true)?;
@@ -320,7 +380,22 @@ fn run(cli: Cli) -> Result<(), WalletError> {
         }
         Cmd::Status => {
             let s = w.node_status();
+            println!("Node: {}", w.rpc_config().describe());
             println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
+            let st = w.sync_state();
+            println!(
+                "Wallet: scanned to {}, transparent as of {} (birthday {})",
+                st.scanned_height.map(|h| h.to_string()).unwrap_or_else(|| "nothing yet".into()),
+                st.transparent_height,
+                st.birthday
+            );
+        }
+        Cmd::Sync => {
+            let r = w.sync()?;
+            println!(
+                "Synced to block {}: {} new addresses, {} unspent transparent outputs",
+                r.tip_height, r.new_addresses, r.utxos
+            );
         }
     }
     Ok(())
