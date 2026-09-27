@@ -29,17 +29,36 @@ pub fn free_port() -> u16 {
 }
 
 pub fn start_node(allow_unshielded_coinbase: bool) -> Node {
+    start_node_with(allow_unshielded_coinbase, "", None)
+}
+
+/// A free port in `range`, for tests that keep to a port range.
+pub fn free_port_in(range: std::ops::Range<u16>) -> u16 {
+    let start = range.start + (std::process::id() % 97) as u16 * 7 % (range.end - range.start);
+    (start..range.end).chain(range.clone()).find(|p| TcpListener::bind(("127.0.0.1", *p)).is_ok()).expect("a free port")
+}
+
+/// Like [`start_node`], with extra lines for `[network.testnet_parameters]` (e.g. Regtest's
+/// `founder_address`) and optionally the P2P and RPC ports from `ports`.
+pub fn start_node_with(allow_unshielded_coinbase: bool, extra_params: &str, ports: Option<std::ops::Range<u16>>) -> Node {
     let bin = std::env::var_os("ZECNEROD_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../zecnerod/target/release/zecnerod"));
     assert!(bin.exists(), "zecnerod not found at {}", bin.display());
     let dir = tempfile::tempdir().unwrap();
-    let (p2p, rpcp) = (free_port(), free_port());
+    let (p2p, rpcp) = match &ports {
+        Some(r) => {
+            let a = free_port_in(r.clone());
+            let _hold = TcpListener::bind(("127.0.0.1", a)).unwrap();
+            (a, free_port_in(r.clone()))
+        }
+        None => (free_port(), free_port()),
+    };
     let d = dir.path().display();
     // zecnerod's Regtest default allows unshielded coinbase spends, so the Mainnet rule
     // has to be switched on explicitly.
     let extra = format!(
-        "[network.testnet_parameters]\nshould_allow_unshielded_coinbase_spends = {allow_unshielded_coinbase}\n"
+        "[network.testnet_parameters]\nshould_allow_unshielded_coinbase_spends = {allow_unshielded_coinbase}\n{extra_params}"
     );
     let cfg = format!(
         r#"
