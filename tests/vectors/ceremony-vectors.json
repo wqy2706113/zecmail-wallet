@@ -1,0 +1,124 @@
+{
+  "description": "zecnero-multisig key ceremony vectors: rolls (digits 1-6, other characters ignored) -> entropy (base-6 number, face 1 = digit 0, big-endian) -> BIP-39 24 words -> seed (empty passphrase) -> m/44'/coin'/0'/0/0. multisig_2_of_3 uses cases 1-3 in order. Generated and checked by check_ceremony_vectors.py.",
+  "cases": [
+    {
+      "rolls": "25164 33612 45251 62436 11535 24662 31453 52146 36245 11625 43356 21645 53412 66231 42515 36124 23561 45332 61425 3412",
+      "entropy": "43e790959cab950bf23ff08fd3313769b153f441e4c4f338b01a067d8d141a7d",
+      "mnemonic": "dumb develop century deer rich magnet similar wrap more office evidence square benefit when always obtain veteran sheriff alley artefact sugar meat hazard prison",
+      "bip39_seed": "6e1faa803d1229d78c8aee3c12491f134f5f37d5b66b40d55be2f2229bff737473f403421b5f966267b0a919803bbc2e4f2e07bb86ed98eefa590dc6a77bfdb3",
+      "mainnet": {
+        "path": "m/44'/8733'/0'/0/0",
+        "pubkey": "0213c5227a115aee7485663826f96d058d7ff10ed0656d63715a7ff3db37b7bff7",
+        "address": "N1BXyjHUkXM3AZe8TZ25CsPCf9Dr2yjse7B"
+      },
+      "testnet": {
+        "path": "m/44'/1'/0'/0/0",
+        "pubkey": "02e1ddc4560ac739fad9e9a4119cf588ccd74de3dfc03e4c580200fe33c382e20c",
+        "address": "nmVTS7xFn5wdddT5jd9jvLoVxSQWzgR68hn"
+      },
+      "regtest": {
+        "path": "m/44'/1'/0'/0/0",
+        "pubkey": "02e1ddc4560ac739fad9e9a4119cf588ccd74de3dfc03e4c580200fe33c382e20c",
+        "address": "nmVTS7xFn5wdddT5jd9jvLoVxSQWzgR68hn"
+      }
+    },
+    {
+      "rolls": "12345 12345 12345 12345 12345 12345 12345 12345 12345 12345 12345 12345 12345 12345 12345 12345 12345 12345 12345 5555",
+      "entropy": "09992cda6b0236e29a77bb0b7c806520feb5ad7cad30e52a4f5a0d7feaed696c",
+      "mnemonic": "another siren custom stock casino image hawk wash arena tomato bone draft twice stove verify plastic topple fame story brain wrong issue pizza message",
+      "bip39_seed": "d75157ae16dc7c7d316b51d66ed8dcc2c4e2db73a018f6ea424b1ececab89a68b5de711e207047661cef5079729f6d30ddf40d7bb36fab242c37b468bc8880af",
+      "mainnet": {
+        "path": "m/44'/8733'/0'/0/0",
+        "pubkey": "039df12d4608742f25f954e1af93a6a606478e42e4108febbe227044565eb3ee8f",
+        "address": "N136ymXbvx6KZHFujLs5Sb9PSPkEiATAvAi"
+      },
+      "testnet": {
+        "path": "m/44'/1'/0'/0/0",
+        "pubkey": "0236b5c3b2d031df48d0ed3dbc4db198f92e36e52b7c6efa899152273a0025b5d4",
+        "address": "nmCwoRZi8YHqWNnhw8AA4h6QUxuv551dCpH"
+      },
+      "regtest": {
+        "path": "m/44'/1'/0'/0/0",
+        "pubkey": "0236b5c3b2d031df48d0ed3dbc4db198f92e36e52b7c6efa899152273a0025b5d4",
+        "address": "nmCwoRZi8YHqWNnhw8AA4h6QUxuv551dCpH"
+      }
+    },
+    {
+      "rolls": "615243361524336152433615243361524336152433615243361524336152433615243361524336152433615243361524336",
+      "entropy": "cd5c21b65a918d3807d2c20d0da041af94e3b3aaa62f354da80ba00677a2eef1",
+      "mnemonic": "snap three horn release boat orchard butter flame artist home away game evolve supply pride shine crystal hood actual divorce guess sphere rookie clarify",
+      "bip39_seed": "cd2d31756fe4bc0a8f30bf41aec7b49fa6047c81c5a0a5908110adfecd8997b440deb82917afdf2b6e974556aba6d76e71a2cb6c614a3a05a9875cb0deae40e5",
+      "mainnet": {
+        "path": "m/44'/8733'/0'/0/0",
+        "pubkey": "03394c3c56af1b312e8b446ec7671ea71356ef04b60df6670f7964b92044700b3e",
+        "address": "N18PkHo9UWUio9JFWE5QacxRWfa8odXaz3L"
+      },
+      "testnet": {
+        "path": "m/44'/1'/0'/0/0",
+        "pubkey": "0239e7bc7bf0060714467c5e1f0d1c546782c019fda71fd2fdb82bda73b348d741",
+        "address": "nmPYa56XPDomYjjE8Pe4pXpvdGikCR2qYiQ"
+      },
+      "regtest": {
+        "path": "m/44'/1'/0'/0/0",
+        "pubkey": "0239e7bc7bf0060714467c5e1f0d1c546782c019fda71fd2fdb82bda73b348d741",
+        "address": "nmPYa56XPDomYjjE8Pe4pXpvdGikCR2qYiQ"
+      }
+    },
+    {
+      "rolls": "111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111",
+      "entropy": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+      "bip39_seed": "408b285c123836004f4b8842c89324c1f01382450c0d439af345ba7fc49acf705489c6fc77dbd4e3dc1dd8cc6bc9f043db8ada1e243c4a0eafb290d399480840",
+      "mainnet": {
+        "path": "m/44'/8733'/0'/0/0",
+        "pubkey": "0267242d22688d25b74c548a9289a63e81c2fc13ca516d48fa7a40a5dc50ad3a9b",
+        "address": "N11y6eSk3ywS7vvcr3yHefJvtg8jNjeyJ3i"
+      },
+      "testnet": {
+        "path": "m/44'/1'/0'/0/0",
+        "pubkey": "035a6f28253f35e2ff1ab0b086b8c87f731159661157e5be2ca98188369625dc32",
+        "address": "nm8Wi178JJgejpcByHiXefDD6p4ThUrXMNW"
+      },
+      "regtest": {
+        "path": "m/44'/1'/0'/0/0",
+        "pubkey": "035a6f28253f35e2ff1ab0b086b8c87f731159661157e5be2ca98188369625dc32",
+        "address": "nm8Wi178JJgejpcByHiXefDD6p4ThUrXMNW"
+      }
+    },
+    {
+      "rolls": "666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666",
+      "entropy": "f0bb8a1bbde9163b9e053e8f918bf8e4d34034d7ffffffffffffffffffffffff",
+      "mnemonic": "vague sword manage knock multiply build job pond moon middle wreck situate cross bounce garment zoo zoo zoo zoo zoo zoo zoo zoo valid",
+      "bip39_seed": "377732e3bc2d733c041a93ceeb643e733369754a17674e9ecfe3877f201eeac16d259edb7b55929c067b158b42c8a9cd63903c206ae39c139e3651014406a56b",
+      "mainnet": {
+        "path": "m/44'/8733'/0'/0/0",
+        "pubkey": "03738f29362a7d9aeaed8562a27669f39f6230f12a44308e6ce429d7b4b71fc675",
+        "address": "N1HqaqUmtz64542RbmD71m8cQnLmhAYpVke"
+      },
+      "testnet": {
+        "path": "m/44'/1'/0'/0/0",
+        "pubkey": "03a2523c92de90d78706f20ceead4dadb2b5c4d6bf670a032d8ab84ec2d879b893",
+        "address": "nmSMxK1wQ5PQnsF57xudygZq41TZ2B4CLnD"
+      },
+      "regtest": {
+        "path": "m/44'/1'/0'/0/0",
+        "pubkey": "03a2523c92de90d78706f20ceead4dadb2b5c4d6bf670a032d8ab84ec2d879b893",
+        "address": "nmSMxK1wQ5PQnsF57xudygZq41TZ2B4CLnD"
+      }
+    }
+  ],
+  "multisig_2_of_3": {
+    "mainnet": {
+      "redeem_script": "52210213c5227a115aee7485663826f96d058d7ff10ed0656d63715a7ff3db37b7bff721039df12d4608742f25f954e1af93a6a606478e42e4108febbe227044565eb3ee8f2103394c3c56af1b312e8b446ec7671ea71356ef04b60df6670f7964b92044700b3e53ae",
+      "address": "N3HgChqZNF73sN9Qo7y1jjbunNaXzUfSBjC"
+    },
+    "testnet": {
+      "redeem_script": "522102e1ddc4560ac739fad9e9a4119cf588ccd74de3dfc03e4c580200fe33c382e20c210236b5c3b2d031df48d0ed3dbc4db198f92e36e52b7c6efa899152273a0025b5d4210239e7bc7bf0060714467c5e1f0d1c546782c019fda71fd2fdb82bda73b348d74153ae",
+      "address": "n2RYKEU78743gJ2A7yf4mFb6wxC9Q7qPKVE"
+    },
+    "regtest": {
+      "redeem_script": "522102e1ddc4560ac739fad9e9a4119cf588ccd74de3dfc03e4c580200fe33c382e20c210236b5c3b2d031df48d0ed3dbc4db198f92e36e52b7c6efa899152273a0025b5d4210239e7bc7bf0060714467c5e1f0d1c546782c019fda71fd2fdb82bda73b348d74153ae",
+      "address": "n2RYKEU78743gJ2A7yf4mFb6wxC9Q7qPKVE"
+    }
+  }
+}

@@ -42,10 +42,12 @@ use zcash_transparent::sighash::{SighashType, TransparentAuthorizingContext};
 
 use crate::error::{Result, WalletError};
 use crate::keys::{parse_destination, pubkey_of, Destination};
-use crate::params::{branch_id_for, check_linked_constants, Network, COINBASE_MATURITY, ZECNERO_BRANCH_ID};
+use crate::params::{branch_id_for, check_linked_constants, is_zecnero_branch, Network, COINBASE_MATURITY};
 use crate::rpc::Rpc;
 use crate::tx::{dust_threshold, txid_to_internal, FEE_CAP};
 use crate::{format_zmr, ZATS_PER_ZMR};
+
+pub mod ceremony;
 
 /// The `format` field of every file this module writes.
 pub const PST_FORMAT: &str = "zecnero-multisig-pst";
@@ -353,6 +355,10 @@ pub fn node_tip(rpc: &Rpc, network: Network) -> Result<u32> {
     if !st.synced {
         return Err(WalletError::NotSynced(format!("{} is not synced (no peers, or catching up)", rpc.config().describe())));
     }
+    // The NU1 schedule: Regtest's height comes from the node; on Mainnet and Testnet the
+    // node's must equal ours and its next-block branch id must be the one we sign with.
+    let pr = crate::sync::probe(rpc, network, false)?;
+    let _ = pr.chain;
     st.blocks.ok_or_else(|| internal("node reported no tip"))
 }
 
@@ -519,7 +525,56 @@ pub fn check_coinbase_rule(network: Network, any_coinbase: bool, any_transparent
     Ok(())
 }
 
-/// Largest-first selection over mature coins (oldest first among equal values).
+/// Whether the shielded-only rule (an NU1 rule, docs/plans/shielded-only.md) applies to a
+/// transaction that can be mined no later than `last_height` (its expiry height; None: it
+/// never expires): when that is at or after `Network::shielded_only_height()` (Mainnet 1,
+/// Testnet `params::TESTNET_NU1_HEIGHT`, Regtest the node's NU1 height). `marked`: the file
+/// says the rule applies (`create` sets it; Regtest `--shielded-only` too).
+pub fn shielded_only(network: Network, marked: bool, last_height: Option<u32>) -> bool {
+    marked
+        || match (network.shielded_only_height(), last_height) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(a), Some(h)) => h >= a,
+        }
+}
+
+/// The expiry height of a multisig spend for the block `target`: `target + expiry_blocks`
+/// (0: never), capped below NU1 when `target` is before it, so that the transaction is never
+/// mined under another branch id than the one it was signed for (and, before NU1, never
+/// under the shielded-only rule). Never 0 while NU1 is still ahead.
+pub fn multisig_expiry(network: Network, target: u32, expiry_blocks: u32) -> u32 {
+    let mut e = if expiry_blocks == 0 { u32::MAX } else { target.saturating_add(expiry_blocks) };
+    if let Some(a) = network.shielded_only_height() {
+        if target < a {
+            e = e.min(a - 1);
+        }
+    }
+    if e == u32::MAX {
+        0
+    } else {
+        e
+    }
+}
+
+/// Refuses any transparent output (payment or change) under the shielded-only rule.
+pub fn check_shielded_only(network: Network, rule: bool, any_transparent_output: bool) -> Result<()> {
+    if rule && any_transparent_output {
+        return Err(refused(format!(
+            "on {network}, transactions may have no transparent outputs (shielded-only payments{}): the \
+             destination and any change must be Sapling addresses. Use --to <Sapling address> and --change <Sapling \
+             address>, or --all (no change)",
+            if network == Network::Testnet {
+                format!(", from block {}, NU1", crate::params::TESTNET_NU1_HEIGHT)
+            } else {
+                String::new()
+            }
+        )));
+    }
+    Ok(())
+}
+
+/// [`plan_with`] under the network's own rule (Regtest: off).
 #[allow(clippy::too_many_arguments)]
 pub fn plan(
     network: Network,
@@ -530,6 +585,24 @@ pub fn plan(
     amount: Amount,
     change_to: Dest,
 ) -> Result<Plan> {
+    plan_with(network, target, ms, utxos, to, amount, change_to, false, None)
+}
+
+/// Largest-first selection over mature coins (oldest first among equal values).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_with(
+    network: Network,
+    target: u32,
+    ms: &Multisig,
+    utxos: &[Utxo],
+    to: Dest,
+    amount: Amount,
+    change_to: Dest,
+    regtest_shielded_only: bool,
+    last_height: Option<u32>,
+) -> Result<Plan> {
+    let rule = shielded_only(network, regtest_shielded_only, last_height);
+    check_shielded_only(network, rule, !to.is_sapling())?;
     let mut coins: Vec<Utxo> = utxos.iter().filter(|u| u.mature()).cloned().collect();
     coins.sort_by(|a, b| b.value.cmp(&a.value).then(a.height.cmp(&b.height)).then(a.txid.cmp(&b.txid)).then(a.vout.cmp(&b.vout)));
     let spendable: u64 = coins.iter().map(|c| c.value).sum();
@@ -596,6 +669,7 @@ pub fn plan(
     let any_cb = result.inputs.iter().any(|u| u.coinbase);
     let any_t = !result.to.is_sapling() || result.change.as_ref().is_some_and(|(d, _)| !d.is_sapling());
     check_coinbase_rule(network, any_cb, any_t)?;
+    check_shielded_only(network, rule, any_t)?;
     Ok(result)
 }
 
@@ -656,6 +730,14 @@ pub struct Pst {
     /// Outgoing viewing key the Sapling outputs were made with, hex; lets signers decrypt
     /// and check them. Null when there are no Sapling outputs.
     pub sapling_ovk: Option<String>,
+    /// Created under the shielded-only rule. Always so on Mainnet and Testnet whatever this
+    /// says; on Regtest, `--shielded-only` sets it and every later command enforces it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shielded_only: bool,
+    /// Regtest only: the node's NU1 activation height when this was created, so that offline
+    /// signers use the same branch-id schedule. Ignored on Mainnet and Testnet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regtest_nu1_height: Option<u32>,
     pub fee: u64,
     /// Human-readable summary (informational; everything is checked against `tx`).
     pub summary: String,
@@ -763,10 +845,10 @@ pub fn create(
     check_linked_constants()?;
     let target = tip + 1;
     let branch = branch_id_for(network, target);
-    if u32::from(branch) != ZECNERO_BRANCH_ID {
+    if !is_zecnero_branch(u32::from(branch)) {
         return Err(internal(format!("unexpected branch id {:#x}", u32::from(branch))));
     }
-    let expiry = if expiry_blocks == 0 { 0 } else { target + expiry_blocks };
+    let expiry = multisig_expiry(network, target, expiry_blocks);
     let spk = ms.script_pubkey();
     let redeem = zcash_script::script::FromChain::parse(&zcash_script::script::Code(ms.script.clone()))
         .map_err(|_| internal("redeem script does not parse"))?;
@@ -865,7 +947,7 @@ pub fn create(
         format: PST_FORMAT.into(),
         version: PST_VERSION,
         network,
-        branch_id: format!("{ZECNERO_BRANCH_ID:08x}"),
+        branch_id: format!("{:08x}", u32::from(branch)),
         txid: tx.txid().to_string(),
         tx: hex::encode(&raw),
         expiry_height: expiry,
@@ -883,6 +965,8 @@ pub fn create(
             .map(|(d, v, role)| PstOutput { role: (*role).into(), pool: d.pool().into(), address: d.address().into(), value: *v })
             .collect(),
         sapling_ovk: any_sapling.then(|| hex::encode(ovk_bytes)),
+        shielded_only: shielded_only(network, false, (expiry != 0).then_some(expiry)),
+        regtest_nu1_height: if network == Network::Regtest { network.shielded_only_height() } else { None },
         fee: plan.fee,
         summary: String::new(),
     };
@@ -916,6 +1000,8 @@ pub struct Review {
     /// Valid signatures per input, by index into the redeem script's pubkeys.
     pub signed_by: Vec<BTreeSet<usize>>,
     pub pubkeys: Vec<String>,
+    /// The shielded-only rule applies (and was checked).
+    pub shielded_only: bool,
 }
 
 impl Review {
@@ -955,7 +1041,10 @@ impl Review {
         }
         for o in change {
             let back = if o.address == self.from { " (back to the multisig)" } else { "" };
-            s += &format!("  Change:    {} -> {}{}\n", zmr(o.value), o.address, back);
+            s += &format!("  Change:    {} -> {} ({}){}\n", zmr(o.value), o.address, o.pool, back);
+        }
+        if self.shielded_only {
+            s += "  Rule:      shielded-only: no transparent outputs (checked)\n";
         }
         s += &format!(
             "  Inputs:    {} ({} coinbase), total {}\n",
@@ -1051,10 +1140,22 @@ pub fn review(p: &Pst) -> Result<Review> {
     if p.format != PST_FORMAT || p.version != PST_VERSION {
         return Err(refused("unsupported file format"));
     }
-    if p.branch_id.to_ascii_lowercase() != format!("{ZECNERO_BRANCH_ID:08x}") {
-        return Err(refused(format!("branch id {} is not Zecnero's", p.branch_id)));
-    }
     let network = p.network;
+    if network == Network::Regtest {
+        crate::params::set_regtest_nu1_height(p.regtest_nu1_height);
+    }
+    // The branch id for the block after the creation tip, and for the expiry block: the same.
+    let target = p.created_at_height + 1;
+    let want = u32::from(branch_id_for(network, target));
+    if p.expiry_height != 0 && u32::from(branch_id_for(network, p.expiry_height)) != want {
+        return Err(refused("the transaction could be mined under two different branch ids (it crosses a network upgrade)"));
+    }
+    if p.branch_id.to_ascii_lowercase() != format!("{want:08x}") {
+        return Err(refused(format!(
+            "branch id {} is not the one for block {target} on {network} ({want:08x}); update the tool or recreate the spend",
+            p.branch_id
+        )));
+    }
     // The multisig.
     let script = hex::decode(&p.multisig.redeem_script).map_err(|_| tampered("redeem script hex"))?;
     let ms = Multisig::parse(&script)?;
@@ -1073,7 +1174,7 @@ pub fn review(p: &Pst) -> Result<Review> {
     if again != raw {
         return Err(tampered("non-canonical serialization"));
     }
-    if tx.version() != TxVersion::V5 || u32::from(tx.consensus_branch_id()) != ZECNERO_BRANCH_ID {
+    if tx.version() != TxVersion::V5 || u32::from(tx.consensus_branch_id()) != want {
         return Err(refused("not a Zecnero v5 transaction"));
     }
     if tx.txid().to_string() != p.txid {
@@ -1213,6 +1314,8 @@ pub fn review(p: &Pst) -> Result<Review> {
     }
     let coinbase_inputs = p.inputs.iter().filter(|i| i.coinbase).count();
     check_coinbase_rule(network, coinbase_inputs > 0, !got_t.is_empty())?;
+    let last = (p.expiry_height != 0).then_some(p.expiry_height);
+    check_shielded_only(network, shielded_only(network, p.shielded_only, last), !got_t.is_empty())?;
 
     // Sighashes: recompute, never trust the stored ones.
     let hashes = sighashes(&tx, &values, &spk, &ms.script)?;
@@ -1254,6 +1357,7 @@ pub fn review(p: &Pst) -> Result<Review> {
         sighashes: hashes,
         signed_by,
         pubkeys: pks,
+        shielded_only: shielded_only(network, p.shielded_only, (p.expiry_height != 0).then_some(p.expiry_height)),
     })
 }
 

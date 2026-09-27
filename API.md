@@ -487,3 +487,18 @@ Otherwise `WalletError::NotSynced(reason)`.
   Mainnet/Testnet the node's NU1 height must equal the wallet's; otherwise sync fails with
   "update the wallet or the node". No expiry crosses the branch change. Wallets older than this
   (0.2.1) cannot sign on the Testnet from block 25,200.
+- v3.2, also (zecnero-multisig, 2026-09-27), additive:
+  - New module `zecnero_wallet::multisig::ceremony` (offline key ceremony for the founder
+    keys): `dice_to_entropy` (99 rolls as one base-6 number, big-endian, no hash),
+    `parse_rolls`, `dice_warning`, `mnemonic_from_entropy`, `resolve_word` (full word or its
+    first 4 letters), `CeremonyKey::from_seed` (the key at `m/44'/coin'/0'/0/0`, the wallet's
+    first transparent key; `key_path`), `recovery_kit`, `self_sha256`. The GUI does not use it.
+  - Multisig spends follow shielded-only and NU1: `multisig::{shielded_only(network, marked,
+    last_height), check_shielded_only, plan_with(.., regtest_shielded_only, last_height),
+    multisig_expiry}`; the rule comes from `Network::shielded_only_height()`. `create` builds
+    with `branch_id_for(network, target)` and caps the expiry below a branch change (and below
+    shielded-only activation when there are transparent outputs); `review` requires the
+    transaction's branch id to equal `branch_id_for` at the creation target and at the expiry.
+    New `Pst` fields (serde default, omitted when unset): `shielded_only` (bool) and
+    `regtest_nu1_height` (Regtest only: the node's NU1 height at creation, so offline signers
+    know the schedule). `Review.shielded_only`.

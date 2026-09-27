@@ -1,0 +1,358 @@
+//! The offline key ceremony for a multisig's keys (the founder 2-of-3): a 24-word seed from
+//! 99 dice rolls, the one transparent key each seed stands for, and the public recovery kit.
+//!
+//! # Dice to entropy
+//!
+//! The 99 rolls r_1 .. r_99 (each 1..6) are read as the digits of one base-6 number, first
+//! roll most significant, with face 6 as digit 5 and face 1 as digit 0:
+//!
+//! ```text
+//! N = sum_{i=1}^{99} (r_i - 1) * 6^(99 - i)          0 <= N <= 6^99 - 1
+//! ```
+//!
+//! and the 256 bits of BIP-39 entropy are N written as 32 bytes, big-endian. No hash and no
+//! modular reduction: 6^99 ~ 2^255.91 is below 2^256, so N always fits, and different roll
+//! sequences always give different entropy. Fair dice make N uniform on [0, 6^99), which is
+//! 255.91 bits, 0.09 bits short of a uniform 256-bit value. The only visible effect is that
+//! the top bit is 1 with probability (6^99 - 2^255) / 6^99 ~ 0.47 instead of 0.5; a 255.9-bit
+//! key is far beyond any search, and BIP-39 checksums and BIP-32 derivation do not need
+//! uniform entropy. Taking N "mod 2^256" is the same thing, since N < 2^256.
+//!
+//! Why not a hash, as Coldcard and SeedSigner do (both SHA-256 the rolls typed as a string of
+//! digits and use the digest as the entropy, asking for at least 99 rolls for 24 words): the
+//! exact conversion can be checked with pencil and paper or `bc`, needs no hash
+//! implementation to trust, and makes the tool's claim ("these words are exactly your rolls")
+//! verifiable. The price is that the words differ from the ones those devices would show
+//! for the same rolls; a hash would also absorb bad dice, which this method does not, so the
+//! tool warns about implausible face counts.
+//!
+//! # The key
+//!
+//! Each seed (empty BIP-39 passphrase) stands for exactly one key, the wallet's first
+//! transparent receiving key: `m/44'/8733'/0'/0/0` on Mainnet, `m/44'/1'/0'/0/0` on Testnet
+//! and Regtest ([`crate::keys::derive_secret`] with the external chain, index 0). Restoring
+//! the seed in zecnero-wallet shows the same key's address as its first transparent address.
+
+use secp256k1::SecretKey;
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
+
+use super::Multisig;
+use crate::error::{Result, WalletError};
+use crate::keys::{self, Chain, SeedPhrase};
+use crate::params::Network;
+
+/// Rolls of a six-sided die for 24 words: ceil(256 / log2 6) = 99.
+pub const DICE_ROLLS: usize = 99;
+/// Words in the seed phrase the ceremony uses.
+pub const SEED_WORDS: usize = 24;
+/// The key's chain and index under `m/44'/coin'/0'`.
+pub const KEY_CHAIN: Chain = Chain::External;
+pub const KEY_INDEX: u32 = 0;
+
+fn refused(msg: impl Into<String>) -> WalletError {
+    WalletError::Refused(msg.into())
+}
+
+/// The documented derivation path of a ceremony key.
+pub fn key_path(network: Network) -> String {
+    keys::derivation_path(network, KEY_CHAIN, KEY_INDEX)
+}
+
+/// Checks one line of typed rolls: digits 1-6, with spaces allowed between them. Returns the
+/// rolls, or an error naming the first bad character's position (never its neighbours).
+pub fn parse_rolls(line: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(line.len()));
+    for (i, c) in line.chars().enumerate() {
+        match c {
+            '1'..='6' => out.push(c as u8 - b'0'),
+            ' ' | '\t' | ',' => {}
+            _ => return Err(refused(format!("character {} is not a die face 1-6; that line was discarded", i + 1))),
+        }
+    }
+    Ok(out)
+}
+
+/// 99 rolls -> 32 bytes of entropy, exactly as in the module documentation.
+pub fn dice_to_entropy(rolls: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    if rolls.len() != DICE_ROLLS {
+        return Err(refused(format!("expected exactly {DICE_ROLLS} rolls, got {}", rolls.len())));
+    }
+    let mut n = Zeroizing::new([0u8; 32]);
+    for &r in rolls {
+        if !(1..=6).contains(&r) {
+            return Err(refused("a roll is not 1-6"));
+        }
+        // n = n * 6 + (r - 1), big-endian.
+        let mut carry = (r - 1) as u16;
+        for b in n.iter_mut().rev() {
+            let v = *b as u16 * 6 + carry;
+            *b = v as u8;
+            carry = v >> 8;
+        }
+        if carry != 0 {
+            // Unreachable: 6^99 < 2^256.
+            return Err(WalletError::Internal("dice entropy overflow".into()));
+        }
+    }
+    Ok(n)
+}
+
+/// A warning when the face counts are implausible for a fair die (a roll typed wrongly, a
+/// loaded die, or not rolling at all). Expected count per face 16.5; a fair die gives a count
+/// outside 4..=32 with probability about 1e-4 per face.
+pub fn dice_warning(rolls: &[u8]) -> Option<String> {
+    let mut counts = [0usize; 6];
+    for &r in rolls {
+        if (1..=6).contains(&r) {
+            counts[(r - 1) as usize] += 1;
+        }
+    }
+    let bad = counts.iter().any(|&c| !(4..=32).contains(&c));
+    let longest = rolls.chunk_by(|a, b| a == b).map(|c| c.len()).max().unwrap_or(0);
+    if bad || longest >= 8 {
+        counts.zeroize();
+        return Some("the rolls do not look like a fair die (a face is far too common or too rare, or a long run of one face). Roll again with a real die unless you are testing.".into());
+    }
+    counts.zeroize();
+    None
+}
+
+/// The 24-word phrase for 32 bytes of entropy.
+pub fn mnemonic_from_entropy(entropy: &[u8; 32]) -> Result<SeedPhrase> {
+    let m = bip0039::Mnemonic::<bip0039::English>::from_entropy(entropy.to_vec())
+        .map_err(|e| WalletError::Internal(format!("bip39: {e}")))?;
+    SeedPhrase::parse(m.phrase())
+}
+
+/// A word as typed from a backup: the full word, or its first four letters (BIP-39 English
+/// words are unique in their first four), case-insensitive. None when not in the word list.
+pub fn resolve_word(typed: &str) -> Option<&'static str> {
+    use bip0039::Language;
+    let t = Zeroizing::new(typed.trim().to_lowercase());
+    if let Some(i) = bip0039::English::index_of(t.as_str()) {
+        return Some(bip0039::English::word_of(i));
+    }
+    if t.len() >= 4 {
+        if let [w] = bip0039::English::words_by_prefix(t.as_str()) {
+            return Some(w);
+        }
+    }
+    None
+}
+
+/// The ceremony key of a seed phrase: public data plus the secret key (erased on drop).
+pub struct CeremonyKey {
+    pub network: Network,
+    pub path: String,
+    pub pubkey: String,
+    pub address: String,
+    secret: SecretKey,
+}
+
+impl CeremonyKey {
+    pub fn from_seed(network: Network, seed: &SeedPhrase) -> Result<CeremonyKey> {
+        if seed.words().len() != SEED_WORDS {
+            return Err(WalletError::InvalidSeedPhrase(format!("the ceremony uses {SEED_WORDS} words")));
+        }
+        let s = seed.to_seed();
+        let secret = keys::derive_secret(network, &s[..], KEY_CHAIN, KEY_INDEX)?;
+        Ok(CeremonyKey {
+            network,
+            path: key_path(network),
+            pubkey: hex::encode(keys::pubkey_of(&secret).serialize()),
+            address: keys::address_of(network, &secret),
+            secret,
+        })
+    }
+
+    pub fn secret(&self) -> &SecretKey {
+        &self.secret
+    }
+}
+
+impl Drop for CeremonyKey {
+    fn drop(&mut self) {
+        self.secret.non_secure_erase();
+    }
+}
+
+/// SHA-256 of the running executable, hex, for the recovery kit.
+pub fn self_sha256() -> Option<String> {
+    let bytes = std::fs::read(std::env::current_exe().ok()?).ok()?;
+    Some(hex::encode(Sha256::digest(bytes)))
+}
+
+/// The recovery kit: everything needed to find and spend the multisig again, given m of the
+/// seeds, and nothing secret.
+pub fn recovery_kit(network: Network, ms: &Multisig, tool_version: &str, tool_sha256: Option<&str>) -> String {
+    let mut s = String::new();
+    let address = ms.address(network);
+    s += "ZECNERO MULTISIG RECOVERY KIT\n";
+    s += "=============================\n";
+    s += "This file contains NO secrets. It is safe to copy, print and store with each seed backup.\n\n";
+    s += &format!("Network:          {network}\n");
+    s += &format!("Multisig:         {}-of-{} P2SH\n", ms.m, ms.n());
+    s += &format!("P2SH address:     {address}\n");
+    s += "Public keys, in redeem script order (the order matters: it defines the address):\n";
+    for (i, pk) in ms.pubkeys.iter().enumerate() {
+        s += &format!("  key {}: {}\n", i + 1, hex::encode(pk.serialize()));
+    }
+    s += &format!("Redeem script:    {}\n", hex::encode(&ms.script));
+    s += &format!("Derivation path:  {} of each 24-word seed, empty BIP-39 passphrase\n", key_path(network));
+    s += &format!("Created with:     zecnero-multisig {tool_version}\n");
+    s += &format!("Tool SHA-256:     {}\n\n", tool_sha256.unwrap_or("unknown"));
+    let net = format!("--network {}", network.to_string().to_lowercase());
+    s += &format!(
+        "TO CHECK A SEED BACKUP (offline):\n\
+         \x20 zecnero-multisig {net} verify-seed --expect-pubkey <key N above>\n\
+         \x20 Type the 24 words (or their first 4 letters). It must print MATCH.\n\n\
+         TO REBUILD THE ADDRESS (offline):\n\
+         \x20 zecnero-multisig {net} redeem-script --m {m} --pubkeys <key 1>,<key 2>,<key 3>\n\
+         \x20 It must print the redeem script and the P2SH address above.\n\n\
+         TO SPEND ({m} of the {n} seeds needed):\n\
+         \x20 1. Online:  zecnero-multisig {net} create --from {address} \\\n\
+         \x20               --redeem-script <redeem script above> --to <address> --amount <ZMR> --out spend.psbt\n\
+         \x20 2. Offline, key holder A: zecnero-multisig sign spend.psbt --seed-prompt\n\
+         \x20    Check the destination, amount, fee and that change goes back to {address}.\n\
+         \x20 3. Offline, key holder B: the same, on the file A signed (or on a copy, then `combine`).\n\
+         \x20 4. Online:  zecnero-multisig {net} broadcast spend.psbt\n\n\
+         Without the tool: any wallet that can sign a P2SH multisig input with a BIP-32 key at\n\
+         the path above, a ZIP-244 (v5) sighash and consensus branch id 0x01524d5a can spend it.\n\
+         Signatures go in the scriptSig as OP_0 <sig>... <redeem script>, in key order.\n",
+        m = ms.m,
+        n = ms.n(),
+    );
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shared vectors, also checked by tests/vectors/check_ceremony_vectors.py, an
+    /// independent implementation (Python standard library only).
+    const VECTORS: &str = include_str!("../../tests/vectors/ceremony-vectors.json");
+
+    fn rolls_of(s: &str) -> Vec<u8> {
+        parse_rolls(s).unwrap().to_vec()
+    }
+
+    #[test]
+    fn entropy_edges() {
+        let ones = vec![1u8; 99];
+        assert_eq!(*dice_to_entropy(&ones).unwrap(), [0u8; 32]);
+        let mut last6 = ones.clone();
+        last6[98] = 6;
+        let mut want = [0u8; 32];
+        want[31] = 5;
+        assert_eq!(*dice_to_entropy(&last6).unwrap(), want);
+        // All sixes: 6^99 - 1 = 2^99 * 3^99 - 1, below 2^256 (checked with Python's integers).
+        let max = dice_to_entropy(&[6u8; 99]).unwrap();
+        assert_eq!(hex::encode(*max), "f0bb8a1bbde9163b9e053e8f918bf8e4d34034d7ffffffffffffffffffffffff");
+        assert!(dice_to_entropy(&[1u8; 98]).is_err());
+        assert!(dice_to_entropy(&[1u8; 100]).is_err());
+        let mut seven = vec![1u8; 99];
+        seven[3] = 7;
+        assert!(dice_to_entropy(&seven).is_err());
+    }
+
+    #[test]
+    fn roll_parsing() {
+        assert_eq!(rolls_of("1 2,3\t456"), vec![1, 2, 3, 4, 5, 6]);
+        for bad in ["0", "7", "1a", "12-3", "é"] {
+            assert!(parse_rolls(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn word_resolution() {
+        assert_eq!(resolve_word("abandon"), Some("abandon"));
+        assert_eq!(resolve_word("ABAN"), Some("abandon"));
+        assert_eq!(resolve_word("zoo"), Some("zoo"));
+        assert_eq!(resolve_word("aba"), None); // three letters: not unique
+        assert_eq!(resolve_word("abandonx"), None);
+        assert_eq!(resolve_word("xyzzy"), None);
+    }
+
+    #[test]
+    fn fairness_warning() {
+        assert!(dice_warning(&[1u8; 99]).is_some());
+        let fair: Vec<u8> = (0..99).map(|i| (i * 5 % 6 + 1) as u8).collect();
+        assert!(dice_warning(&fair).is_none());
+    }
+
+    #[test]
+    fn shared_vectors() {
+        let v: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
+        let cases = v["cases"].as_array().unwrap();
+        assert!(cases.len() >= 3);
+        for c in cases {
+            let rolls = rolls_of(c["rolls"].as_str().unwrap());
+            let e = dice_to_entropy(&rolls).unwrap();
+            assert_eq!(hex::encode(*e), c["entropy"].as_str().unwrap());
+            let seed = mnemonic_from_entropy(&e).unwrap();
+            assert_eq!(seed.phrase(), c["mnemonic"].as_str().unwrap());
+            assert_eq!(hex::encode(&seed.to_seed()[..]), c["bip39_seed"].as_str().unwrap());
+            for (net, key) in [(Network::Mainnet, "mainnet"), (Network::Testnet, "testnet"), (Network::Regtest, "regtest")] {
+                let k = CeremonyKey::from_seed(net, &seed).unwrap();
+                let want = &c[key];
+                assert_eq!(k.path, want["path"].as_str().unwrap());
+                assert_eq!(k.pubkey, want["pubkey"].as_str().unwrap(), "{key}");
+                assert_eq!(k.address, want["address"].as_str().unwrap(), "{key}");
+            }
+        }
+        // The 2-of-3 of the first three cases, in that order.
+        for (net, key) in [(Network::Mainnet, "mainnet"), (Network::Testnet, "testnet"), (Network::Regtest, "regtest")] {
+            let want = &v["multisig_2_of_3"][key];
+            let pks: Vec<_> = cases[..3]
+                .iter()
+                .map(|c| {
+                    let pk = hex::decode(c[key]["pubkey"].as_str().unwrap()).unwrap();
+                    secp256k1::PublicKey::from_slice(&pk).unwrap()
+                })
+                .collect();
+            let ms = Multisig::from_pubkeys(2, &pks).unwrap();
+            assert_eq!(hex::encode(&ms.script), want["redeem_script"].as_str().unwrap());
+            assert_eq!(ms.address(net), want["address"].as_str().unwrap(), "{key}");
+        }
+    }
+
+    /// Mainnet parameters: coin type 8733, P2PKH "N1..." and P2SH "N3..." addresses.
+    #[test]
+    fn mainnet_path_and_encodings() {
+        assert_eq!(key_path(Network::Mainnet), "m/44'/8733'/0'/0/0");
+        assert_eq!(key_path(Network::Testnet), "m/44'/1'/0'/0/0");
+        assert_eq!(key_path(Network::Regtest), "m/44'/1'/0'/0/0");
+        let seed = mnemonic_from_entropy(&[0u8; 32]).unwrap();
+        let k = CeremonyKey::from_seed(Network::Mainnet, &seed).unwrap();
+        // Same seed, same path, through the wallet's own derivation.
+        let direct = keys::derive_secret(Network::Mainnet, &seed.to_seed()[..], Chain::External, 0).unwrap();
+        assert_eq!(k.secret(), &direct);
+        let pk = keys::pubkey_of(&direct);
+        assert_eq!(k.address, keys::encode_p2pkh(Network::Mainnet, &keys::hash160(&pk)));
+        let ms = Multisig::from_pubkeys(1, &[pk]).unwrap();
+        let a = ms.address(Network::Mainnet);
+        assert!(k.address.starts_with("N1") && a.starts_with("N3"), "{} {a}", k.address);
+        assert_eq!(crate::keys::parse_destination(Network::Mainnet, &a).unwrap(), keys::Destination::P2sh(ms.script_hash()));
+        assert!(crate::keys::parse_destination(Network::Testnet, &a).is_err(), "a Mainnet address is not valid on Testnet");
+    }
+
+    #[test]
+    fn kit_has_no_secrets_and_all_the_public_data() {
+        let v: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
+        let c = &v["cases"][0];
+        let seed = SeedPhrase::parse(c["mnemonic"].as_str().unwrap()).unwrap();
+        let k = CeremonyKey::from_seed(Network::Mainnet, &seed).unwrap();
+        let ms = Multisig::from_pubkeys(1, &[keys::pubkey_of(k.secret())]).unwrap();
+        let kit = recovery_kit(Network::Mainnet, &ms, "9.9.9", Some("ab"));
+        assert!(kit.contains(&k.pubkey) && kit.contains(&ms.address(Network::Mainnet)) && kit.contains("m/44'/8733'/0'/0/0"));
+        assert!(kit.contains("1-of-1") && kit.contains(&hex::encode(&ms.script)) && kit.contains("9.9.9"));
+        // Kit text uses ordinary English, some of it BIP-39 words; no two seed words in a row.
+        let words = seed.words();
+        for pair in words.windows(2) {
+            assert!(!kit.contains(&pair.join(" ")), "seed words in the kit");
+        }
+        assert!(!kit.contains(&hex::encode(k.secret().secret_bytes())));
+    }
+}

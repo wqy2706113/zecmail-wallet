@@ -31,6 +31,7 @@ fn fixture(to: Dest, amount: u64) -> (Multisig, Pst) {
 
 #[test]
 fn redeem_script_parsing() {
+    let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let ms = ms_123();
     assert_eq!(ms.script.len(), 105);
     assert_eq!((ms.script[0], ms.script[104], ms.script[103]), (0x52, 0xae, 0x53));
@@ -70,6 +71,7 @@ fn redeem_script_parsing() {
 
 #[test]
 fn address_match() {
+    let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let ms = ms_123();
     let addr = ms.address(NET);
     assert!(addr.starts_with("n2"), "{addr}");
@@ -98,6 +100,7 @@ fn address_match() {
 
 #[test]
 fn fee_math_matches_zcash_primitives() {
+    let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let ms = ms_123();
     // OP_0, 2 x (push of a 73-byte maximum signature), OP_PUSHDATA1 105-byte script:
     // 1 + 148 + 107 = 256 bytes, compact size 3, plus outpoint 36 and sequence 4.
@@ -149,6 +152,7 @@ fn fee_math_matches_zcash_primitives() {
 
 #[test]
 fn selection_change_dust_and_cap() {
+    let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let ms = ms_123();
     let from = Dest::parse(NET, &ms.address(NET)).unwrap();
     let to = t_dest(NET, 1);
@@ -184,6 +188,7 @@ fn selection_change_dust_and_cap() {
 
 #[test]
 fn mainnet_coinbase_rule() {
+    let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let net = Network::Mainnet;
     let ms = ms_123();
     let from = Dest::parse(net, &ms.address(net)).unwrap();
@@ -200,11 +205,32 @@ fn mainnet_coinbase_rule() {
     assert_eq!(p.fee, 20_000);
     let p = plan(net, 1001, &ms, &cb, z.clone(), Amount::All, from.clone()).unwrap();
     assert_eq!((p.amount, p.change.is_none()), (18_750_000 - 20_000, true));
-    // Non-coinbase coins on Mainnet may go anywhere; coinbase on Testnet may too.
+    // Shielded-only payments: no transparent output for any input, on Mainnet and Testnet.
     let plain = vec![coin(1, 18_750_000, 150, false)];
-    plan(net, 1001, &ms, &plain, t_dest(net, 1), Amount::Exact(1_000_000), from).unwrap();
-    let tfrom = Dest::parse(Network::Testnet, &ms.address(Network::Testnet)).unwrap();
-    plan(Network::Testnet, 1001, &ms, &cb, t_dest(Network::Testnet, 1), Amount::Exact(1_000_000), tfrom).unwrap();
+    let e = plan(net, 1001, &ms, &plain, t_dest(net, 1), Amount::Exact(1_000_000), from.clone()).unwrap_err();
+    assert!(e.to_string().contains("shielded-only"), "{e}");
+    let e = plan(net, 1001, &ms, &plain, z.clone(), Amount::Exact(1_000_000), from.clone()).unwrap_err();
+    assert!(e.to_string().contains("shielded-only"), "transparent change: {e}");
+    plan(net, 1001, &ms, &plain, z.clone(), Amount::Exact(1_000_000), z.clone()).unwrap();
+    // Exact amount + fee: no change, so no change address is needed.
+    let exact = plan(net, 1001, &ms, &plain, z.clone(), Amount::Exact(18_750_000 - 20_000), from.clone()).unwrap();
+    assert!(exact.change.is_none());
+    // Testnet: the rule applies to transactions that could be mined at or after the upgrade.
+    let tnet = Network::Testnet;
+    let h = crate::params::TESTNET_NU1_HEIGHT;
+    let tfrom = Dest::parse(tnet, &ms.address(tnet)).unwrap();
+    let tp = |last: Option<u32>| plan_with(tnet, 1001, &ms, &plain, t_dest(tnet, 1), Amount::Exact(1_000_000), tfrom.clone(), false, last);
+    assert!(tp(Some(h - 1)).is_ok(), "expires before the upgrade: allowed");
+    assert!(tp(Some(h)).is_err(), "could be mined at the upgrade height");
+    assert!(tp(None).is_err(), "never expires");
+    assert!(plan(tnet, 1001, &ms, &cb, t_dest(tnet, 1), Amount::Exact(1_000_000), tfrom.clone()).is_err(), "plan() assumes no expiry");
+    assert!(!shielded_only(tnet, false, Some(h - 1)) && shielded_only(tnet, false, Some(h)) && shielded_only(tnet, true, Some(1)));
+    // Regtest: only when asked.
+    let rfrom = Dest::parse(Network::Regtest, &ms.address(Network::Regtest)).unwrap();
+    plan(Network::Regtest, 1001, &ms, &plain, t_dest(Network::Regtest, 1), Amount::Exact(1_000_000), rfrom.clone()).unwrap();
+    assert!(plan_with(Network::Regtest, 1001, &ms, &plain, t_dest(Network::Regtest, 1), Amount::Exact(1_000_000), rfrom, true, None).is_err());
+    assert!(shielded_only(Network::Mainnet, false, Some(1)) && shielded_only(Network::Mainnet, false, None));
+    assert!(!shielded_only(Network::Regtest, false, None) && shielded_only(Network::Regtest, true, None));
     // The same rule is checked again on every file (a signer on Mainnet refuses it).
     assert!(check_coinbase_rule(net, true, true).is_err());
     assert!(check_coinbase_rule(net, true, false).is_ok());
@@ -214,6 +240,7 @@ fn mainnet_coinbase_rule() {
 
 #[test]
 fn signature_ordering() {
+    let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let ms = ms_123();
     let pks: Vec<String> = ms.pubkeys.iter().map(|p| hex::encode(p.serialize())).collect();
     let mut sigs = BTreeMap::new();
@@ -231,6 +258,7 @@ fn signature_ordering() {
 
 #[test]
 fn create_sign_combine_finalize() {
+    let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let to = t_dest(NET, 1);
     let (ms, pst) = fixture(to.clone(), 20_000_000);
     let r = review(&pst).unwrap();
@@ -283,6 +311,7 @@ fn create_sign_combine_finalize() {
 
 #[test]
 fn tampered_files_are_refused() {
+    let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let (_, pst) = fixture(t_dest(NET, 1), 20_000_000);
     let mut signed = pst.clone();
     sign(&mut signed, &sk(1)).unwrap();
@@ -368,6 +397,7 @@ fn tampered_files_are_refused() {
 
 #[test]
 fn file_round_trip_and_atomic_save() {
+    let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let (_, pst) = fixture(t_dest(NET, 1), 5_000_000);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("spend.psbt");
@@ -385,4 +415,61 @@ fn file_round_trip_and_atomic_save() {
     assert_eq!(v["branch_id"], "01524d5a");
     assert_eq!(v["network"], "Regtest");
     assert!(v["inputs"][0]["sighash"].as_str().unwrap().len() == 64);
+}
+
+/// A Regtest file marked shielded-only is refused by every later command if it has a
+/// transparent output; unmarked it passes.
+#[test]
+fn shielded_only_mark_is_enforced_on_review() {
+    let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (_, mut p) = fixture(t_dest(NET, 9), 1_000_000);
+    assert!(!p.shielded_only);
+    assert!(review(&p).is_ok());
+    p.shielded_only = true;
+    let e = review(&p).unwrap_err();
+    assert!(e.to_string().contains("shielded-only"), "{e}");
+}
+
+/// Testnet across NU1: a spend created before it is signed for the Genesis branch with its
+/// expiry capped below NU1 (so a transparent payment is still allowed); one created at NU1
+/// uses the NU1 branch and may not pay a transparent address. Mainnet is NU1 from block 1.
+#[test]
+fn branch_ids_and_expiry_across_nu1() {
+    let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let tnet = Network::Testnet;
+    let h = crate::params::TESTNET_NU1_HEIGHT;
+    let ms = ms_123();
+    let from = Dest::parse(tnet, &ms.address(tnet)).unwrap();
+    let utxos = vec![coin(1, 18_750_000, 150, false)];
+    let p = plan_with(tnet, h - 10, &ms, &utxos, t_dest(tnet, 9), Amount::Exact(1_000_000), from.clone(), false, Some(h - 1)).unwrap();
+    let pst = create(tnet, h - 11, DEFAULT_EXPIRY_BLOCKS, &ms, &p, None).unwrap();
+    assert_eq!((pst.branch_id.as_str(), pst.expiry_height), ("01524d5a", h - 1));
+    assert!(!pst.shielded_only);
+    assert!(review(&pst).is_ok());
+    let mut marked = pst.clone();
+    marked.shielded_only = true;
+    assert!(review(&marked).is_err());
+    // A file claiming the other branch id is refused.
+    let mut other = pst.clone();
+    other.branch_id = "02524d5a".into();
+    assert!(review(&other).is_err());
+    // Created at NU1: transparent refused; to Sapling it is NU1's branch.
+    let e = create(tnet, h - 1, DEFAULT_EXPIRY_BLOCKS, &ms, &p, None).unwrap_err();
+    assert!(e.to_string().contains("shielded-only"), "{e}");
+    let keys = crate::sapling::SaplingKeys::from_seed(tnet, &[3; 64]);
+    let z = Dest::parse(tnet, &crate::sapling::encode_address(tnet, &keys.address_from(0).unwrap().1)).unwrap();
+    let pz = plan_with(tnet, h, &ms, &utxos, z.clone(), Amount::Exact(1_000_000), z, false, None).unwrap();
+    let prover = crate::sapling::load_prover();
+    if let Ok(prover) = prover {
+        let zp = create(tnet, h - 1, DEFAULT_EXPIRY_BLOCKS, &ms, &pz, Some(&prover)).unwrap();
+        assert_eq!((zp.branch_id.as_str(), zp.expiry_height), ("02524d5a", h + DEFAULT_EXPIRY_BLOCKS));
+        assert!(zp.shielded_only && review(&zp).is_ok());
+    }
+    // Expiry arithmetic.
+    assert_eq!(multisig_expiry(tnet, h - 100, 2880), h - 1);
+    assert_eq!(multisig_expiry(tnet, h - 100, 0), h - 1, "no 'never' while NU1 is ahead");
+    assert_eq!(multisig_expiry(tnet, h, 2880), h + 2880);
+    assert_eq!(multisig_expiry(tnet, h, 0), 0);
+    assert_eq!(multisig_expiry(Network::Mainnet, 5, 2880), 2885);
+    assert_eq!(u32::from(crate::params::branch_id_for(Network::Mainnet, 1)), 0x0252_4D5A);
 }
