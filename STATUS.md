@@ -7,6 +7,77 @@ The shielded-only / NU1 wallet is 0.2.2. The released 0.2.1 fails at NU1 (it exp
 Only the crate version changed here. The README badge and download links still name 0.2.1 until
 0.2.2 is built, signed and uploaded (switch them in the release commit, together with the site).
 
+## zecnero-multisig offline ceremony (2026-09-27): dice keys, seed signing, static binary
+
+For the Mainnet founder 2-of-3 on Tails; procedure in docs/plans/founder-ceremony.md (docs
+repo). New commands, all offline (tested in a network namespace with no interfaces):
+```sh
+zecnero-multisig --network mainnet keygen --dice [--echo] [--out key-1.txt]   # 99 d6 rolls -> 24 words
+zecnero-multisig --network mainnet verify-seed --expect-pubkey <hex>        # MATCH / MISMATCH
+zecnero-multisig --network mainnet redeem-script --m 2 --pubkeys a,b,c --out recovery-kit.txt
+zecnero-multisig sign spend.psbt --seed-prompt [--expect-change <address>]
+```
+- Dice: rolls typed at a hidden prompt (never argv, never a pipe), in any number of lines,
+  count shown, a line with a character other than 1-6 is discarded, more than 99 refused.
+  The rolls are one base-6 number (face 1 = 0, first roll most significant) written as 32
+  bytes big-endian and used as BIP-39 entropy directly: 6^99 < 2^256, so no reduction and no
+  bias beyond the entropy being 255.91 bits (top bit 1 with probability 0.47). Coldcard and
+  SeedSigner hash the roll string with SHA-256 instead; the exact conversion here can be
+  checked by hand and needs no hash, at the price of different words for the same rolls.
+  A warning when face counts or runs are implausible for a fair die.
+- Key: `m/44'/8733'/0'/0/0` (Mainnet), `m/44'/1'/0'/0/0` (Testnet, Regtest), empty
+  passphrase; `keys::derive_secret(External, 0)`, the wallet's own first transparent key.
+- keygen prints the 24 words, the path, the compressed public key and the address, waits for
+  Enter, then clears the screen and scrollback and prints the public data again. `--out`
+  writes only the public data. Secrets are in `Zeroizing` buffers, the key erased on drop.
+- verify-seed / sign --seed-prompt: 24 hidden prompts, each word checked against the BIP-39
+  list (or a unique 4-letter start) and re-asked if wrong, then the checksum.
+- NU1 and shielded-only (on ws-b/shielded-only's params): `create` signs with
+  `branch_id_for(network, tip + 1)` (0x01524D5A before NU1, 0x02524D5A from it: Mainnet from
+  block 1, Testnet from `TESTNET_NU1_HEIGHT` 25,200, Regtest from the node's "NU6.2" height,
+  read from getblockchaininfo and stored in the file as `regtest_nu1_height` for offline
+  signers). Before NU1 the expiry is capped at NU1 - 1 (never "no expiry"), so a spend is
+  never mined under another branch or rule than it was signed for. Every command checks the
+  file's and the transaction's branch id against the schedule at the creation target and the
+  expiry. Under shielded-only (`Network::shielded_only_height()`, the same height) `create`
+  refuses a transparent destination or change for any input, and every later command
+  refuses such a file; before NU1 transparent payments and change back to the P2SH still
+  work. Change under the rule goes to a Sapling `--change` (or none: exact amount, `--all`).
+  Regtest `--shielded-only` forces the rule without a node NU1. The review shows each
+  output's pool and "Rule: shielded-only".
+- sign: refuses change anywhere but the multisig address unless `--expect-change <that
+  address>` (under shielded-only, change is always a Sapling address, so signers name it).
+- redeem-script --out: the recovery kit (network, m-of-n, keys in order, redeem script, P2SH,
+  path, tool version and SHA-256, instructions), no secrets.
+- Static binary: `scripts/build-static-multisig.sh [REF]` (rust:1.98.1-alpine3.22 by digest,
+  x86_64-unknown-linux-musl, crt-static, relocation-model=static, paths remapped, stripped);
+  `REPRO=1` builds twice and compares. `ldd`: not a dynamic executable; no build paths; runs
+  in debian:12 and ubuntu:24.04 with no network.
+
+Vectors: `tests/vectors/ceremony-vectors.json` (5 roll sequences -> entropy -> words -> seed
+-> Mainnet/Testnet/Regtest pubkey and address, and the 2-of-3 of the first three), checked
+by the unit tests and by `tests/vectors/check_ceremony_vectors.py`, an independent Python
+(stdlib only) implementation that first passes the BIP-39 Trezor, BIP-32 vector 1 and
+RIPEMD-160 vectors.
+
+Tests:
+```
+cargo test --release --lib multisig        # 18 (7 ceremony); whole lib 55
+python3 tests/vectors/check_ceremony_vectors.py
+ZECNEROD_BIN=<zecnerod with NU1> \
+  cargo test --release --test regtest_multisig_ceremony -- --ignored --nocapture
+```
+`regtest_multisig_ceremony`: keygen --dice x3 from the vector rolls (pubkeys = vectors),
+verify-seed MATCH x3 (one with 4-letter words), MISMATCH, bad word, bad checksum, no terminal,
+too many rolls; kit; P2SH as Regtest founder address, 101 blocks; change elsewhere refused,
+NU1 at block 160: before it, 0.3 ZMR t->t with change back to the P2SH, branch 0x01524D5A and
+expiry 159 read back from the chain, recipient exactly 0.3; after it, t destination, default
+change and t change refused from the node's schedule alone; 0.3 ZMR to Sapling with Sapling
+change, change not named / wrong --expect-change refused, seeds 2 and 3 on copies in
+`unshare --net` processes, combined offline, branch 0x02524D5A on chain, no transparent
+outputs, recipient exactly 0.3 shielded, change wallet exactly 0.0747. Node:
+~/zecnero/target-ws-h-node/release/zecnerod (a ws-a/consensus-v2 build with NU1).
+
 ## zecnero-multisig (2026-09-26): spending from the founder P2SH (2-of-3)
 
 A second binary, `zecnero-multisig`, and the library module `multisig` (API v3.1). It spends
