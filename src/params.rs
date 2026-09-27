@@ -10,8 +10,8 @@
 //! - Transparent prefixes: `zecnerod/vendor/zcash_protocol/src/constants/{mainnet,testnet,regtest}.rs`:
 //!   Mainnet P2PKH `0x0BD3` ("N1"), P2SH `0x0BD8` ("N3"); Testnet/Regtest P2PKH `0x19C4` ("nm"),
 //!   P2SH `0x1959` ("n2"); WIF secret-key prefix `0x80` / `0xEF`.
-//! - Coin type: Testnet/Regtest 1 (`constants/testnet.rs`); Mainnet is still Zcash's 133 with a
-//!   `TODO(zecnero): decide the SLIP-44 coin type`, so this wallet refuses Mainnet.
+//! - Coin type: Testnet/Regtest 1 (`constants/testnet.rs`); Mainnet 8733, Zecnero's SLIP-44 coin
+//!   type (`constants/mainnet.rs`, zecnerod 9f2d000a6; test `mainnet_sapling_uses_coin_type_8733`).
 
 use serde::{Deserialize, Serialize};
 use zcash_protocol::consensus::{
