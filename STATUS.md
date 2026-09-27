@@ -1,5 +1,89 @@
 # zecnero-wallet status
 
+## zecnero-multisig (2026-09-26): spending from the founder P2SH (2-of-3)
+
+A second binary, `zecnero-multisig`, and the library module `multisig` (API v3.1). It spends
+from a P2SH m-of-n address with a partially signed transaction file (JSON, format
+`zecnero-multisig-pst` v1) that the key holders sign in turn, each on their own computer.
+
+```sh
+zecnero-multisig balance n2RY7SPTGa9K9YRQvZokbh3jUpAX9W8LNWc          # public node by default
+zecnero-multisig pubkey --key-prompt                                  # each holder: WIF -> public key
+zecnero-multisig redeem-script --m 2 --pubkeys <pk1>,<pk2>,<pk3>      # prints script hex + address
+zecnero-multisig create --from n2RY7... --redeem-script <hex> --to <t- or Sapling address> \
+    --amount 10 --out spend.psbt [--change <address>] [--all] [--expiry-blocks 2880]
+zecnero-multisig sign spend.psbt --key-prompt [--out copy.psbt]       # one key, hidden prompt
+zecnero-multisig combine a.psbt b.psbt --out c.psbt
+zecnero-multisig inspect spend.psbt
+zecnero-multisig broadcast spend.psbt
+```
+Node flags as in the wallet: `--node public|own|custom`, `--node-url`, `--rpc-url`, `--cookie`.
+`create` accepts `--pubkeys a,b,c --m 2` instead of `--redeem-script`; if the keys are given in
+another order than the address's script, it finds the order that matches `--from`.
+
+**Where the redeem script comes from.** zecnero-keygen prints the address, WIF and secret, not
+the public key. Each key holder runs `zecnero-multisig pubkey --key-prompt` and types their WIF
+into the hidden prompt; it prints the compressed public key. With the three public keys,
+`redeem-script --m 2 --pubkeys ...` prints the script and its address, which must be the founder
+address (the script fixes the key order; `create --pubkeys` tries every order). The redeem
+script and public keys are not secret; keep the script hex with the founder address.
+
+**What each step checks.**
+- `create`: hash160(redeem script) = the address; standard `OP_m <33-byte keys> OP_n
+  OP_CHECKMULTISIG` (also checked with zcash_script's solver); mature coins only (coinbase needs
+  100 confirmations), largest first, at most 100 inputs; UTXO values and scripts checked
+  against the funding transaction's txid, coinbase flag from `getrawtransaction`; ZIP-317 fee
+  from zcash_primitives' `FeeRule` with the P2SH input size from zcash_transparent
+  (`p2sh_input_serialized_len`: 299 bytes, 2 logical actions per 2-of-3 input); fee cap 0.01
+  ZMR; change back to the P2SH unless `--change`; change under 54 zatoshis goes to the fee.
+  Sapling outputs are proven and the binding signature made here (ZIP-244: signatures cover
+  only effecting data, so the txid is final before anyone signs), with a random outgoing
+  viewing key stored in the file so that signers can decrypt and check them. Mainnet: coinbase
+  inputs with any transparent output (payment or change) are refused; shield with a Sapling
+  `--to` and a Sapling `--change` (or `--all`).
+- Every command re-reads the file's transaction: v5, branch 0x01524D5A, txid, inputs = the
+  multisig's outputs, transparent outputs by script and value, Sapling outputs decrypted and
+  equal to the file's, value balance = minus the Sapling payments, fee = ZIP-317 (+ dust at
+  most), the Mainnet rule, every sighash recomputed (ZIP-244 SIGHASH_ALL) and compared with the
+  stored one, every signature verified (strict DER, low-S, SIGHASH_ALL, a key of the script).
+- `sign`: a hidden prompt only (refuses without a terminal), network from the WIF, refuses a key
+  outside the script or one that has signed, shows the review and asks `yes` before signing,
+  signs every input (RFC 6979, low-S), saves atomically (temp file + rename), erases the key.
+- `broadcast`: at least m valid signatures per input, `OP_0 <sigs in key order> <script>`,
+  each input evaluated by zcash_script's interpreter (P2SH, STRICTENC, LOW_S, NULLDUMMY,
+  SIGPUSHONLY, MINIMALDATA, CLEANSTACK), txid and fee unchanged, not expired, inputs still
+  unspent on the node; then `sendrawtransaction` and the explorer link on Testnet.
+Public node: only `getblockchaininfo`, `getblockhash 0`, `getaddressutxos`, `getrawtransaction`
+(verbose, batched) and `sendrawtransaction`, all on the gateway's allowlist. Coinbase facts are
+cached by txid in the user cache folder (`zecnero-multisig/<network>-txfacts.json`).
+
+Tests (all pass):
+```
+cargo test                    # 43 unit (9 multisig) + 1 ignored download test, lock 1
+export ZECNEROD_BIN=~/zecnero/releases/testnet-v0.1.1/zecnerod    # zecnero-keygen beside it
+export ZECNERO_GATEWAY_BIN=../zecnero-gateway/target/release/zecnero-gateway
+cargo test --release --test regtest_multisig -- --ignored --nocapture      # 56 s
+```
+plus the six earlier Regtest tests (e2e, shielded, reorg, batch, node modes x2), all passing.
+`regtest_multisig`: three zecnero-keygen keys -> 2-of-3 set as Regtest's `founder_address`;
+105 blocks (0.1875 ZMR founder stream each, all coinbase, 6 mature); every CLI call through a
+local zecnero-gateway; each key typed into a pseudo-terminal in its own process.
+Transparent: 0.3 ZMR, 2 inputs, fee 0.0002, change 0.0748 back to the P2SH; refused before
+it was complete: broadcast with 0 and 1 signatures, a 4th key, key 1 twice, "no" at the prompt,
+no terminal, a wrong key set; mined, recipient exactly 0.30000000; rebroadcast refused
+(inputs spent). Sapling: 0.25 ZMR, fee 0.0003 (4 transparent + 2 Sapling actions), key 3 and
+key 1 signing copies with `--out` and `combine`; mined, recipient's wallet shows exactly
+0.25000000 shielded.
+Live, read only: `balance` of the Testnet founder address through https://node.zecnero.org:
+tip 2568, 2469 spendable outputs (462.9375 ZMR), 99 immature; 0.5 s on the next run (cache).
+Release: `target/release/zecnero-multisig` and the Windows `.exe`, built with the same
+`--remap-path-prefix` / `-ffile-prefix-map` flags as the wallet; check-no-build-paths.sh: no
+build paths found.
+
+Limits: 100 inputs per transaction, so one spend of 0.1875 ZMR founder outputs moves at most
+about 18.7 ZMR (fee 0.01); larger amounts need several transactions (or `--all` rounds to
+consolidate first).
+
 ## 0.2.1, rebuilt (2026-09-26): node modes, sync without the lock, fast scan
 
 The first 0.2.1 build was never uploaded; this rebuild replaces it (API v3.0, see API.md).
