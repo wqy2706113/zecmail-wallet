@@ -67,7 +67,10 @@ tempfile = "3"
 libc = "0.2"
 
 [patch.crates-io]
-zcash_protocol = { path = "../zecnerod/vendor/zcash_protocol" }
+# TEMPORARY (ws-b/shielded-only): workstream A's copy, which knows NU1 (branch 0x02524D5A,
+# `ZECNERO_TESTNET_NU1_HEIGHT`). Repoint to ../zecnerod/vendor/zcash_protocol once
+# ws-a/consensus-v2 is merged to zecnerod main.
+zcash_protocol = { path = "../zecnerod-ws-a/vendor/zcash_protocol" }
 
 [profile.dev]
 debug = 0

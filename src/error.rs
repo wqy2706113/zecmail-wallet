@@ -73,6 +73,11 @@ pub enum WalletError {
     /// signatures, a consensus rule).
     #[error("refused: {0}")]
     Refused(String),
+    /// Shielded-only payments (API v3.2): the network allows transparent outputs only in
+    /// coinbase, so this wallet pays only Sapling addresses. The message says what to do.
+    #[error("{0}")]
+    ShieldedOnly(String),
+
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -111,6 +116,7 @@ impl WalletError {
             ParamsDownload(_) => "ParamsDownload",
             Io(_) => "Io",
             Refused(_) => "Refused",
+            ShieldedOnly(_) => "ShieldedOnly",
             Internal(_) => "Internal",
         }
     }

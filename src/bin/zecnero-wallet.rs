@@ -47,6 +47,11 @@ struct Cli {
     /// consensus requires mined coins to be shielded first, so this is refused there.
     #[arg(long, global = true)]
     testnet_allow_unshielded_coinbase: bool,
+    /// Regtest only: refuse transparent recipients, for a node run with
+    /// `transparent_outputs_only_in_coinbase = true`. Mainnet and the Testnet follow their
+    /// own rule (Testnet: from its network upgrade).
+    #[arg(long, global = true)]
+    regtest_shielded_only: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -80,8 +85,10 @@ enum Cmd {
         #[arg(long)]
         new: bool,
     },
-    /// Send AMOUNT ZMR to ADDRESS (transparent or Sapling). Spends transparent funds, or
-    /// shielded funds with --from-shielded.
+    /// Send AMOUNT ZMR to ADDRESS: a Sapling address (payments are shielded-only on Mainnet,
+    /// and on the Testnet from its network upgrade: transparent addresses then only receive
+    /// mined coins). Spends transparent funds, with Sapling change, or shielded funds with
+    /// --from-shielded.
     Send {
         address: String,
         /// Amount in ZMR, e.g. 1.5
@@ -96,7 +103,8 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
-    /// Send all spendable funds to ADDRESS (no change).
+    /// Send all spendable transparent funds to ADDRESS (no change). ADDRESS must be a Sapling
+    /// address where payments are shielded-only.
     Sweep {
         address: String,
         /// Only sweep the coins of this wallet address (e.g. an imported key).
@@ -283,6 +291,12 @@ fn run(cli: Cli) -> Result<(), WalletError> {
     }
     if cli.testnet_allow_unshielded_coinbase {
         w.set_allow_unshielded_coinbase(true)?;
+    }
+    if cli.regtest_shielded_only {
+        if network != Network::Regtest {
+            return Err(WalletError::Internal("--regtest-shielded-only is for Regtest; Mainnet and the Testnet follow their own rule".into()));
+        }
+        w.set_shielded_only(true)?;
     }
 
     match cli.cmd {

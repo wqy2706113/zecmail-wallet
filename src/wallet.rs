@@ -11,7 +11,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Result, WalletError};
 use crate::keys::{self, Chain, SeedPhrase};
-use crate::params::{check_linked_constants, Network, COINBASE_MATURITY, EXPIRY_DELTA};
+use crate::params::{check_linked_constants, Network, COINBASE_MATURITY};
 use crate::rpc::{Health, NodeMode, NodeUtxo, Rpc, RpcConfig};
 use crate::sapling::TxInfo;
 use crate::storage;
@@ -78,6 +78,7 @@ struct WalletData {
     /// Transparent state from the last sync (absent in files before API v3).
     #[serde(default)]
     transparent: TransparentState,
+
     // v1.x files also carry `regtest_coinbase_spendable`; serde ignores it. The
     // unshielded-coinbase exception is now per session (`set_allow_unshielded_coinbase`).
 }
@@ -332,6 +333,8 @@ pub struct Wallet {
     lookahead: HashMap<(u8, u32), String>,
     /// Session-only opt-in to the Testnet/Regtest unshielded-coinbase exception.
     allow_unshielded_coinbase: bool,
+    /// Session-only: treat this Regtest node as shielded-only (its knob is not visible).
+    force_shielded_only: bool,
     /// Exclusive lock on `<wallet>.lock`, held while this Wallet exists.
     _lock: std::fs::File,
     previews: HashMap<String, PreviewState>,
@@ -483,6 +486,7 @@ impl Wallet {
             auto_sync: true,
             lookahead: HashMap::new(),
             allow_unshielded_coinbase: false,
+            force_shielded_only: false,
             _lock: lock,
             previews: HashMap::new(),
         };
@@ -619,6 +623,48 @@ impl Wallet {
         }
         self.allow_unshielded_coinbase = on;
         Ok(())
+    }
+
+    /// Treat the network as shielded-only now (API v3.2), for a Regtest node run with
+    /// `transparent_outputs_only_in_coinbase = true`, whose setting the wallet cannot see.
+    /// Session only. `false` returns to the network's own rule (`Network::shielded_only_at`),
+    /// which this cannot relax.
+    pub fn set_shielded_only(&mut self, on: bool) -> Result<()> {
+        self.force_shielded_only = on;
+        Ok(())
+    }
+
+    /// Whether a payment built now is shielded-only (API v3.2): true on Mainnet, on the
+    /// Testnet once the next block is at or above `params::TESTNET_SHIELDED_ONLY_HEIGHT`, and
+    /// on Regtest with `set_shielded_only(true)`. Then every transparent recipient (sends,
+    /// sweeps, multi-recipient payouts, z->t) is refused with `ShieldedOnly`, and transparent
+    /// funds move only into shielded outputs (a shield, or a send to a Sapling address with
+    /// Sapling change). Before activation a transparent payment's expiry is capped below the
+    /// activation height (`params::expiry_for`), so it cannot be mined under the new rule.
+    pub fn shielded_only(&self) -> bool {
+        self.force_shielded_only || self.data.network.shielded_only_at(self.chain_tip() + 1)
+    }
+
+    /// The expiry height for a transaction built for `target`, or `ShieldedOnly` when it has
+    /// transparent outputs and the rule is active.
+    fn expiry_for(&self, target: u32, transparent_outputs: bool) -> Result<u32> {
+        if transparent_outputs && self.force_shielded_only {
+            return Err(self.refuse_transparent_recipient("this payment"));
+        }
+        crate::params::expiry_for(self.data.network, target, transparent_outputs)
+            .ok_or_else(|| self.refuse_transparent_recipient("this payment"))
+    }
+
+    fn refuse_transparent_recipient(&self, to: &str) -> WalletError {
+        let (t, z) = match self.data.network {
+            Network::Mainnet => ("N1…", "ns1…"),
+            Network::Testnet => ("nm…", "ntestsapling1…"),
+            Network::Regtest => ("nm…", "nregtestsapling1…"),
+        };
+        WalletError::ShieldedOnly(format!(
+            "{to} is a transparent address. Zecnero payments are shielded: transparent addresses ({t}) only receive mined \
+             coins. Pay a Sapling address ({z}) instead. To spend mined coins, shield them first."
+        ))
     }
 
     /// Deprecated v1 name for `set_allow_unshielded_coinbase`. It is now session-only
@@ -1304,7 +1350,13 @@ impl Wallet {
         if !self.keys.contains_key(from.trim()) {
             return Err(WalletError::InvalidAddress(format!("{from} is not an address of this wallet")));
         }
+        if crate::sapling::decode_address(self.data.network, to.trim()).is_some() {
+            return self.sweep_shielded(Some(from.trim().to_string()), to);
+        }
         let dest = keys::parse_destination(self.data.network, to)?;
+        if self.shielded_only() {
+            return Err(self.refuse_transparent_recipient(to.trim()));
+        }
         self.sync_if_auto()?;
         self.check_send_gate()?;
         let coins: Vec<Coin> = self.spendable_coins().into_iter().filter(|c| c.address == from.trim()).collect();
@@ -1321,12 +1373,54 @@ impl Wallet {
     }
 
     pub fn preview_sweep(&mut self, to: &str) -> Result<SendPreview> {
+        if crate::sapling::decode_address(self.data.network, to.trim()).is_some() {
+            return self.sweep_shielded(None, to);
+        }
         let dest = keys::parse_destination(self.data.network, to)?;
+        if self.shielded_only() {
+            return Err(self.refuse_transparent_recipient(to.trim()));
+        }
         self.sync_if_auto()?;
         self.check_send_gate()?;
         let coins = self.spendable_coins();
         let plan = tx::select_sweep(&coins)?;
         self.make_preview(to, dest, plan, true)
+    }
+
+    /// Sweep to a Sapling address (API v3.2): every spendable transparent coin (of `from`
+    /// only, if given) into one Sapling output, no change. Mature coinbase is included only
+    /// with the unshielded-coinbase opt-in, as for a transparent sweep; `preview_shield` moves
+    /// mined coins to the wallet's own Sapling address.
+    fn sweep_shielded(&mut self, from: Option<String>, to: &str) -> Result<SendPreview> {
+        let recipient = self.parse_recipient(to, None)?;
+        self.sync_if_auto()?;
+        self.check_send_gate()?;
+        let mut coins: Vec<Coin> =
+            self.spendable_coins().into_iter().filter(|c| from.as_ref().is_none_or(|f| &c.address == f)).collect();
+        coins.sort_by(|a, b| b.value.cmp(&a.value).then(a.outpoint_key().cmp(&b.outpoint_key())));
+        coins.truncate(tx::MAX_INPUTS);
+        if coins.is_empty() {
+            return Err(WalletError::InsufficientFunds { needed: 1, spendable: 0 });
+        }
+        let total: u64 = coins.iter().map(|c| c.value).sum();
+        let target = self.chain_tip() + 1;
+        let fee = crate::shield::zip317_fee_for(self.data.network, target, &self.sapling_keys, &coins, 0, 0, 1)?;
+        if total < fee + tx::DUST {
+            return Err(WalletError::InsufficientFunds { needed: fee + tx::DUST, spendable: total });
+        }
+        if fee > tx::FEE_CAP {
+            return Err(WalletError::FeeCapExceeded { fee, cap: tx::FEE_CAP });
+        }
+        let plan = crate::shield::ShieldedPlan {
+            t_inputs: coins,
+            notes: vec![],
+            recipient: Some(recipient),
+            amount: total - fee,
+            more: vec![],
+            change: 0,
+            fee,
+        };
+        self.make_shielded_preview(to, plan, "transparent", true)
     }
 
     /// Spend Sapling notes to a transparent or Sapling address, with an optional memo for
@@ -1439,6 +1533,9 @@ impl Wallet {
         // Not Sapling: must be a transparent address of this network (the parser refuses
         // unified/Orchard and other networks with a clear error).
         keys::parse_destination(self.data.network, to)?;
+        if self.shielded_only() {
+            return Err(self.refuse_transparent_recipient(to));
+        }
         if memo.is_some_and(|m| !m.is_empty()) {
             return Err(WalletError::InvalidAddress("a memo needs a shielded (Sapling) recipient".into()));
         }
@@ -1473,6 +1570,9 @@ impl Wallet {
         let amount: u64 = payments.iter().map(|p| p.amount).sum();
         let target = self.chain_tip() + 1;
         let t_out = payments.iter().filter(|p| matches!(p.recipient, crate::shield::Recipient::Transparent(_))).count();
+        if t_out > 0 && self.shielded_only() {
+            return Err(self.refuse_transparent_recipient("a transparent recipient"));
+        }
         let z_pay = payments.len() - t_out;
         let mut cs = coins.to_vec();
         cs.sort_by(|a, b| b.value.cmp(&a.value).then(a.outpoint_key().cmp(&b.outpoint_key())));
@@ -1562,7 +1662,7 @@ impl Wallet {
             total_in: plan.t_inputs.iter().map(|c| c.value).sum::<u64>() + plan.notes.iter().map(|n| n.value).sum::<u64>(),
             dust_added_to_fee: 0,
             is_sweep,
-            expiry_height: target_height + EXPIRY_DELTA,
+            expiry_height: self.expiry_for(target_height, plan_has_t_out(&plan))?,
             kind: kind.to_string(),
             memo,
             notes: plan.notes.len() as u32,
@@ -1577,6 +1677,11 @@ impl Wallet {
 
     fn make_preview(&mut self, to: &str, dest: keys::Destination, plan: Plan, is_sweep: bool) -> Result<SendPreview> {
         tx::check_plan(&plan)?;
+        // Checked again after the sync that every caller runs: the tip decides.
+        if self.shielded_only() {
+            return Err(self.refuse_transparent_recipient(to.trim()));
+        }
+        let expiry_height = self.expiry_for(self.chain_tip() + 1, true)?;
         // Change address: the next unused internal index. It is derived and persisted in
         // confirm_send before broadcasting.
         let (change_address, change_index) = if plan.change > 0 {
@@ -1601,7 +1706,7 @@ impl Wallet {
             total_in: plan.inputs.iter().map(|c| c.value).sum(),
             dust_added_to_fee: plan.dust_added_to_fee,
             is_sweep,
-            expiry_height: target_height + EXPIRY_DELTA,
+            expiry_height,
             kind: "transparent".into(),
             memo: None,
             notes: 0,
@@ -1646,6 +1751,10 @@ impl Wallet {
         self.check_send_gate()?;
         let (raw, txid, pending) = match st.kind {
             PlanKind::Transparent { plan, dest, change_index } => {
+                // The transparent-to-transparent path does not exist on a shielded-only network.
+                if self.shielded_only() {
+                    return Err(WalletError::ShieldedOnly("transparent-to-transparent payments are not allowed on this network".into()));
+                }
                 let available: HashSet<String> = self.spendable_coins().iter().map(Coin::outpoint_key).collect();
                 if !plan.inputs.iter().all(|c| available.contains(&c.outpoint_key())) {
                     return Err(WalletError::PreviewStale("an input was spent or is no longer spendable".into()));
@@ -1665,7 +1774,7 @@ impl Wallet {
                     None
                 };
                 let target = self.chain_tip() + 1;
-                let expiry = st.preview.expiry_height.max(target + 1);
+                let expiry = self.expiry_for(target.max(st.target_height), true)?;
                 let keys = &self.keys;
                 let signed = tx::build_and_sign(
                     self.data.network,
@@ -1705,12 +1814,14 @@ impl Wallet {
                     return Err(WalletError::PreviewStale("a shielded note was spent or is no longer spendable".into()));
                 }
                 let target = self.chain_tip() + 1;
+                let expiry = self.expiry_for(target, plan_has_t_out(&plan))?;
                 let anchor = self.data.sapling.as_ref().expect("set").anchor()?;
                 let prover = crate::sapling::load_prover()?;
                 let keys = &self.keys;
                 let built = crate::shield::build(
                     self.data.network,
                     target,
+                    expiry,
                     &plan,
                     &notes,
                     anchor,
@@ -1809,6 +1920,11 @@ pub fn node_status(rpc_cfg: &RpcConfig, network: Network) -> NodeStatus {
     }
     s.synced = is_synced_mode(s.mode, s.reachable, s.network_matches, s.blocks, network, s.peers, s.health.as_ref());
     s
+}
+
+/// Whether a shielded plan pays a transparent recipient.
+fn plan_has_t_out(plan: &crate::shield::ShieldedPlan) -> bool {
+    plan.payments().iter().any(|p| matches!(p.recipient, crate::shield::Recipient::Transparent(_)))
 }
 
 mod subtle_eq {
@@ -1923,6 +2039,55 @@ mod tests {
         assert!(w.set_allow_unshielded_coinbase(true).is_err());
         assert!(!w.transparent_coinbase_spendable());
         assert_eq!("mainnet".parse::<Network>().unwrap(), Network::Mainnet);
+    }
+
+    fn offline(net: Network) -> RpcConfig {
+        let mut rpc = RpcConfig::default_for(net);
+        rpc.url = "http://127.0.0.1:1".into();
+        rpc
+    }
+
+    #[test]
+    fn shielded_only_refuses_transparent_recipients() {
+        let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let refused = |r: Result<SendPreview>| matches!(r, Err(WalletError::ShieldedOnly(_)));
+        let a = crate::params::TESTNET_SHIELDED_ONLY_HEIGHT.unwrap();
+        for (net, t, tip) in [
+            (Network::Mainnet, "N1Bm72r9hZ9WvgLEDJiM3gPKNH4Ku4n3BGR", 0),
+            (Network::Testnet, "nmH2sBPxwa1KyUGqPf37WMsk9ZQrWM7uZ67", a - 1),
+        ] {
+            let (mut w, _) = Wallet::create(&dir.path().join(format!("{net}.wallet")), "pw", net, offline(net)).unwrap();
+            w.data.transparent.height = tip;
+            assert!(w.shielded_only(), "{net}");
+            assert!(refused(w.preview_send(t, 100_000_000)), "{net}");
+            assert!(refused(w.preview_send_memo(t, 100_000_000, None)), "{net}");
+            assert!(refused(w.preview_send_shielded(t, 100_000_000, None)), "{net}");
+            assert!(refused(w.preview_sweep(t)), "{net}");
+            let own = w.addresses()[0].address.clone();
+            assert!(refused(w.preview_sweep_from(&own, t)), "{net}");
+            assert!(refused(w.preview_send_many_shielded(&[Payment { to: t.into(), amount: 100_000_000, memo: None }])), "{net}");
+            let e = w.preview_send(t, 100_000_000).unwrap_err().to_string();
+            assert!(e.contains("Sapling address") && e.contains("shield"), "{e}");
+            // Turning the session switch off cannot relax the network's rule.
+            w.set_shielded_only(false).unwrap();
+            assert!(w.shielded_only(), "{net}");
+        }
+        // Testnet before activation (next block below the height): transparent payments are
+        // still built; the node being down is what stops this offline one.
+        let (mut w, _) = Wallet::create(&dir.path().join("t2.wallet"), "pw", Network::Testnet, offline(Network::Testnet)).unwrap();
+        w.data.transparent.height = a - 2;
+        assert!(!w.shielded_only());
+        assert!(!refused(w.preview_send("nmH2sBPxwa1KyUGqPf37WMsk9ZQrWM7uZ67", 100_000_000)));
+        // Regtest: off by default (the node's knob decides), on when asked.
+        let (mut r, _) = Wallet::create(&dir.path().join("r.wallet"), "pw", Network::Regtest, offline(Network::Regtest)).unwrap();
+        assert!(!r.shielded_only());
+        let t = "nmFjRjhupgdgVhG9GW8USBQyWhoJ84tLMND";
+        assert!(!refused(r.preview_send(t, 100_000_000)));
+        r.set_shielded_only(true).unwrap();
+        assert!(refused(r.preview_send(t, 100_000_000)));
+        r.set_shielded_only(false).unwrap();
+        assert!(!r.shielded_only());
     }
 
     #[test]

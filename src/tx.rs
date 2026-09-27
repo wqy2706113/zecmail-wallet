@@ -15,7 +15,7 @@ use zcash_transparent::bundle::{OutPoint, TxOut};
 
 use crate::error::{Result, WalletError};
 use crate::keys::{hash160, pubkey_of, Destination};
-use crate::params::{branch_id_for, Network, ZECNERO_BRANCH_ID};
+use crate::params::{branch_id_for, Network};
 
 /// Hard safety cap on any fee this wallet will pay: 0.01 ZMR.
 pub const FEE_CAP: u64 = 1_000_000;
@@ -190,8 +190,18 @@ pub fn build_and_sign(
     key_for: &dyn Fn(&str) -> Option<SecretKey>,
 ) -> Result<Signed> {
     check_plan(plan)?;
+    // Shielded-only payments: once active, transparent outputs exist only in coinbase, so
+    // this builder (transparent in, transparent out) refuses any transaction that could be
+    // mined at or after the activation height.
+    if let Some(a) = network.shielded_only_height() {
+        if target_height >= a || expiry_height >= a {
+            return Err(WalletError::ShieldedOnly(format!(
+                "transparent payments are not allowed on {network} from block {a}; pay a Sapling address"
+            )));
+        }
+    }
     let branch = branch_id_for(network, target_height);
-    if u32::from(branch) != ZECNERO_BRANCH_ID {
+    if !crate::params::is_zecnero_branch(u32::from(branch)) || branch_id_for(network, expiry_height) != branch {
         return Err(WalletError::Internal(format!("unexpected branch id {:#x}", u32::from(branch))));
     }
     let zats = |v: u64| Zats::from_u64(v).map_err(|_| WalletError::Internal("amount out of range".into()));
@@ -244,7 +254,7 @@ pub fn build_and_sign(
 /// Re-parses the serialized transaction and checks it pays exactly what the plan says.
 fn verify_serialized(raw: &[u8], plan: &Plan, dest: &Destination, change: Option<[u8; 20]>) -> Result<()> {
     let tx = Transaction::read(raw, BranchId::Nu6).map_err(|e| WalletError::Internal(format!("reparse: {e}")))?;
-    if u32::from(tx.consensus_branch_id()) != ZECNERO_BRANCH_ID || tx.version() != TxVersion::V5 {
+    if !crate::params::is_zecnero_branch(u32::from(tx.consensus_branch_id())) || tx.version() != TxVersion::V5 {
         return Err(WalletError::Internal("reparsed tx has wrong version/branch".into()));
     }
     if tx.sapling_bundle().is_some() || tx.orchard_bundle().is_some() {

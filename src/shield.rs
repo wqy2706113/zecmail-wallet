@@ -20,7 +20,7 @@ use zip32::Scope;
 
 use crate::error::{Result, WalletError};
 use crate::keys::{hash160, pubkey_of, Destination};
-use crate::params::{Network, ZECNERO_BRANCH_ID};
+use crate::params::Network;
 use crate::sapling::{NoteRec, SaplingKeys};
 use crate::tx::{txid_to_internal, Coin, FEE_CAP};
 
@@ -165,6 +165,7 @@ pub fn zip317_fee_for(
 pub fn build(
     network: Network,
     target: u32,
+    expiry: u32,
     plan: &ShieldedPlan,
     notes: &[NoteRec],
     anchor: sapling::Anchor,
@@ -179,7 +180,10 @@ pub fn build(
     if plan.fee > FEE_CAP {
         return Err(WalletError::FeeCapExceeded { fee: plan.fee, cap: FEE_CAP });
     }
-    let mut b = builder(network, target, anchor);
+    if expiry < target {
+        return Err(WalletError::Internal("expiry before the target block".into()));
+    }
+    let mut b = builder(network, target, anchor).with_expiry_height(BlockHeight::from_u32(expiry));
     let mut signing = TransparentSigningSet::new();
     for c in &plan.t_inputs {
         let sk = t_key_for(&c.address).ok_or_else(|| WalletError::Internal(format!("no key for {}", c.address)))?;
@@ -249,14 +253,19 @@ pub fn build(
     let tx = res.transaction();
     let mut raw = Vec::new();
     tx.write(&mut raw)?;
-    verify(network, &raw, plan, keys)?;
+    if u32::from(tx.expiry_height()) != expiry {
+        return Err(WalletError::Internal("expiry height differs from the plan".into()));
+    }
+    verify(network, target, &raw, plan, keys)?;
     Ok(Built { txid: tx.txid().to_string(), raw, expiry_height: u32::from(tx.expiry_height()) })
 }
 
 /// Re-reads the transaction and checks it pays exactly the plan.
-fn verify(network: Network, raw: &[u8], plan: &ShieldedPlan, keys: &SaplingKeys) -> Result<()> {
+fn verify(network: Network, target: u32, raw: &[u8], plan: &ShieldedPlan, keys: &SaplingKeys) -> Result<()> {
     let tx = Transaction::read(raw, BranchId::Nu6).map_err(|e| WalletError::Internal(format!("reparse: {e}")))?;
-    if u32::from(tx.consensus_branch_id()) != ZECNERO_BRANCH_ID || tx.version() != TxVersion::V5 {
+    // The branch of the target block; the expiry cap keeps it valid until the tx expires.
+    let want = crate::params::branch_id_for(network, target);
+    if tx.consensus_branch_id() != want || crate::params::branch_id_for(network, u32::from(tx.expiry_height())) != want || tx.version() != TxVersion::V5 {
         return Err(WalletError::Internal("wrong version/branch".into()));
     }
     if tx.orchard_bundle().is_some() {
@@ -292,6 +301,12 @@ fn verify(network: Network, raw: &[u8], plan: &ShieldedPlan, keys: &SaplingKeys)
     }
     if t_out != want_t {
         return Err(WalletError::Internal("transparent outputs differ from the plan".into()));
+    }
+    if !t_out.is_empty() {
+        let expiry = u32::from(tx.expiry_height());
+        if network.shielded_only_height().is_some_and(|a| expiry >= a) {
+            return Err(WalletError::ShieldedOnly("transparent outputs after the shielded-only activation".into()));
+        }
     }
     // Sapling outputs: every non-dummy output must be recoverable with our OVKs, and the
     // multiset of (recipient, value) must equal the plan's.

@@ -126,17 +126,41 @@ pub(crate) fn probe(rpc: &Rpc, network: Network, check_genesis: bool) -> Result<
             });
         }
     }
-    // The node must be signing-compatible with us: next block's branch id is Zecnero's.
-    if let Some(next) = info.pointer("/consensus/nextblock").and_then(Value::as_str) {
-        if u32::from_str_radix(next, 16).ok() != Some(crate::params::ZECNERO_BRANCH_ID) {
-            return Err(WalletError::Internal(format!("node reports next-block branch id {next}, expected 01524d5a")));
-        }
-    }
     let tip = info
         .get("blocks")
         .and_then(Value::as_u64)
         .map(|b| b as u32)
         .ok_or_else(|| WalletError::Internal("getblockchaininfo without blocks".into()))?;
+    // NU1's activation height as the node has it ("upgrades" keyed by branch id). Regtest takes
+    // it from the node (it is node configuration); on Mainnet and the Testnet it must equal
+    // the wallet's own, or the two would sign under different rules.
+    let node_nu1 = info
+        .get("upgrades")
+        .and_then(Value::as_object)
+        .and_then(|u| u.iter().find(|(k, _)| k.eq_ignore_ascii_case("02524d5a")))
+        .and_then(|(_, v)| v.get("activationheight").and_then(Value::as_u64))
+        .map(|h| h as u32);
+    if network == Network::Regtest {
+        crate::params::set_regtest_nu1_height(node_nu1);
+    } else if let Some(h) = node_nu1 {
+        let ours = if network == Network::Mainnet { 1 } else { crate::params::TESTNET_NU1_HEIGHT };
+        if h != ours {
+            return Err(WalletError::Internal(format!(
+                "the node activates NU1 at block {h}, this wallet at block {ours}; update the wallet or the node"
+            )));
+        }
+    }
+    // The node must be signing-compatible with us: its next block's branch id is the one this
+    // wallet uses for that height.
+    if let Some(next) = info.pointer("/consensus/nextblock").and_then(Value::as_str) {
+        let want = u32::from(crate::params::branch_id_for(network, tip + 1));
+        if u32::from_str_radix(next, 16).ok() != Some(want) {
+            return Err(WalletError::Internal(format!(
+                "node reports next-block branch id {next}, expected {want:08x} for block {}; update the wallet or the node",
+                tip + 1
+            )));
+        }
+    }
     let peer_count = || {
         rpc.call("getpeerinfo", json!([])).ok().and_then(|v| {
             v.as_array().map(|a| {

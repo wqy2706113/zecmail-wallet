@@ -1,6 +1,6 @@
 # zecnero-wallet library API (for the Tauri command layer)
 
-Status: **v3.1** (2026-09-26). The body below describes v1.3; every change since then is in the
+Status: **v3.2** (2026-09-27). The body below describes v1.3; every change since then is in the
 changelog at the bottom, and v3.0 there is the current contract for node modes, syncing and the
 send gate. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
 
@@ -16,8 +16,10 @@ send gate. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
 - All amounts are `u64` **zatoshis** (1 ZMR = 100,000,000). Use
   `format_zmr(u64) -> String` and `parse_zmr(&str) -> Result<u64>` for display
   and input. Never use floats.
-- Transparent only. Any shielded (`ns…`, `ntestsapling…`, `nu…`) destination is
-  refused with `WalletError::ShieldedNotSupported`.
+- Payments are **shielded-only** on Mainnet and the Testnet since v3.2: a transparent
+  recipient is refused with `WalletError::ShieldedOnly` (see the changelog). This v1.3 body
+  predates Sapling (v2.1); unified/Orchard (`nu…`) destinations are refused with
+  `WalletError::ShieldedNotSupported`.
 - Networks: `Testnet` and `Regtest`. `Mainnet` returns
   `WalletError::MainnetNotSupported` until the SLIP-44 coin type is decided
   (a later change of coin type would change every derived address).
@@ -446,3 +448,42 @@ Otherwise `WalletError::NotSynced(reason)`.
   - New error `WalletError::Refused(String)` (kind `"Refused"`): a multisig check refused
     (wrong or duplicate key, a file that does not match its transaction, missing signatures,
     the Mainnet coinbase rule). No existing function returns it.
+- v3.2 (2026-09-27): **shielded-only payments** (docs/plans/shielded-only.md). Behaviour change
+  on Mainnet (from genesis) and on the Testnet from its network upgrade.
+  - The rule: from `Network::shielded_only_height()` (Mainnet 1; Testnet
+    `params::TESTNET_SHIELDED_ONLY_HEIGHT`, which must equal zecnerod's activation height of
+    the Testnet network upgrade; Regtest `None`) transparent outputs exist only in coinbase.
+    `Network::shielded_only_at(height)`.
+  - `Wallet::shielded_only(&self) -> bool`: whether a payment built now (for the block after
+    the node's tip) falls under the rule. `Wallet::set_shielded_only(&mut self, on: bool)`
+    forces it on for this session, for a Regtest node run with
+    `transparent_outputs_only_in_coinbase = true` (whose setting the wallet cannot see);
+    `false` returns to the network's own rule and never relaxes it. CLI:
+    `--regtest-shielded-only`.
+  - While it applies, every transparent recipient is refused with the new error
+    `WalletError::ShieldedOnly(String)` (kind `"ShieldedOnly"`): `preview_send`,
+    `preview_send_memo`, `preview_send_shielded` (no z->t), `preview_send_many_shielded`,
+    `preview_sweep`, `preview_sweep_from`, and again at signing. The message says to pay a
+    Sapling address and to shield mined coins first. A transparent-funded send to a Sapling
+    address is t->z with Sapling change, as before. `tx::build_and_sign` (t->t) refuses any
+    transaction whose target or expiry is at or above the activation height.
+  - Boundary: `params::expiry_for(network, target, transparent_outputs)`. A transaction
+    with transparent outputs built before activation gets its expiry capped at
+    `activation - 1`, so it is either mined under the old rules or expires; it can never be
+    mined after activation, where it would be invalid. Any transaction's expiry is also capped
+    below a change of consensus branch within its 40-block window (as zcashd does), so a
+    network upgrade with a new branch id needs no further wallet change here.
+    `SendPreview.expiry_height` shows the capped value.
+  - `preview_sweep(to)` and `preview_sweep_from(from, to)` accept a Sapling `to` on every
+    network: all spendable transparent coins into one Sapling output, no change (`kind`
+    "transparent", `is_sweep` true).
+- v3.2, also (NU1, 2026-09-27): the consensus branch id follows the network upgrade schedule.
+  `params::branch_id_for(network, height)` is 0x01524D5A (`ZECNERO_BRANCH_ID`, Genesis) below NU1
+  and 0x02524D5A (`ZECNERO_NU1_BRANCH_ID`) from NU1: Mainnet from height 1, Testnet from
+  `params::TESTNET_NU1_HEIGHT` (25,200, read from the vendored zcash_protocol), Regtest from the
+  node's configured "NU6.2" height, read from `getblockchaininfo` "upgrades" at each sync.
+  Shielded-only is an NU1 rule, so it starts at the same height on every network. The node's
+  `consensus.nextblock` must equal the branch id the wallet expects for the next block, and on
+  Mainnet/Testnet the node's NU1 height must equal the wallet's; otherwise sync fails with
+  "update the wallet or the node". No expiry crosses the branch change. Wallets older than this
+  (0.2.1) cannot sign on the Testnet from block 25,200.

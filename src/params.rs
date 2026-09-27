@@ -20,8 +20,38 @@ use zcash_protocol::consensus::{
 
 use crate::error::WalletError;
 
-/// Zecnero's consensus branch identifier, the bytes "ZMR\x01".
+/// Zecnero's Genesis consensus branch identifier, the bytes "ZMR\x01" (`BranchId::Nu6`):
+/// the Testnet below NU1.
 pub const ZECNERO_BRANCH_ID: u32 = 0x0152_4D5A;
+/// NU1's consensus branch identifier, "ZMR\x02" (`BranchId::Nu6_2`): Mainnet from height 1,
+/// the Testnet from `TESTNET_NU1_HEIGHT`, Regtest from the node's configured "NU6.2" height.
+pub const ZECNERO_NU1_BRANCH_ID: u32 = 0x0252_4D5A;
+/// NU1's Testnet activation height, from the vendored zcash_protocol (a copy of zebra-chain's
+/// `activation_heights::testnet::NU1`).
+pub const TESTNET_NU1_HEIGHT: u32 = zcash_protocol::consensus::ZECNERO_TESTNET_NU1_HEIGHT;
+
+/// NU1's Regtest activation height as the node reports it (`getblockchaininfo` "upgrades"),
+/// 0 = not known yet / never. Process-wide, because Regtest's height is node configuration
+/// and `ZecneroParams` is a plain value; only Regtest reads it.
+static REGTEST_NU1_HEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Records the Regtest node's NU1 activation height (`None`: not configured).
+pub fn set_regtest_nu1_height(h: Option<u32>) {
+    REGTEST_NU1_HEIGHT.store(h.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
+}
+
+fn regtest_nu1_height() -> Option<u32> {
+    Some(REGTEST_NU1_HEIGHT.load(std::sync::atomic::Ordering::SeqCst)).filter(|h| *h > 0)
+}
+
+/// Unit tests that set or depend on the Regtest NU1 height hold this.
+#[cfg(test)]
+pub(crate) static REGTEST_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Whether `id` is one of Zecnero's consensus branch identifiers.
+pub fn is_zecnero_branch(id: u32) -> bool {
+    id == ZECNERO_BRANCH_ID || id == ZECNERO_NU1_BRANCH_ID
+}
 /// SLIP-44 coin type for Zecnero Mainnet (hardened: 0x8000221D).
 pub const MAINNET_COIN_TYPE: u32 = 8733;
 
@@ -30,6 +60,10 @@ pub const COINBASE_MATURITY: u32 = 100;
 /// Hash of zecnerod's built-in Regtest genesis block (observed from `zecnerod` 6.3.0 Regtest,
 /// `getblockchaininfo.bestblockhash` at height 0).
 pub const REGTEST_GENESIS_HASH: &str = "5bf29538fd9818a7968137dff4473f053a7220eef1c66ccdb20210be7db179cb";
+
+/// Shielded-only payments (docs/plans/shielded-only.md) are an NU1 rule: on the Testnet
+/// they start at NU1's activation height.
+pub const TESTNET_SHIELDED_ONLY_HEIGHT: Option<u32> = Some(TESTNET_NU1_HEIGHT);
 
 /// Blocks after which an unmined transaction expires.
 pub const EXPIRY_DELTA: u32 = 40;
@@ -87,6 +121,23 @@ impl Network {
         }
     }
 
+    /// First block from which transparent outputs are allowed only in coinbase, so the wallet
+    /// pays only shielded addresses: Mainnet 1 (from genesis), Testnet the network upgrade's
+    /// activation height. Regtest follows the node's configurable knob, which the wallet
+    /// cannot see: `None` here, see `Wallet::set_shielded_only`.
+    pub fn shielded_only_height(&self) -> Option<u32> {
+        match self {
+            Network::Mainnet => Some(1),
+            Network::Testnet => TESTNET_SHIELDED_ONLY_HEIGHT,
+            Network::Regtest => regtest_nu1_height(),
+        }
+    }
+
+    /// Whether a transaction mined at `height` may not have transparent outputs.
+    pub fn shielded_only_at(&self, height: u32) -> bool {
+        self.shielded_only_height().is_some_and(|a| height >= a)
+    }
+
     pub fn default_rpc_port(&self) -> u16 {
         match self {
             Network::Testnet => 18732,
@@ -116,8 +167,15 @@ impl Parameters for ZecneroParams {
     }
 
     fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
-        // Zecnero's single "Genesis" upgrade at height 1 incorporates Overwinter through NU6.
-        // Later Zcash upgrades (NU6.1, ...) are not part of Zecnero.
+        // Zecnero's "Genesis" upgrade at height 1 incorporates Overwinter through NU6. NU1
+        // (the `Nu6_2` variant, branch 0x02524D5A; `Nu6_1` falls forward to it) activates at
+        // height 1 on Mainnet, at TESTNET_NU1_HEIGHT on the Testnet and at the node's
+        // configured height on Regtest (docs/plans/nu-upgrade.md).
+        let nu1 = match self.0 {
+            Network::Mainnet => Some(1),
+            Network::Testnet => Some(TESTNET_NU1_HEIGHT),
+            Network::Regtest => regtest_nu1_height(),
+        };
         #[allow(unreachable_patterns)]
         match nu {
             NetworkUpgrade::Overwinter
@@ -127,6 +185,7 @@ impl Parameters for ZecneroParams {
             | NetworkUpgrade::Canopy
             | NetworkUpgrade::Nu5
             | NetworkUpgrade::Nu6 => Some(BlockHeight::from_u32(1)),
+            NetworkUpgrade::Nu6_1 | NetworkUpgrade::Nu6_2 => nu1.map(BlockHeight::from_u32),
             _ => None,
         }
     }
@@ -144,14 +203,42 @@ pub fn check_linked_constants() -> Result<(), WalletError> {
         || t.coin_type() != 1
         || ZecneroParams(Network::Mainnet).b58_pubkey_address_prefix() != [0x0B, 0xD3]
         || ZecneroParams(Network::Mainnet).b58_script_address_prefix() != [0x0B, 0xD8]
-        || BranchId::for_height(&ZecneroParams(Network::Mainnet), BlockHeight::from_u32(1)) != BranchId::Nu6
+        || u32::from(BranchId::Nu6_2) != ZECNERO_NU1_BRANCH_ID
+        || BranchId::for_height(&ZecneroParams(Network::Mainnet), BlockHeight::from_u32(1)) != BranchId::Nu6_2
         || BranchId::for_height(&t, BlockHeight::from_u32(1)) != BranchId::Nu6
+        || BranchId::for_height(&t, BlockHeight::from_u32(TESTNET_NU1_HEIGHT)) != BranchId::Nu6_2
+        || BranchId::Nu6_2.orchard_protocol_revision() != BranchId::Nu6.orchard_protocol_revision()
     {
         return Err(WalletError::Internal(format!(
             "this build is linked against a non-Zecnero zcash_protocol (branch {branch:#010x}); refusing to run"
         )));
     }
     Ok(())
+}
+
+/// The expiry height for a transaction built for block `target`: `target + EXPIRY_DELTA`,
+/// capped so the transaction can never be mined under rules it was not built for:
+/// - below any change of consensus branch within the window (as zcashd does at a network
+///   upgrade: a transaction signed for one branch is invalid after the next activates);
+/// - with transparent outputs, below the shielded-only activation height, so a payment
+///   built just before the upgrade expires instead of being mined after it.
+///
+/// Returns `None` when no valid expiry exists (transparent outputs at or after activation).
+pub fn expiry_for(network: Network, target: u32, transparent_outputs: bool) -> Option<u32> {
+    let mut expiry = target + EXPIRY_DELTA;
+    let branch = branch_id_for(network, target);
+    if let Some(h) = (target + 1..=expiry).find(|h| branch_id_for(network, *h) != branch) {
+        expiry = h - 1;
+    }
+    if transparent_outputs {
+        if let Some(a) = network.shielded_only_height() {
+            if target >= a {
+                return None;
+            }
+            expiry = expiry.min(a - 1);
+        }
+    }
+    Some(expiry)
 }
 
 /// Branch ID for a transaction to be mined at `height`.
@@ -172,5 +259,54 @@ mod tests {
         assert_eq!(r.b58_pubkey_address_prefix(), [0x19, 0xC4]);
         assert_eq!(r.b58_secret_key_prefix(), [0xEF]);
         assert_eq!(r.coin_type(), 1);
+    }
+
+    #[test]
+    fn branch_id_per_height() {
+        let _g = REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let b = |n: Network, h: u32| u32::from(branch_id_for(n, h));
+        // Mainnet: NU1 from genesis.
+        assert_eq!(b(Network::Mainnet, 1), ZECNERO_NU1_BRANCH_ID);
+        assert_eq!(b(Network::Mainnet, 1_000_000), ZECNERO_NU1_BRANCH_ID);
+        // Testnet: Genesis below NU1, NU1 at and above.
+        assert_eq!(TESTNET_NU1_HEIGHT, 25_200);
+        assert_eq!(b(Network::Testnet, 1), ZECNERO_BRANCH_ID);
+        assert_eq!(b(Network::Testnet, TESTNET_NU1_HEIGHT - 1), ZECNERO_BRANCH_ID);
+        assert_eq!(b(Network::Testnet, TESTNET_NU1_HEIGHT), ZECNERO_NU1_BRANCH_ID);
+        // Regtest: the node's height; unknown means never.
+        set_regtest_nu1_height(None);
+        assert_eq!(b(Network::Regtest, 10_000), ZECNERO_BRANCH_ID);
+        set_regtest_nu1_height(Some(150));
+        assert_eq!((b(Network::Regtest, 149), b(Network::Regtest, 150)), (ZECNERO_BRANCH_ID, ZECNERO_NU1_BRANCH_ID));
+        assert_eq!(Network::Regtest.shielded_only_height(), Some(150));
+        // No expiry crosses the switch.
+        assert_eq!(expiry_for(Network::Regtest, 140, false), Some(149));
+        assert_eq!(expiry_for(Network::Regtest, 150, false), Some(150 + EXPIRY_DELTA));
+        set_regtest_nu1_height(None);
+        assert!(is_zecnero_branch(0x0152_4D5A) && is_zecnero_branch(0x0252_4D5A) && !is_zecnero_branch(0xc8e7_1055));
+    }
+
+    #[test]
+    fn shielded_only_heights_and_expiry() {
+        let _g = REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(Network::Mainnet.shielded_only_at(1));
+        assert!(!Network::Regtest.shielded_only_at(1_000_000));
+        let a = TESTNET_SHIELDED_ONLY_HEIGHT.expect("set");
+        let t = Network::Testnet;
+        assert!(!t.shielded_only_at(a - 1) && t.shielded_only_at(a));
+        // Far from activation: the usual 40 blocks, with or without transparent outputs.
+        assert_eq!(expiry_for(t, 1000, true), Some(1000 + EXPIRY_DELTA));
+        assert_eq!(expiry_for(t, 1000, false), Some(1000 + EXPIRY_DELTA));
+        // Within 40 blocks of activation, a transparent payment expires just before it.
+        assert_eq!(expiry_for(t, a - 10, true), Some(a - 1));
+        assert_eq!(expiry_for(t, a - 1, true), Some(a - 1));
+        // Without transparent outputs, still never across NU1's branch change.
+        assert_eq!(expiry_for(t, a - 10, false), Some(a - 1));
+        // At and after activation: no transparent outputs at all.
+        assert_eq!(expiry_for(t, a, true), None);
+        assert_eq!(expiry_for(t, a + 5, false), Some(a + 5 + EXPIRY_DELTA));
+        assert_eq!(expiry_for(Network::Mainnet, 7, true), None);
+        set_regtest_nu1_height(None);
+        assert_eq!(expiry_for(Network::Regtest, 7, true), Some(7 + EXPIRY_DELTA));
     }
 }
