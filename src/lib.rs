@@ -3,6 +3,7 @@
 
 pub mod error;
 pub mod keys;
+pub mod multisig;
 pub mod params;
 pub mod rpc;
 pub mod sapling;

@@ -16,6 +16,10 @@ path = "src/lib.rs"
 name = "zecnero-wallet"
 path = "src/bin/zecnero-wallet.rs"
 
+[[bin]]
+name = "zecnero-multisig"
+path = "src/bin/zecnero-multisig.rs"
+
 [dependencies]
 # Consensus constants (branch ID 0x01524D5A, N1/N3/nm/n2 prefixes) come from the vendored
 # zcash_protocol in zecnerod via [patch.crates-io] below.
@@ -29,6 +33,9 @@ bech32 = "0.11"
 jubjub = "0.10"
 zcash_transparent = { version = "0.10", features = ["transparent-inputs"] }
 zcash_address = "0.13"
+# Script interpreter and standard-script solver (already used by zcash_transparent); the
+# multisig tool runs each signed input through it before broadcasting.
+zcash_script = { version = "0.4", default-features = false, features = ["std", "signature-validation"] }
 sapling = { package = "sapling-crypto", version = "0.7" }
 orchard = { version = "=0.15.3", default-features = false }
 zip32 = "0.2"
@@ -56,6 +63,8 @@ fs2 = "0.4"
 
 [dev-dependencies]
 tempfile = "3"
+# regtest_multisig drives the CLI's hidden key prompt through a pseudo-terminal.
+libc = "0.2"
 
 [patch.crates-io]
 zcash_protocol = { path = "../zecnerod/vendor/zcash_protocol" }

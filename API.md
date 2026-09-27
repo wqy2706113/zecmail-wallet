@@ -1,6 +1,6 @@
 # zecnero-wallet library API (for the Tauri command layer)
 
-Status: **v3.0** (2026-09-26). The body below describes v1.3; every change since then is in the
+Status: **v3.1** (2026-09-26). The body below describes v1.3; every change since then is in the
 changelog at the bottom, and v3.0 there is the current contract for node modes, syncing and the
 send gate. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
 
@@ -230,6 +230,7 @@ pub enum WalletError {
     NonLoopbackRpc(String),
     Rpc { code: i64, message: String },   // node rejected (e.g. sendrawtransaction)
     Io(String),
+    Refused(String),                  // v3.1: a multisig check refused (see changelog)
     Internal(String),
 }
 ```
@@ -436,3 +437,12 @@ Otherwise `WalletError::NotSynced(reason)`.
     10.6 -> 4,355 blocks/s from Windows, 3,406 -> 11,354 on Linux.
   - A node more than 20 blocks behind the wallet is treated as lagging (`NotSynced`), not as a
     reorg: the wallet keeps its state.
+- v3.1 (2026-09-26), additive only:
+  - New module `zecnero_wallet::multisig` behind the `zecnero-multisig` binary: spending from a
+    P2SH m-of-n address with a partially signed transaction file (JSON, `format`
+    `"zecnero-multisig-pst"`, `version` 1). `Multisig::{parse, from_pubkeys, address,
+    check_address}`, `find_key_order`, `fetch_utxos`, `plan`, `create`, `review`, `sign`,
+    `combine`, `finalize`. The GUI does not use it.
+  - New error `WalletError::Refused(String)` (kind `"Refused"`): a multisig check refused
+    (wrong or duplicate key, a file that does not match its transaction, missing signatures,
+    the Mainnet coinbase rule). No existing function returns it.

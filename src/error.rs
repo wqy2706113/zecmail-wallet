@@ -69,6 +69,10 @@ pub enum WalletError {
     ParamsDownload(String),
     #[error("I/O error: {0}")]
     Io(String),
+    /// A check refused the operation (multisig tool: wrong key, altered file, missing
+    /// signatures, a consensus rule).
+    #[error("refused: {0}")]
+    Refused(String),
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -106,6 +110,7 @@ impl WalletError {
             Rpc { .. } => "Rpc",
             ParamsDownload(_) => "ParamsDownload",
             Io(_) => "Io",
+            Refused(_) => "Refused",
             Internal(_) => "Internal",
         }
     }
