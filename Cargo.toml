@@ -1,6 +1,6 @@
 [package]
 name = "zecnero-wallet"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version = "1.85"
 description = "Zecnero wallet library and CLI (transparent and Sapling): public node, your own zecnerod or a node URL"

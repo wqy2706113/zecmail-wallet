@@ -1,5 +1,12 @@
 # zecnero-wallet status
 
+## 0.2.2 (NU1 release, not yet built or uploaded)
+
+The shielded-only / NU1 wallet is 0.2.2. The released 0.2.1 fails at NU1 (it expects branch id
+01524d5a), so the upgrade needs its own number; Orchard stays 0.3.0 (branch ws-b/orchard-lib).
+Only the crate version changed here. The README badge and download links still name 0.2.1 until
+0.2.2 is built, signed and uploaded (switch them in the release commit, together with the site).
+
 ## zecnero-multisig (2026-09-26): spending from the founder P2SH (2-of-3)
 
 A second binary, `zecnero-multisig`, and the library module `multisig` (API v3.1). It spends
