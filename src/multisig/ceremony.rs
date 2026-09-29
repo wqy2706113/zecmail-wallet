@@ -98,6 +98,20 @@ pub fn dice_to_entropy(rolls: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
     Ok(n)
 }
 
+/// 32 bytes of entropy from the operating system's random number generator (`getrandom`
+/// on Linux), for `keygen --random` (Testnet and Regtest rehearsals).
+pub fn os_entropy() -> Result<Zeroizing<[u8; 32]>> {
+    use rand::RngCore;
+    let mut n = Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut n[..])
+        .map_err(|e| WalletError::Internal(format!("the operating system's random number generator failed: {e}")))?;
+    if n.iter().all(|b| *b == 0) {
+        return Err(WalletError::Internal("the operating system's random number generator returned zeros".into()));
+    }
+    Ok(n)
+}
+
 /// A warning when the face counts are implausible for a fair die (a roll typed wrongly, a
 /// loaded die, or not rolling at all). Expected count per face 16.5; a fair die gives a count
 /// outside 4..=32 with probability about 1e-4 per face.

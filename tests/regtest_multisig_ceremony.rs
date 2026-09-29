@@ -385,3 +385,36 @@ fn founder_ceremony_and_spend_offline_signers() {
     assert_eq!(bc.total, change2, "exact shielded change");
     let _ = &mut wb;
 }
+
+/// `keygen --random` (Testnet rehearsals): 24 words from the OS random number generator,
+/// shown on the terminal only; the words give back the same key; refused on Mainnet and
+/// without a terminal. No node needed.
+#[test]
+fn keygen_random_testnet_rehearsal() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = dir.path().join("key.txt");
+    let (ok, text) = run_tty(false, &["--network", "testnet", "keygen", "--random", "--out", rec.to_str().unwrap()], &[("Press Enter", "")]);
+    assert!(ok, "{text}");
+    assert!(text.contains("256 bits from the operating system's random number generator"), "{text}");
+    let words: Vec<String> = (1..=24)
+        .map(|n| text.lines().find_map(|l| l.trim_start().strip_prefix(&format!("{n}. "))).unwrap_or_else(|| panic!("word {n}")).trim().to_string())
+        .collect();
+    let pk = field(&text, "Public key:");
+    assert_eq!(field(&text, "Derivation path:"), "m/44'/1'/0'/0/0");
+    assert!(field(&text, "Address:").starts_with("nm"));
+    let saved = std::fs::read_to_string(&rec).unwrap();
+    assert!(saved.contains(&pk) && !words.iter().any(|w| saved.split_whitespace().any(|s| s == w)), "{saved}");
+    // The same words give the same key.
+    let (ok, text) = run_tty(false, &["--network", "testnet", "verify-seed", "--expect-pubkey", &pk], &refs(&seed_answers(&words, true)));
+    assert!(ok && text.contains(&format!("MATCH: this seed is the key {pk}")), "{text}");
+    // Two runs never give the same words.
+    let (ok, text2) = run_tty(false, &["--network", "testnet", "keygen", "--random"], &[("Press Enter", "")]);
+    assert!(ok && field(&text2, "Public key:") != pk, "{text2}");
+    // Mainnet: dice only. No terminal (output redirected): refused before anything is made.
+    let (ok, text) = run_tty(false, &["--network", "mainnet", "keygen", "--random"], &[]);
+    assert!(!ok && text.contains("Mainnet keys are made with --dice"), "{text}");
+    let (ok, text) = run(false, &["--network", "testnet", "keygen", "--random"]);
+    assert!(!ok && text.contains("no terminal") && !text.contains("Public key"), "{text}");
+    let (ok, text) = run(false, &["--network", "testnet", "keygen", "--random", "--dice"]);
+    assert!(!ok && text.contains("cannot be used with"), "{text}");
+}

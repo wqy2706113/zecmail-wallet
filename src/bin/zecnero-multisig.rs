@@ -132,14 +132,19 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Make a 24-word seed from 99 dice rolls and print its key's public key and address
-    /// (offline).
+    /// Make a 24-word seed from 99 dice rolls (or, on Testnet and Regtest, from the
+    /// operating system's random number generator) and print its key's public key and
+    /// address (offline). The words are printed to the terminal only.
     Keygen {
-        /// Required: the entropy comes from 99 rolls of a six-sided die, typed at a prompt.
-        #[arg(long, required = true)]
+        /// The entropy comes from 99 rolls of a six-sided die, typed at a prompt.
+        #[arg(long, required_unless_present = "random", conflicts_with = "random")]
         dice: bool,
-        /// Show the rolls as they are typed (default: hidden).
+        /// Testnet and Regtest only (rehearsals): the entropy is 256 bits from the operating
+        /// system's random number generator (getrandom), no dice. Refused on Mainnet.
         #[arg(long)]
+        random: bool,
+        /// Show the rolls as they are typed (default: hidden).
+        #[arg(long, requires = "dice")]
         echo: bool,
         /// Also write the public key record (network, path, public key, address; no
         /// secrets) to this file. Nothing is written otherwise.
@@ -160,7 +165,7 @@ enum Cmd {
     },
 }
 
-const WORKFLOW: &str = "Key ceremony (offline): `keygen --dice` per key holder -> `verify-seed` of each \
+const WORKFLOW: &str = "Key ceremony (offline): `keygen --dice` (or `keygen --random` for a Testnet rehearsal) per key holder -> `verify-seed` of each \
 backup -> `redeem-script --out kit.txt`.\n\
 Spending: `create` (needs a node) -> `sign --seed-prompt` (or --key-prompt) by each key holder, \
 offline, on the same file in turn or on copies with --out and then `combine` -> `broadcast` \
@@ -308,6 +313,19 @@ fn read_seed() -> Result<SeedPhrase, WalletError> {
     })
 }
 
+/// keygen prints the seed words to standard output: refuse unless that is a terminal, so
+/// they never land in a file or a pipe (`keygen > file`, `keygen | tee file`).
+fn need_terminal_output() -> Result<(), WalletError> {
+    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+        return Err(WalletError::Refused(
+            "no terminal: keygen shows the seed words on a terminal only; run it in a terminal window without redirecting \
+             or piping its output (no '>', no '| tee')"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn clear_screen() {
     // Clear the screen and the scrollback, so the words do not stay on the terminal.
     print!("\x1b[H\x1b[2J\x1b[3J");
@@ -443,7 +461,11 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                 println!("  (the fee includes {} zatoshis of change too small for an output)", plan.dust_to_fee);
             }
             pst.save(out, false)?;
-            println!("Saved {} (unsigned). Each key holder now runs: zecnero-multisig sign {} --key-prompt", out.display(), out.display());
+            println!(
+                "Saved {} (unsigned). Each key holder now runs, offline: zecnero-multisig sign {} --seed-prompt (or --key-prompt)",
+                out.display(),
+                out.display()
+            );
         }
         Cmd::Sign { file, key_prompt: _, seed_prompt, expect_change, out } => {
             let (mut p, r) = load_reviewed(cli, file)?;
@@ -569,25 +591,39 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                 println!("Recovery kit (no secrets) saved to {}.", o.display());
             }
         }
-        Cmd::Keygen { dice: _, echo, out } => {
+        Cmd::Keygen { dice: _, random, echo, out } => {
             let network = network_of(cli)?;
+            if *random && network == Network::Mainnet {
+                return Err(WalletError::Refused(
+                    "--random is for Testnet and Regtest rehearsals; Mainnet keys are made with --dice (docs/plans/founder-ceremony.md)".into(),
+                ));
+            }
             if let Some(o) = out {
                 if o.exists() {
                     return Err(WalletError::FileExists(o.clone()));
                 }
             }
+            need_terminal_output()?;
             println!("Key ceremony, {network}. Key path {}. This command never uses the network.", ceremony::key_path(network));
-            let rolls = read_rolls(*echo)?;
-            if let Some(w) = ceremony::dice_warning(&rolls) {
-                println!("WARNING: {w}");
-            }
-            let entropy = ceremony::dice_to_entropy(&rolls)?;
-            drop(rolls);
+            let entropy = if *random {
+                println!("Entropy: 256 bits from the operating system's random number generator (getrandom).");
+                ceremony::os_entropy()?
+            } else {
+                let rolls = read_rolls(*echo)?;
+                if let Some(w) = ceremony::dice_warning(&rolls) {
+                    println!("WARNING: {w}");
+                }
+                ceremony::dice_to_entropy(&rolls)?
+            };
             let seed = ceremony::mnemonic_from_entropy(&entropy)?;
             drop(entropy);
             let key = CeremonyKey::from_seed(network, &seed)?;
             println!();
-            println!("Your 24 words. Write them down in order (on steel), then check them with verify-seed:");
+            if *random {
+                println!("Your 24 words. Write them down in order (on paper for a rehearsal), then check them with verify-seed:");
+            } else {
+                println!("Your 24 words. Write them down in order (on steel), then check them with verify-seed:");
+            }
             {
                 let words = Zeroizing::new(seed.words());
                 for (i, w) in words.iter().enumerate() {

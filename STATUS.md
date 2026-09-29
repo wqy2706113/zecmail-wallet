@@ -7,6 +7,22 @@ The shielded-only / NU1 wallet is 0.2.2. The released 0.2.1 fails at NU1 (it exp
 Only the crate version changed here. The README badge and download links still name 0.2.1 until
 0.2.2 is built, signed and uploaded (switch them in the release commit, together with the site).
 
+## zecnero-multisig: keygen --random for Testnet rehearsals (2026-09-29)
+
+```sh
+zecnero-multisig --network testnet keygen --random [--out key-1.txt]   # 256 bits from getrandom, no dice
+```
+- `--random` takes the 32 bytes of BIP-39 entropy from the operating system's random number
+  generator (`rand::rngs::OsRng`, the `getrandom` system call on Linux) instead of 99 dice
+  rolls. Testnet and Regtest only: refused on Mainnet, whose keys are made with `--dice`.
+  Same key path, output, screen clearing and optional public `--out` record as `--dice`.
+- keygen (both modes) now refuses to run unless standard input and output are a terminal, so
+  the 24 words never go into a file or a pipe (`keygen > f`, `keygen | tee f`).
+- `create` names `sign --seed-prompt` (or `--key-prompt`) as the next step.
+- Test: `cargo test --release --test regtest_multisig_ceremony keygen_random` (no node):
+  words on the terminal, `--out` record without words, verify-seed MATCH from 4-letter words,
+  two runs differ, Mainnet refused, no terminal refused, `--random` with `--dice` refused.
+
 ## zecnero-multisig offline ceremony (2026-09-27): dice keys, seed signing, static binary
 
 For the Mainnet founder 2-of-3 on Tails; procedure in docs/plans/founder-ceremony.md (docs
