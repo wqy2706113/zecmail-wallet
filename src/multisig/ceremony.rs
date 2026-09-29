@@ -1,5 +1,12 @@
 //! The offline key ceremony for a multisig's keys (the founder 2-of-3): a 24-word seed from
-//! 99 dice rolls, the one transparent key each seed stands for, and the public recovery kit.
+//! 99 dice rolls or from the operating system's random number generator, the one transparent
+//! key each seed stands for, and the public recovery kit.
+//!
+//! The entropy source of each key ([`EntropySource`]) is shown and written into its public
+//! key record (`entropy: dice` / `entropy: os-rng`). Dice need nothing but the rolls and can
+//! be checked by hand; the OS generator ([`os_entropy`], getrandom(2) with no fallback) needs
+//! trust in the computer and the program. On Mainnet the tool asks for
+//! [`MAINNET_OS_RNG_CONFIRMATION`] typed at the terminal before using the OS generator.
 //!
 //! # Dice to entropy
 //!
@@ -98,18 +105,112 @@ pub fn dice_to_entropy(rolls: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
     Ok(n)
 }
 
-/// 32 bytes of entropy from the operating system's random number generator (`getrandom`
-/// on Linux), for `keygen --random` (Testnet and Regtest rehearsals).
+/// Where a ceremony key's 256 bits of entropy came from. keygen shows it and writes it into
+/// the public key record (`entropy: dice` or `entropy: os-rng`), so the ceremony log says how
+/// each key was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntropySource {
+    /// 99 rolls of a six-sided die, typed at a hidden prompt ([`dice_to_entropy`]).
+    Dice,
+    /// The operating system's random number generator ([`os_entropy`]).
+    OsRng,
+}
+
+impl EntropySource {
+    /// The token in the key record: `dice` or `os-rng`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EntropySource::Dice => "dice",
+            EntropySource::OsRng => "os-rng",
+        }
+    }
+
+    /// One line for the screen, naming the source exactly.
+    pub fn describe(self) -> &'static str {
+        match self {
+            EntropySource::Dice => {
+                "dice: 99 rolls of a six-sided die, read as one base-6 number and used directly as the 256-bit BIP-39 entropy"
+            }
+            #[cfg(target_os = "linux")]
+            EntropySource::OsRng => {
+                "os-rng: 32 bytes (256 bits) from the Linux kernel's random number generator through the getrandom \
+                 system call (flags 0: it waits until the kernel generator is seeded), used directly as the BIP-39 \
+                 entropy; no dice, no fallback"
+            }
+            #[cfg(not(target_os = "linux"))]
+            EntropySource::OsRng => "os-rng: 32 bytes (256 bits) from the operating system's random number generator, no dice",
+        }
+    }
+}
+
+/// What must be typed at the terminal before `keygen --random` makes a Mainnet key.
+pub const MAINNET_OS_RNG_CONFIRMATION: &str = "MAINNET";
+
+/// Mainnet keys from the operating system's generator are made only where [`os_entropy`]
+/// calls getrandom(2) directly, with no fallback (Linux, which is what Tails runs).
+pub const MAINNET_OS_RNG_SUPPORTED: bool = cfg!(target_os = "linux");
+
+/// True when the line typed at the confirmation prompt is exactly
+/// [`MAINNET_OS_RNG_CONFIRMATION`] (capitals; surrounding spaces and the line end ignored).
+pub fn mainnet_os_rng_confirmed(typed: &str) -> bool {
+    typed.trim() == MAINNET_OS_RNG_CONFIRMATION
+}
+
+/// 32 bytes of entropy from the operating system's random number generator, for
+/// `keygen --random`. On Linux this is the getrandom(2) system call with flags 0 (it blocks
+/// until the kernel's generator is initialised, then never blocks), called directly: any
+/// error, including a kernel without getrandom, fails with no key made and no fallback to
+/// /dev/urandom or anything else. All zeros (a broken generator) fails too.
 pub fn os_entropy() -> Result<Zeroizing<[u8; 32]>> {
-    use rand::RngCore;
     let mut n = Zeroizing::new([0u8; 32]);
-    rand::rngs::OsRng
-        .try_fill_bytes(&mut n[..])
-        .map_err(|e| WalletError::Internal(format!("the operating system's random number generator failed: {e}")))?;
+    fill_os_random(&mut n[..])?;
     if n.iter().all(|b| *b == 0) {
-        return Err(WalletError::Internal("the operating system's random number generator returned zeros".into()));
+        return Err(WalletError::Internal("the operating system's random number generator returned zeros; no key was made".into()));
     }
     Ok(n)
+}
+
+#[cfg(target_os = "linux")]
+fn fill_os_random(buf: &mut [u8]) -> Result<()> {
+    let mut got = 0;
+    while got < buf.len() {
+        let rest = &mut buf[got..];
+        // SAFETY: getrandom writes at most rest.len() bytes into rest.
+        let r = unsafe { libc::getrandom(rest.as_mut_ptr().cast(), rest.len(), 0) };
+        if r < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(WalletError::Internal(format!("getrandom failed ({e}); no key was made")));
+        }
+        if r == 0 {
+            return Err(WalletError::Internal("getrandom returned no bytes; no key was made".into()));
+        }
+        got += r as usize;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fill_os_random(buf: &mut [u8]) -> Result<()> {
+    use rand::RngCore;
+    rand::rngs::OsRng
+        .try_fill_bytes(buf)
+        .map_err(|e| WalletError::Internal(format!("the operating system's random number generator failed ({e}); no key was made")))
+}
+
+/// The public key record keygen writes with `--out`: network, path, public key, address and
+/// entropy source. Nothing secret.
+pub fn key_record(key: &CeremonyKey, entropy: EntropySource) -> String {
+    format!(
+        "network: {}\npath: {}\npubkey: {}\naddress: {}\nentropy: {}\n",
+        key.network,
+        key.path,
+        key.pubkey,
+        key.address,
+        entropy.as_str()
+    )
 }
 
 /// A warning when the face counts are implausible for a fair die (a roll typed wrongly, a
@@ -329,6 +430,44 @@ mod tests {
             let ms = Multisig::from_pubkeys(2, &pks).unwrap();
             assert_eq!(hex::encode(&ms.script), want["redeem_script"].as_str().unwrap());
             assert_eq!(ms.address(net), want["address"].as_str().unwrap(), "{key}");
+        }
+    }
+
+    #[test]
+    fn os_entropy_is_fresh() {
+        let a = os_entropy().unwrap();
+        let b = os_entropy().unwrap();
+        assert_ne!(*a, *b);
+        assert_ne!(*a, [0u8; 32]);
+        assert_eq!(mnemonic_from_entropy(&a).unwrap().words().len(), SEED_WORDS);
+    }
+
+    #[test]
+    fn mainnet_confirmation_is_exact() {
+        assert!(mainnet_os_rng_confirmed("MAINNET"));
+        assert!(mainnet_os_rng_confirmed("MAINNET\n"));
+        assert!(mainnet_os_rng_confirmed("  MAINNET \r\n"));
+        for no in ["", "\n", "mainnet", "Mainnet", "yes", "y", "MAINNET!", "MAIN NET", "TESTNET", "MAINNETMAINNET"] {
+            assert!(!mainnet_os_rng_confirmed(no), "{no:?}");
+        }
+        assert_eq!(MAINNET_OS_RNG_SUPPORTED, cfg!(target_os = "linux"));
+    }
+
+    /// The public record names the entropy source and carries nothing secret.
+    #[test]
+    fn key_record_names_the_entropy_source() {
+        let seed = mnemonic_from_entropy(&[7u8; 32]).unwrap();
+        let k = CeremonyKey::from_seed(Network::Mainnet, &seed).unwrap();
+        for (src, token) in [(EntropySource::Dice, "dice"), (EntropySource::OsRng, "os-rng")] {
+            let rec = key_record(&k, src);
+            assert_eq!(
+                rec,
+                format!("network: Mainnet\npath: m/44'/8733'/0'/0/0\npubkey: {}\naddress: {}\nentropy: {token}\n", k.pubkey, k.address)
+            );
+            assert!(src.describe().starts_with(token));
+            let words = seed.words();
+            assert!(!words.windows(2).any(|w| rec.contains(&w.join(" "))));
+            assert!(!rec.contains(&hex::encode(k.secret().secret_bytes())));
         }
     }
 

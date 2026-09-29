@@ -7,6 +7,47 @@ The shielded-only / NU1 wallet is 0.2.2. The released 0.2.1 fails at NU1 (it exp
 Only the crate version changed here. The README badge and download links still name 0.2.1 until
 0.2.2 is built, signed and uploaded (switch them in the release commit, together with the site).
 
+## zecnero-multisig: keygen --random on Mainnet, behind a typed confirmation (2026-09-29)
+
+```sh
+zecnero-multisig --network mainnet keygen --random [--out key-1.txt]   # asks for MAINNET first
+zecnero-multisig --network mainnet keygen --dice   [--out key-1.txt]   # unchanged
+```
+Mainnet keys can now be made from the operating system's random number generator as well as
+from dice. Design (the key holder chooses per key; the choice is public):
+- Same safeguards as the Testnet `--random`: keygen runs only when standard input and output
+  are a terminal (so `> file`, `| tee` and pipes are refused before anything is made); the 24
+  words are shown on the terminal only, then the screen and scrollback are cleared; checking
+  is by `verify-seed` (hidden word-by-word prompt); only public data is ever written (`--out`).
+- Mainnet only, before any entropy is read: the screen names the entropy source, says the key
+  is only as good as this computer and program, names the dice alternative, discards anything
+  already typed or pasted but not yet read (tcflush of the terminal input), and asks the key
+  holder to type `MAINNET` (capitals). Anything else ends with "not confirmed ... no key was
+  made". There is no flag, environment variable or build option that skips the question, in
+  any build; the tests answer it through a pseudo-terminal like a person. `--random` must be
+  given explicitly (keygen has no default source), so a Mainnet OS-RNG key takes the flag, a
+  terminal, and MAINNET typed after the question appears.
+- Entropy: 32 bytes from `getrandom(2)` with flags 0, called directly (libc), on every network:
+  it waits until the kernel generator is seeded; any error (including ENOSYS on a kernel
+  without getrandom) or all-zero output fails with no key made; no fallback to /dev/urandom.
+  Mainnet `--random` is refused on non-Linux builds (the Windows build of the crate keeps
+  `OsRng` for Testnet/Regtest rehearsals only).
+- The source is on screen (`Entropy source: ...` before, `Entropy: os-rng|dice` with the public
+  key) and in the public key record as a last line, `entropy: os-rng` or `entropy: dice`, so the
+  ceremony log shows how each key was made. Existing readers (`sed -n 's/^pubkey: //p'`) are
+  unaffected.
+- `--dice` is unchanged on all networks apart from the two entropy lines.
+
+Tests: `cargo test --release --lib` 58 (new: os_entropy_is_fresh, mainnet_confirmation_is_exact,
+key_record_names_the_entropy_source); `cargo test --release --test regtest_multisig_ceremony
+keygen_random` (no node): keygen_random_mainnet_needs_typed_confirmation (no terminal refused;
+stdin a terminal but stdout redirected to a file refused with MAINNET typed ahead, file empty,
+for Mainnet/Testnet --random and Mainnet --dice; "", yes, mainnet, Mainnet, "MAINNET please"
+refused with no words and no record; MAINNET typed before the program started is discarded;
+MAINNET at the question makes an N1... key at m/44'/8733'/0'/0/0 with record `entropy: os-rng`
+and no words, verify-seed MATCH; Mainnet --dice of vector 1 gives the vector key, record
+`entropy: dice`, no question). Positive control: without the tcflush the type-ahead case fails.
+
 ## zecnero-multisig: keygen --random for Testnet rehearsals (2026-09-29)
 
 ```sh
@@ -14,7 +55,8 @@ zecnero-multisig --network testnet keygen --random [--out key-1.txt]   # 256 bit
 ```
 - `--random` takes the 32 bytes of BIP-39 entropy from the operating system's random number
   generator (`rand::rngs::OsRng`, the `getrandom` system call on Linux) instead of 99 dice
-  rolls. Testnet and Regtest only: refused on Mainnet, whose keys are made with `--dice`.
+  rolls. Testnet and Regtest only: refused on Mainnet, whose keys are made with `--dice`
+  (superseded above: Mainnet allows it after a typed confirmation).
   Same key path, output, screen clearing and optional public `--out` record as `--dice`.
 - keygen (both modes) now refuses to run unless standard input and output are a terminal, so
   the 24 words never go into a file or a pipe (`keygen > f`, `keygen | tee f`).

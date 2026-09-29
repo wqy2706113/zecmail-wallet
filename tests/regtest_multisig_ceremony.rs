@@ -59,10 +59,31 @@ fn run(offline: bool, args: &[&str]) -> (bool, String) {
 
 /// Runs the CLI on a new pseudo-terminal, answering each prompt in `answers` in turn.
 fn run_tty(offline: bool, args: &[&str], answers: &[(&str, &str)]) -> (bool, String) {
+    run_tty_with(offline, args, None, None, answers)
+}
+
+/// `run_tty`, plus: `typed_ahead` is typed on the terminal before the program starts, and
+/// with `stdout` the program's standard output goes to that file instead of the terminal
+/// (standard input and error stay on the terminal).
+fn run_tty_with(
+    offline: bool,
+    args: &[&str],
+    typed_ahead: Option<&str>,
+    stdout: Option<&std::fs::File>,
+    answers: &[(&str, &str)],
+) -> (bool, String) {
+    use std::os::fd::AsRawFd;
     let (mut master, mut slave) = (0, 0);
     // SAFETY: openpty writes two file descriptors; null name/termios/winsize are allowed.
     let rc = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) };
     assert_eq!(rc, 0, "openpty");
+    // SAFETY: we own this descriptor.
+    let mut m = unsafe { std::fs::File::from_raw_fd(master) };
+    if let Some(t) = typed_ahead {
+        // Queued as terminal input before the program exists.
+        m.write_all(t.as_bytes()).unwrap();
+    }
+    let out_fd = stdout.map(|f| f.as_raw_fd());
     let mut cmd = command(offline, args);
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
@@ -73,6 +94,9 @@ fn run_tty(offline: bool, args: &[&str], answers: &[(&str, &str)]) -> (bool, Str
             for fd in 0..3 {
                 libc::dup2(slave, fd);
             }
+            if let Some(o) = out_fd {
+                libc::dup2(o, 1);
+            }
             if slave > 2 {
                 libc::close(slave);
             }
@@ -80,9 +104,8 @@ fn run_tty(offline: bool, args: &[&str], answers: &[(&str, &str)]) -> (bool, Str
         });
     }
     let mut child = cmd.spawn().unwrap();
-    // SAFETY: we own these descriptors.
+    // SAFETY: we own this descriptor.
     unsafe { libc::close(slave) };
-    let mut m = unsafe { std::fs::File::from_raw_fd(master) };
     let (mut out, mut next, mut searched, mut buf) = (String::new(), 0, 0, [0u8; 4096]);
     loop {
         match m.read(&mut buf) {
@@ -387,34 +410,114 @@ fn founder_ceremony_and_spend_offline_signers() {
 }
 
 /// `keygen --random` (Testnet rehearsals): 24 words from the OS random number generator,
-/// shown on the terminal only; the words give back the same key; refused on Mainnet and
-/// without a terminal. No node needed.
+/// shown on the terminal only; the words give back the same key; the record says
+/// `entropy: os-rng`; refused without a terminal. No node needed.
 #[test]
 fn keygen_random_testnet_rehearsal() {
     let dir = tempfile::tempdir().unwrap();
     let rec = dir.path().join("key.txt");
     let (ok, text) = run_tty(false, &["--network", "testnet", "keygen", "--random", "--out", rec.to_str().unwrap()], &[("Press Enter", "")]);
     assert!(ok, "{text}");
-    assert!(text.contains("256 bits from the operating system's random number generator"), "{text}");
-    let words: Vec<String> = (1..=24)
-        .map(|n| text.lines().find_map(|l| l.trim_start().strip_prefix(&format!("{n}. "))).unwrap_or_else(|| panic!("word {n}")).trim().to_string())
-        .collect();
+    assert!(text.contains("Entropy source: os-rng: 32 bytes (256 bits) from the Linux kernel's random number generator"), "{text}");
+    assert!(!text.contains("Type MAINNET"), "no Mainnet confirmation on the Testnet: {text}");
+    let words = words_of_screen(&text);
     let pk = field(&text, "Public key:");
     assert_eq!(field(&text, "Derivation path:"), "m/44'/1'/0'/0/0");
     assert!(field(&text, "Address:").starts_with("nm"));
     let saved = std::fs::read_to_string(&rec).unwrap();
     assert!(saved.contains(&pk) && !words.iter().any(|w| saved.split_whitespace().any(|s| s == w)), "{saved}");
+    assert!(saved.ends_with("entropy: os-rng\n") && saved.starts_with("network: Testnet\n"), "{saved}");
     // The same words give the same key.
     let (ok, text) = run_tty(false, &["--network", "testnet", "verify-seed", "--expect-pubkey", &pk], &refs(&seed_answers(&words, true)));
     assert!(ok && text.contains(&format!("MATCH: this seed is the key {pk}")), "{text}");
     // Two runs never give the same words.
     let (ok, text2) = run_tty(false, &["--network", "testnet", "keygen", "--random"], &[("Press Enter", "")]);
     assert!(ok && field(&text2, "Public key:") != pk, "{text2}");
-    // Mainnet: dice only. No terminal (output redirected): refused before anything is made.
-    let (ok, text) = run_tty(false, &["--network", "mainnet", "keygen", "--random"], &[]);
-    assert!(!ok && text.contains("Mainnet keys are made with --dice"), "{text}");
+    // No terminal (output redirected): refused before anything is made. (Mainnet --random:
+    // keygen_random_mainnet_needs_typed_confirmation.)
     let (ok, text) = run(false, &["--network", "testnet", "keygen", "--random"]);
     assert!(!ok && text.contains("no terminal") && !text.contains("Public key"), "{text}");
     let (ok, text) = run(false, &["--network", "testnet", "keygen", "--random", "--dice"]);
     assert!(!ok && text.contains("cannot be used with"), "{text}");
+}
+
+fn words_of_screen(text: &str) -> Vec<String> {
+    (1..=24)
+        .map(|n| text.lines().find_map(|l| l.trim_start().strip_prefix(&format!("{n}. "))).unwrap_or_else(|| panic!("word {n}")).trim().to_string())
+        .collect()
+}
+
+/// `keygen --random` on Mainnet: only on a terminal, only after the entropy source is shown
+/// and MAINNET is typed at the terminal after the question (type-ahead is discarded); the
+/// record says `entropy: os-rng`, `--dice` records `entropy: dice`. No node needed.
+#[test]
+fn keygen_random_mainnet_needs_typed_confirmation() {
+    const ASK: &str = "Type MAINNET (capitals) and Enter to make the key; anything else stops: ";
+    let dir = tempfile::tempdir().unwrap();
+    let rec = dir.path().join("key.txt");
+    let recs = rec.to_str().unwrap();
+    let args = ["--network", "mainnet", "keygen", "--random", "--out", recs];
+
+    // No terminal at all: refused before anything is shown or made.
+    let (ok, text) = run(false, &args);
+    assert!(!ok && text.contains("no terminal") && !text.contains("Entropy source") && !text.contains("Public key"), "{text}");
+    assert!(!rec.exists());
+
+    // Typed at a terminal but standard output redirected to a file (`keygen > file`), even
+    // with MAINNET typed: refused before the question, nothing in the file.
+    for a in [&args[..], &["--network", "testnet", "keygen", "--random"][..], &["--network", "mainnet", "keygen", "--dice"][..]] {
+        let captured = dir.path().join("stdout.txt");
+        let f = std::fs::File::create(&captured).unwrap();
+        let (ok, text) = run_tty_with(false, a, Some("MAINNET\n"), Some(&f), &[]);
+        let out = std::fs::read_to_string(&captured).unwrap();
+        assert!(!ok && text.contains("no terminal"), "{text}");
+        assert!(out.is_empty(), "nothing on the redirected standard output: {out}");
+        assert!(!text.contains("Public key") && !text.contains(" 1. "), "{text}");
+        std::fs::remove_file(&captured).unwrap();
+    }
+    assert!(!rec.exists());
+
+    // Anything but MAINNET at the question: refused, no words, no key, no record.
+    for answer in ["", "yes", "mainnet", "Mainnet", "MAINNET please"] {
+        let (ok, text) = run_tty(false, &args, &[(ASK, answer)]);
+        assert!(!ok, "{answer:?}: {text}");
+        assert!(text.contains("Entropy source: os-rng") && text.contains("not confirmed (MAINNET was not typed): no key was made"), "{text}");
+        assert!(!text.contains("Your 24 words") && !text.contains("Public key") && !text.contains(" 1. "), "{text}");
+        assert!(!rec.exists());
+    }
+    // MAINNET typed before the program started (a pasted block) does not count: it is
+    // discarded, and the answer typed at the question decides.
+    let (ok, text) = run_tty_with(false, &args, Some("MAINNET\nMAINNET\n"), None, &[(ASK, "no")]);
+    assert!(!ok && text.contains("no key was made") && !text.contains("Public key"), "{text}");
+    assert!(!rec.exists());
+
+    // MAINNET typed at the question: a Mainnet key from getrandom.
+    let (ok, text) = run_tty(false, &args, &[(ASK, "MAINNET"), ("Press Enter", "")]);
+    assert!(ok, "{text}");
+    let shown = text.find("Entropy source: os-rng").unwrap();
+    assert!(shown < text.find(ASK).unwrap(), "the entropy source is shown before the question");
+    assert!(text.contains("getrandom") && text.contains("(on steel)"), "{text}");
+    let words = words_of_screen(&text);
+    let pk = field(&text, "Public key:");
+    assert_eq!(field(&text, "Derivation path:"), "m/44'/8733'/0'/0/0");
+    assert!(field(&text, "Address:").starts_with("N1"));
+    assert_eq!(field(&text, "Entropy:"), "os-rng");
+    let saved = std::fs::read_to_string(&rec).unwrap();
+    assert_eq!(saved, format!("network: Mainnet\npath: m/44'/8733'/0'/0/0\npubkey: {pk}\naddress: {}\nentropy: os-rng\n", field(&text, "Address:")));
+    assert!(!words.iter().any(|w| saved.split_whitespace().any(|s| s == w)), "{saved}");
+    // The words give back the key.
+    let (ok, text) = run_tty(false, &["--network", "mainnet", "verify-seed", "--expect-pubkey", &pk], &refs(&seed_answers(&words, false)));
+    assert!(ok && text.contains(&format!("MATCH: this seed is the key {pk}")), "{text}");
+
+    // --dice on Mainnet is unchanged (no question) and records `entropy: dice`.
+    let v: Value = serde_json::from_str(VECTORS).unwrap();
+    let c = &v["cases"][0];
+    let rolls: String = c["rolls"].as_str().unwrap().chars().filter(|ch| ch.is_ascii_digit()).collect();
+    let rec2 = dir.path().join("dice.txt");
+    let (ok, text) = run_tty(false, &["--network", "mainnet", "keygen", "--dice", "--out", rec2.to_str().unwrap()], &[("Rolls 0/99", &rolls), ("Press Enter", "")]);
+    assert!(ok && !text.contains("Type MAINNET"), "{text}");
+    assert_eq!(field(&text, "Public key:"), c["mainnet"]["pubkey"].as_str().unwrap(), "the test vector");
+    assert_eq!(field(&text, "Entropy:"), "dice");
+    let saved = std::fs::read_to_string(&rec2).unwrap();
+    assert!(saved.contains(c["mainnet"]["pubkey"].as_str().unwrap()) && saved.ends_with("entropy: dice\n"), "{saved}");
 }

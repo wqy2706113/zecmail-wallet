@@ -502,3 +502,8 @@ Otherwise `WalletError::NotSynced(reason)`.
     New `Pst` fields (serde default, omitted when unset): `shielded_only` (bool) and
     `regtest_nu1_height` (Regtest only: the node's NU1 height at creation, so offline signers
     know the schedule). `Review.shielded_only`.
+- v3.2, also (zecnero-multisig keygen, 2026-09-29), additive: `multisig::ceremony::{os_entropy
+  (getrandom(2) directly on Linux, no fallback; fails on error or all zeros), EntropySource
+  {Dice, OsRng} (as_str "dice"/"os-rng", describe), key_record(key, source) (the public
+  record keygen --out writes, ending "entropy: <source>"), MAINNET_OS_RNG_CONFIRMATION,
+  MAINNET_OS_RNG_SUPPORTED, mainnet_os_rng_confirmed}`. The GUI does not use them.

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use zecnero_wallet::multisig::ceremony::{self, CeremonyKey, DICE_ROLLS, SEED_WORDS};
+use zecnero_wallet::multisig::ceremony::{self, CeremonyKey, EntropySource, DICE_ROLLS, MAINNET_OS_RNG_CONFIRMATION, SEED_WORDS};
 use zecnero_wallet::multisig::{self, Amount, Dest, Multisig, Pst, Review};
 use zecnero_wallet::rpc::Rpc;
 use zecnero_wallet::{format_zmr, Network, NodeMode, RpcConfig, SeedPhrase, WalletError};
@@ -132,22 +132,26 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Make a 24-word seed from 99 dice rolls (or, on Testnet and Regtest, from the
-    /// operating system's random number generator) and print its key's public key and
-    /// address (offline). The words are printed to the terminal only.
+    /// Make a 24-word seed from 99 dice rolls or from the operating system's random number
+    /// generator, and print its key's public key and address (offline). Runs only on a
+    /// terminal: the words are shown on the terminal only, never written to a file or a pipe.
     Keygen {
-        /// The entropy comes from 99 rolls of a six-sided die, typed at a prompt.
+        /// The entropy comes from 99 rolls of a six-sided die, typed at a hidden prompt.
+        /// The key record says `entropy: dice`.
         #[arg(long, required_unless_present = "random", conflicts_with = "random")]
         dice: bool,
-        /// Testnet and Regtest only (rehearsals): the entropy is 256 bits from the operating
-        /// system's random number generator (getrandom), no dice. Refused on Mainnet.
+        /// The entropy is 256 bits from the operating system's random number generator (the
+        /// Linux getrandom system call, no fallback), no dice. The key record says `entropy:
+        /// os-rng`. On Mainnet it first shows the entropy source and makes a key only if
+        /// MAINNET is then typed at the terminal; no option or environment variable skips
+        /// that.
         #[arg(long)]
         random: bool,
         /// Show the rolls as they are typed (default: hidden).
         #[arg(long, requires = "dice")]
         echo: bool,
-        /// Also write the public key record (network, path, public key, address; no
-        /// secrets) to this file. Nothing is written otherwise.
+        /// Also write the public key record (network, path, public key, address, entropy
+        /// source; no secrets) to this file. Nothing is written otherwise.
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -165,8 +169,8 @@ enum Cmd {
     },
 }
 
-const WORKFLOW: &str = "Key ceremony (offline): `keygen --dice` (or `keygen --random` for a Testnet rehearsal) per key holder -> `verify-seed` of each \
-backup -> `redeem-script --out kit.txt`.\n\
+const WORKFLOW: &str = "Key ceremony (offline): `keygen --dice` or `keygen --random` (on Mainnet, --random asks you to type MAINNET) per key \
+holder -> `verify-seed` of each backup -> `redeem-script --out kit.txt`.\n\
 Spending: `create` (needs a node) -> `sign --seed-prompt` (or --key-prompt) by each key holder, \
 offline, on the same file in turn or on copies with --out and then `combine` -> `broadcast` \
 (needs a node). Only `balance`, `create` and `broadcast` use the network. Every command re-reads \
@@ -322,6 +326,35 @@ fn need_terminal_output() -> Result<(), WalletError> {
              or piping its output (no '>', no '| tee')"
                 .into(),
         ));
+    }
+    Ok(())
+}
+
+/// Discards whatever was typed (or pasted) before this point and is still unread, so a
+/// confirmation cannot come from type-ahead: it must be typed after the question is shown.
+fn discard_typeahead() {
+    #[cfg(unix)]
+    // SAFETY: tcflush on standard input (a terminal, checked by the caller); no memory access.
+    unsafe {
+        libc::tcflush(0, libc::TCIFLUSH);
+    }
+}
+
+/// Mainnet `keygen --random`: the entropy source was just shown; a key is made only when
+/// MAINNET is typed at the terminal after this question (type-ahead is discarded first).
+fn confirm_mainnet_os_rng() -> Result<(), WalletError> {
+    println!();
+    println!("This makes a MAINNET key from the operating system's random number generator, not from dice.");
+    println!("The key is only as good as this computer, its kernel and this program: use the verified binary,");
+    println!("offline (Tails). The public key record and the screen will say \"entropy: os-rng\".");
+    println!("To use dice instead, stop here and run: zecnero-multisig --network mainnet keygen --dice");
+    discard_typeahead();
+    print!("Type {MAINNET_OS_RNG_CONFIRMATION} (capitals) and Enter to make the key; anything else stops: ");
+    std::io::stdout().flush()?;
+    let mut s = String::new();
+    std::io::stdin().lock().read_line(&mut s)?;
+    if !ceremony::mainnet_os_rng_confirmed(&s) {
+        return Err(WalletError::Refused(format!("not confirmed ({MAINNET_OS_RNG_CONFIRMATION} was not typed): no key was made")));
     }
     Ok(())
 }
@@ -593,9 +626,10 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
         }
         Cmd::Keygen { dice: _, random, echo, out } => {
             let network = network_of(cli)?;
-            if *random && network == Network::Mainnet {
+            let source = if *random { EntropySource::OsRng } else { EntropySource::Dice };
+            if source == EntropySource::OsRng && network == Network::Mainnet && !ceremony::MAINNET_OS_RNG_SUPPORTED {
                 return Err(WalletError::Refused(
-                    "--random is for Testnet and Regtest rehearsals; Mainnet keys are made with --dice (docs/plans/founder-ceremony.md)".into(),
+                    "keygen --random on Mainnet needs Linux (the getrandom system call, no fallback); use --dice".into(),
                 ));
             }
             if let Some(o) = out {
@@ -605,21 +639,27 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             }
             need_terminal_output()?;
             println!("Key ceremony, {network}. Key path {}. This command never uses the network.", ceremony::key_path(network));
-            let entropy = if *random {
-                println!("Entropy: 256 bits from the operating system's random number generator (getrandom).");
-                ceremony::os_entropy()?
-            } else {
-                let rolls = read_rolls(*echo)?;
-                if let Some(w) = ceremony::dice_warning(&rolls) {
-                    println!("WARNING: {w}");
+            println!("Entropy source: {}.", source.describe());
+            let entropy = match source {
+                EntropySource::OsRng => {
+                    if network == Network::Mainnet {
+                        confirm_mainnet_os_rng()?;
+                    }
+                    ceremony::os_entropy()?
                 }
-                ceremony::dice_to_entropy(&rolls)?
+                EntropySource::Dice => {
+                    let rolls = read_rolls(*echo)?;
+                    if let Some(w) = ceremony::dice_warning(&rolls) {
+                        println!("WARNING: {w}");
+                    }
+                    ceremony::dice_to_entropy(&rolls)?
+                }
             };
             let seed = ceremony::mnemonic_from_entropy(&entropy)?;
             drop(entropy);
             let key = CeremonyKey::from_seed(network, &seed)?;
             println!();
-            if *random {
+            if source == EntropySource::OsRng && network != Network::Mainnet {
                 println!("Your 24 words. Write them down in order (on paper for a rehearsal), then check them with verify-seed:");
             } else {
                 println!("Your 24 words. Write them down in order (on steel), then check them with verify-seed:");
@@ -633,6 +673,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             drop(seed);
             println!();
             print_key(&key);
+            println!("Entropy:         {}", source.as_str());
             print!("Press Enter when the words are written down (the screen is then cleared)...");
             std::io::stdout().flush()?;
             let mut s = String::new();
@@ -640,12 +681,9 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             clear_screen();
             println!("The words are no longer on screen. Record this public key for the multisig:");
             print_key(&key);
+            println!("Entropy:         {}", source.as_str());
             if let Some(o) = out {
-                let rec = format!(
-                    "network: {}\npath: {}\npubkey: {}\naddress: {}\n",
-                    key.network, key.path, key.pubkey, key.address
-                );
-                multisig::write_atomic(o, rec.as_bytes())?;
+                multisig::write_atomic(o, ceremony::key_record(&key, source).as_bytes())?;
                 println!("Public key record (no secrets) saved to {}.", o.display());
             }
             println!("Next: zecnero-multisig --network {} verify-seed --expect-pubkey {}", network.to_string().to_lowercase(), key.pubkey);

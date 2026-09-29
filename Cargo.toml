@@ -61,6 +61,11 @@ clap = { version = "4", features = ["derive"] }
 rpassword = "7"
 fs2 = "0.4"
 
+[target.'cfg(unix)'.dependencies]
+# zecnero-multisig keygen --random: getrandom(2) called directly (no fallback), and the
+# terminal's type-ahead discarded before the Mainnet confirmation prompt.
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"
 # regtest_multisig drives the CLI's hidden key prompt through a pseudo-terminal.
