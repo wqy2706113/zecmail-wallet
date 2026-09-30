@@ -197,7 +197,7 @@ pub(crate) fn probe(rpc: &Rpc, network: Network, check_genesis: bool) -> Result<
 }
 
 /// Everything one sync round needs, copied out of the wallet (no secrets beyond the
-/// Sapling viewing key).
+/// Sapling and Orchard full viewing keys).
 pub struct SyncJob {
     pub(crate) network: Network,
     pub(crate) rpc: RpcConfig,
@@ -212,6 +212,7 @@ pub struct SyncJob {
     pub(crate) sapling: SaplingState,
     pub(crate) sapling_gen: u64,
     pub(crate) dfvk: DiversifiableFullViewingKey,
+    pub(crate) ofvk: orchard::keys::FullViewingKey,
     pub(crate) progress: Arc<ScanProgress>,
 }
 
@@ -263,7 +264,7 @@ impl SyncJob {
             out.mempool = rpc.raw_mempool().ok().map(|v| v.into_iter().collect());
         }
         let mut st = self.sapling;
-        out.scan = Some(sapling::scan(&mut st, self.network, &self.dfvk, &rpc, tip, &self.progress, budget));
+        out.scan = Some(sapling::scan(&mut st, self.network, &self.dfvk, &self.ofvk, &rpc, tip, &self.progress, budget));
         out.sapling = st;
         out
     }
@@ -302,7 +303,7 @@ impl SyncJob {
         let calls: Vec<(&str, Value)> = want.iter().map(|t| ("getrawtransaction", json!([t, 1]))).collect();
         let mut fetched = vec![];
         for (t, r) in want.iter().zip(rpc.batch(&calls)?) {
-            fetched.push(tx_info_from_verbose(self.network, &r?, &self.dfvk).map_err(|e| {
+            fetched.push(tx_info_from_verbose(self.network, &r?, &self.dfvk, &self.ofvk).map_err(|e| {
                 WalletError::Internal(format!("transaction {t}: {e}"))
             })?);
         }
@@ -311,7 +312,12 @@ impl SyncJob {
 }
 
 /// A `getrawtransaction <txid> 1` answer as a history record (parsed from its `hex`).
-pub fn tx_info_from_verbose(network: Network, v: &Value, dfvk: &DiversifiableFullViewingKey) -> Result<TxInfo> {
+pub fn tx_info_from_verbose(
+    network: Network,
+    v: &Value,
+    dfvk: &DiversifiableFullViewingKey,
+    ofvk: &orchard::keys::FullViewingKey,
+) -> Result<TxInfo> {
     let raw = v
         .get("hex")
         .and_then(Value::as_str)
@@ -321,7 +327,7 @@ pub fn tx_info_from_verbose(network: Network, v: &Value, dfvk: &DiversifiableFul
         .map_err(|e| WalletError::Internal(format!("tx parse: {e}")))?;
     let height = v.get("height").and_then(Value::as_i64).filter(|h| *h > 0).map(|h| h as u32);
     let time = v.get("blocktime").or_else(|| v.get("time")).and_then(Value::as_i64);
-    Ok(sapling::tx_info(network, &tx, height, time, dfvk))
+    Ok(sapling::tx_info(network, &tx, height, time, dfvk, ofvk))
 }
 
 #[cfg(test)]

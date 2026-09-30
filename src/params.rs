@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 use zcash_protocol::consensus::{
-    BlockHeight, BranchId, NetworkConstants, NetworkType, NetworkUpgrade, Parameters,
+    BlockHeight, BranchId, NetworkConstants, NetworkType, NetworkUpgrade, OrchardProtocolRevision, Parameters,
 };
 
 use crate::error::WalletError;
@@ -213,6 +213,19 @@ pub fn check_linked_constants() -> Result<(), WalletError> {
             "this build is linked against a non-Zecnero zcash_protocol (branch {branch:#010x}); refusing to run"
         )));
     }
+    // Zecnero's Genesis branch (`Nu6`) verifies Orchard under the fixed post-NU6.2 circuit
+    // only. A zcash_protocol that maps `Nu6` to `InsecureV1` (upstream Zcash, or zecnerod's
+    // vendored copy before the fix) would prove every Orchard bundle under the old circuit,
+    // which the node refuses: never link one.
+    let revision = BranchId::Nu6.orchard_protocol_revision();
+    if revision != Some(OrchardProtocolRevision::V2) {
+        return Err(WalletError::Internal(format!(
+            "this build maps Zecnero's branch to Orchard revision {revision:?}, not the fixed post-NU6.2 circuit (V2); refusing to run"
+        )));
+    }
+    if t.hrp_unified_address() != "nutest" || ZecneroParams(Network::Mainnet).hrp_unified_address() != "nu" {
+        return Err(WalletError::Internal("this build is linked against non-Zecnero unified address prefixes; refusing to run".into()));
+    }
     Ok(())
 }
 
@@ -259,6 +272,7 @@ mod tests {
         assert_eq!(r.b58_pubkey_address_prefix(), [0x19, 0xC4]);
         assert_eq!(r.b58_secret_key_prefix(), [0xEF]);
         assert_eq!(r.coin_type(), 1);
+        assert_eq!(BranchId::Nu6.orchard_protocol_revision(), Some(OrchardProtocolRevision::V2));
     }
 
     #[test]
