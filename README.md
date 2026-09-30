@@ -310,7 +310,7 @@ Keys come from one BIP-39 seed of 24 words:
 - Sapling: ZIP-32 `m_Sapling/32'/coin'/0'`.
 - `coin` is 1 on Testnet and Regtest, and 8733 (the SLIP-44 coin type) on Mainnet.
 
-Transactions are v5, signed for Zecnero's consensus branch `0x01524D5A`, with ZIP-317 fees. Shielded sends need the Sapling parameters (about 51 MB). The wallet looks for them in `~/.zcash-params` (Linux) or `%APPDATA%\ZcashParams` (Windows), then in `<data dir>/zecnero-wallet/params`, then beside the executable. If they are missing it downloads `sapling-spend.params` and `sapling-output.params` from <https://downloads.zecnero.org/> into `<data dir>/zecnero-wallet/params`, and uses them only if their BLAKE2b-512 hashes match the ones pinned in `zcash_proofs` 0.30.
+Transactions are v5, signed for the consensus branch id of the block they will be mined in (it changes at network upgrades: `0x02524D5A`, NU1, on Mainnet from height 1; on the Testnet `0x01524D5A` before NU1 and `0x02524D5A` from it), with ZIP-317 fees. Shielded sends need the Sapling parameters (about 51 MB). The wallet looks for them in `~/.zcash-params` (Linux) or `%APPDATA%\ZcashParams` (Windows), then in `<data dir>/zecnero-wallet/params`, then beside the executable. If they are missing it downloads `sapling-spend.params` and `sapling-output.params` from <https://downloads.zecnero.org/> into `<data dir>/zecnero-wallet/params`, and uses them only if their BLAKE2b-512 hashes match the ones pinned in `zcash_proofs` 0.30.
 
 Wallet files live in the data directory, one per network (`testnet.wallet`, `regtest.wallet`, `mainnet.wallet`), with a `.lock` file next to each:
 

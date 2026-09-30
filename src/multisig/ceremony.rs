@@ -333,11 +333,38 @@ pub fn recovery_kit(network: Network, ms: &Multisig, tool_version: &str, tool_sh
          \x20 3. Offline, key holder B: the same, on the file A signed (or on a copy, then `combine`).\n\
          \x20 4. Online:  zecnero-multisig {net} broadcast spend.psbt\n\n\
          Without the tool: any wallet that can sign a P2SH multisig input with a BIP-32 key at\n\
-         the path above, a ZIP-244 (v5) sighash and consensus branch id 0x01524d5a can spend it.\n\
-         Signatures go in the scriptSig as OP_0 <sig>... <redeem script>, in key order.\n",
+         the path above, a ZIP-244 (v5) sighash and the consensus branch id below can spend it.\n\
+         Signatures go in the scriptSig as OP_0 <sig>... <redeem script>, in key order.\n\n",
         m = ms.m,
         n = ms.n(),
     );
+    s += &branch_id_section(network, tool_version);
+    s
+}
+
+/// The kit's branch id section: how the id is chosen, and the ids this build knows. The id
+/// depends on the height and changes at network upgrades, so no single number is given as
+/// the one to use.
+fn branch_id_section(network: Network, tool_version: &str) -> String {
+    let mut s = String::from(
+        "CONSENSUS BRANCH ID (part of what is signed; it depends on the block height):\n\
+         \x20 A spend is signed for the branch id of the block it will be mined in. `create` takes it\n\
+         \x20 for the node's next block, refuses if the node's `getblockchaininfo` \"consensus\" ->\n\
+         \x20 \"nextblock\" is a different id, and records it in the spend file; `sign` refuses a file\n\
+         \x20 whose id is not the one for its height. A network upgrade changes the id: then use a tool\n\
+         \x20 release that knows the upgrade (an older one refuses rather than sign for the wrong id).\n\
+         \x20 Without the tool, use the node's \"nextblock\" value, and an expiry height below the\n\
+         \x20 next upgrade.\n",
+    );
+    s += &format!("\x20 Branch ids zecnero-multisig {tool_version} signs with on {network}:\n");
+    for (h, b) in crate::params::branch_schedule(network) {
+        let id = u32::from(b);
+        let name = crate::params::upgrade_name(id).map(|n| format!(" ({n})")).unwrap_or_default();
+        s += &format!("    0x{id:08X}{name} from height {h}\n");
+    }
+    if network == Network::Regtest {
+        s += "    NU1: from the node's configured height\n";
+    }
     s
 }
 
@@ -507,5 +534,18 @@ mod tests {
             assert!(!kit.contains(&pair.join(" ")), "seed words in the kit");
         }
         assert!(!kit.contains(&hex::encode(k.secret().secret_bytes())));
+        // Mainnet is NU1 from block 1: the Genesis branch id must not appear.
+        assert!(kit.contains("0x02524D5A (NU1) from height 1\n"), "{kit}");
+        assert!(!kit.to_ascii_lowercase().contains("01524d5a"), "{kit}");
+        assert!(kit.contains("\"nextblock\""));
+    }
+
+    #[test]
+    fn kit_branch_ids_per_network() {
+        let ms = Multisig::from_pubkeys(1, &[keys::pubkey_of(&SecretKey::from_slice(&[7; 32]).unwrap())]).unwrap();
+        let kit = recovery_kit(Network::Testnet, &ms, "9.9.9", None);
+        let nu1 = crate::params::TESTNET_NU1_HEIGHT;
+        assert!(kit.contains("0x01524D5A (Genesis) from height 1\n"), "{kit}");
+        assert!(kit.contains(&format!("0x02524D5A (NU1) from height {nu1}\n")), "{kit}");
     }
 }

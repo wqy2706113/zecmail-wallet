@@ -295,7 +295,9 @@ Otherwise `WalletError::NotSynced(reason)`.
   hard-capped at 0.01 ZMR (`FEE_CAP`); a preview above the cap is refused.
 - Outputs below the node's dust threshold are refused; dust change is folded into
   the fee and reported in `dust_added_to_fee`.
-- Transactions are v5 with consensus branch ID 0x01524D5A.
+- Transactions are v5 with the consensus branch ID for the block they target,
+  `params::branch_id_for(network, tip + 1)`: 0x02524D5A (NU1) on Mainnet from height 1;
+  on the Testnet 0x01524D5A below `TESTNET_NU1_HEIGHT` and 0x02524D5A from it.
 - UTXOs spent by an unconfirmed send are locked locally until it confirms or
   passes its expiry height (tip + 40).
 

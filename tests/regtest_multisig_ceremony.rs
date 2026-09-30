@@ -22,7 +22,6 @@ use common::{mine, start_node_with};
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
 use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
@@ -399,7 +398,7 @@ fn founder_ceremony_and_spend_offline_signers() {
     mine(&rpc, 1, elsewhere);
     let tx = rpc.raw_transaction_verbose(&pst2.txid).unwrap();
     assert!(tx["height"].as_u64().unwrap() >= NU1 as u64, "mined after NU1");
-    assert!(tx["vout"].as_array().map_or(true, |v| v.is_empty()), "no transparent outputs: {}", tx["vout"]);
+    assert!(tx["vout"].as_array().is_none_or(|v| v.is_empty()), "no transparent outputs: {}", tx["vout"]);
     assert_eq!(branch_of(&pst2.txid).0, 0x0252_4D5A, "on chain: NU1 branch");
     let ba = wa.balance().unwrap();
     let bc = wc.balance().unwrap();
