@@ -2,6 +2,8 @@
 
 Command-line wallet and Rust library for Zecnero (ZMR). It holds your keys, scans for your coins and signs on your computer, and reaches the network through the public node, your own zecnerod, or a node URL you choose.
 
+Every Zecnero payment is shielded. Transparent outputs exist only in mining rewards, which must be shielded before they can be spent. Mainnet enforces this from block 1. The testnet enforces it from its network upgrade (NU1).
+
 [![License: MIT OR Apache-2.0](docs/badges/license.svg)](#license)
 [![Release 0.2.1](docs/badges/release.svg)](https://zecnero.org/wallets)
 [![Status: testnet beta](docs/badges/testnet-beta.svg)](#status)
