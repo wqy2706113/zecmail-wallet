@@ -138,6 +138,26 @@ impl Network {
         self.shielded_only_height().is_some_and(|a| height >= a)
     }
 
+    /// NU1's activation height: Mainnet 1, the Testnet `TESTNET_NU1_HEIGHT`, Regtest the
+    /// node's "NU6.2" height as last read from `getblockchaininfo` (`None` until a sync has
+    /// seen it, or when the node has none).
+    pub fn nu1_height(&self) -> Option<u32> {
+        match self {
+            Network::Mainnet => Some(1),
+            Network::Testnet => Some(TESTNET_NU1_HEIGHT),
+            Network::Regtest => regtest_nu1_height(),
+        }
+    }
+
+    /// Whether a transaction mined at `height` may carry Orchard (spends, outputs, change):
+    /// from NU1 only (API v4.0). Before NU1 the Testnet's older nodes map the Genesis branch
+    /// to the pre-NU6.2 Orchard circuit, so the wallet builds no Orchard bundle there: a
+    /// shield goes to Sapling, a unified address is paid through its Sapling receiver, and
+    /// Orchard notes wait for NU1. A Regtest node without an NU1 height counts as before NU1.
+    pub fn orchard_at(&self, height: u32) -> bool {
+        self.nu1_height().is_some_and(|a| height >= a)
+    }
+
     pub fn default_rpc_port(&self) -> u16 {
         match self {
             Network::Testnet => 18732,
@@ -273,6 +293,21 @@ mod tests {
         assert_eq!(r.b58_secret_key_prefix(), [0xEF]);
         assert_eq!(r.coin_type(), 1);
         assert_eq!(BranchId::Nu6.orchard_protocol_revision(), Some(OrchardProtocolRevision::V2));
+    }
+
+    #[test]
+    fn orchard_only_from_nu1() {
+        let _g = REGTEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(Network::Mainnet.orchard_at(1));
+        assert!(!Network::Testnet.orchard_at(TESTNET_NU1_HEIGHT - 1));
+        assert!(Network::Testnet.orchard_at(TESTNET_NU1_HEIGHT));
+        assert!(Network::Testnet.orchard_at(TESTNET_NU1_HEIGHT + 1_000));
+        set_regtest_nu1_height(None);
+        assert!(!Network::Regtest.orchard_at(1_000_000), "no NU1 on the node: no Orchard");
+        set_regtest_nu1_height(Some(130));
+        assert!(!Network::Regtest.orchard_at(129));
+        assert!(Network::Regtest.orchard_at(130));
+        set_regtest_nu1_height(None);
     }
 
     #[test]

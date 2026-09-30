@@ -1,5 +1,21 @@
 # zecnero-wallet status
 
+## 0.3.0 (Orchard, released after NU1; not yet built or uploaded)
+
+Orchard keys, unified addresses (nu/nutest/nuregtest), Orchard scan, spends, shield to Orchard,
+wallet file v2 (API.md v4.0). Orchard only from NU1: before the NU1 height the wallet shields
+to Sapling, pays a unified address through its Sapling receiver and refuses one with only an
+Orchard receiver, so a 0.3.0 installed early is safe on the Testnet. Release after the Testnet
+NU1 activation (`TESTNET_NU1_HEIGHT`). README download links still name 0.2.1: switch them in the
+release commit once the 0.3.0 files are uploaded.
+Tests (zecnerod testnet-v0.2.0 recipe build 47002c3c7, Regtest): regtest_orchard_nu1 (NU1 at
+130: shield asked for Orchard goes to Sapling before NU1, unified address paid through Sapling,
+Orchard-only refused; after NU1 shield to Orchard, Sapling -> Orchard, Orchard -> Sapling, exact
+balances), and the whole Regtest suite: 13 tests in 11 files pass (with regtest_orchard_wallet,
+regtest_migration_021 on the real 0.2.1 CLI, the multisig ceremony and node modes); lib 63 pass,
+1 ignored (the params download, run separately: pass). GUI: windows-gnu build, 37 unit tests,
+and the driven Windows run (shield before NU1 to Sapling, after NU1 to Orchard) pass.
+
 ## 0.2.2 (NU1 release, not yet built or uploaded)
 
 The shielded-only / NU1 wallet is 0.2.2. The released 0.2.1 fails at NU1 (it expects branch id

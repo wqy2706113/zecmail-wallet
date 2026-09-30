@@ -388,6 +388,9 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             } else {
                 w.preview_send_memo(&address, z, memo.as_deref())?
             };
+            if address.trim().starts_with("nu") && !w.orchard_active() {
+                eprintln!("Before the network upgrade NU1 the unified address is paid through its Sapling receiver.");
+            }
             if !yes && !confirm(&p)? {
                 println!("Cancelled.");
                 return Ok(());
@@ -425,6 +428,9 @@ fn run(cli: Cli) -> Result<(), WalletError> {
                 Some(f) => w.preview_shield_from_to(&f, pool)?,
                 None => w.preview_shield_to(pool)?,
             };
+            if pool == zecnero_wallet::Pool::Orchard && p.own_pool != "orchard" {
+                eprintln!("Before the network upgrade NU1 coins are shielded into Sapling, not Orchard.");
+            }
             if !yes && !confirm(&p)? {
                 println!("Cancelled.");
                 return Ok(());

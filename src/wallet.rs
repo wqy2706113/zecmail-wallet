@@ -701,6 +701,55 @@ impl Wallet {
         self.force_shielded_only || self.data.network.shielded_only_at(self.chain_tip() + 1)
     }
 
+    /// Whether a payment built now may use Orchard (API v4.0): from NU1 on every network
+    /// (`Network::orchard_at` for the next block). Before NU1 the wallet builds no Orchard
+    /// bundle: `preview_shield_to(Pool::Orchard)` shields to Sapling, a unified address is paid
+    /// through its Sapling receiver (refused when it has none), change stays in Sapling and
+    /// Orchard notes are not spent. So a 0.3 wallet installed before NU1 is safe on the
+    /// Testnet, whose older nodes still map the Genesis branch to the pre-NU6.2 circuit.
+    pub fn orchard_active(&self) -> bool {
+        self.data.network.orchard_at(self.chain_tip() + 1)
+    }
+
+    fn refuse_orchard_before_nu1(&self, what: &str) -> WalletError {
+        let at = match self.data.network.nu1_height() {
+            Some(h) => format!("block {h}"),
+            None => "NU1, which this Regtest node does not schedule".into(),
+        };
+        WalletError::Refused(format!(
+            "{what}: Orchard payments start at {at} (the network upgrade NU1). Until then pay a Sapling address, \
+             or a unified address that has a Sapling receiver."
+        ))
+    }
+
+    /// Before NU1 (`orchard_active` false) a unified address's Orchard receiver is not paid:
+    /// its Sapling receiver is, with the same memo, or the payment is refused when it has none.
+    fn gate_orchard_recipient(&self, r: crate::shield::Recipient) -> Result<crate::shield::Recipient> {
+        match r {
+            crate::shield::Recipient::Orchard { address, memo_hex } if !self.orchard_active() => {
+                let ua = crate::orchard_pool::decode_unified(self.data.network, &address)?
+                    .ok_or_else(|| WalletError::InvalidAddress(format!("{address} is not a unified address")))?;
+                match ua.sapling {
+                    Some(sa) => Ok(crate::shield::Recipient::Sapling {
+                        address: crate::sapling::encode_address(self.data.network, &sa),
+                        memo_hex,
+                    }),
+                    None => Err(self.refuse_orchard_before_nu1(&address)),
+                }
+            }
+            r => Ok(r),
+        }
+    }
+
+    /// Orchard notes a payment built now may spend: none before NU1.
+    fn orchard_notes_now(&self) -> Vec<crate::orchard_pool::OrchardNoteRec> {
+        if self.orchard_active() {
+            self.spendable_orchard_notes()
+        } else {
+            vec![]
+        }
+    }
+
     /// The expiry height for a transaction built for `target`, or `ShieldedOnly` when it has
     /// transparent outputs and the rule is active.
     fn expiry_for(&self, target: u32, transparent_outputs: bool) -> Result<u32> {
@@ -1451,6 +1500,7 @@ impl Wallet {
         let recipient = self.parse_recipient(to, memo)?;
         self.sync_if_auto()?;
         self.check_send_gate()?;
+        let recipient = self.gate_orchard_recipient(recipient)?;
         let coins = self.spendable_coins();
         match recipient {
             crate::shield::Recipient::Transparent(a) => {
@@ -1526,6 +1576,7 @@ impl Wallet {
         let recipient = self.parse_recipient(to, None)?;
         self.sync_if_auto()?;
         self.check_send_gate()?;
+        let recipient = self.gate_orchard_recipient(recipient)?;
         let mut coins: Vec<Coin> =
             self.spendable_coins().into_iter().filter(|c| from.as_ref().is_none_or(|f| &c.address == f)).collect();
         coins.sort_by(|a, b| b.value.cmp(&a.value).then(a.outpoint_key().cmp(&b.outpoint_key())));
@@ -1574,8 +1625,9 @@ impl Wallet {
         let recipient = self.parse_recipient(to, memo)?;
         self.sync_if_auto()?;
         self.check_send_gate()?;
+        let recipient = self.gate_orchard_recipient(recipient)?;
         let notes = self.spendable_notes();
-        let onotes = self.spendable_orchard_notes();
+        let onotes = self.orchard_notes_now();
         let plan = self.select_shielded(&[], &notes, &onotes, Some(recipient), amount)?;
         self.make_shielded_preview(to, plan, "shielded", false)
     }
@@ -1601,8 +1653,12 @@ impl Wallet {
         }
         self.sync_if_auto()?;
         self.check_send_gate()?;
+        let planned = planned
+            .into_iter()
+            .map(|p| Ok(crate::shield::PlannedPayment { recipient: self.gate_orchard_recipient(p.recipient)?, amount: p.amount }))
+            .collect::<Result<Vec<_>>>()?;
         let notes = self.spendable_notes();
-        let onotes = self.spendable_orchard_notes();
+        let onotes = self.orchard_notes_now();
         let plan = self.select_shielded_payments(&[], &notes, &onotes, planned)?;
         let mut preview = self.make_shielded_preview(&payments[0].to, plan, "shielded", false)?;
         let recipients: Vec<Payment> = payments
@@ -1640,6 +1696,8 @@ impl Wallet {
     fn shield_impl(&mut self, from: Option<String>, pool: crate::shield::Pool) -> Result<SendPreview> {
         self.sync_if_auto()?;
         self.check_send_gate()?;
+        // Before NU1 a shield to Orchard goes to Sapling (the preview's `own_pool` says which).
+        let pool = if pool == crate::shield::Pool::Orchard && !self.orchard_active() { crate::shield::Pool::Sapling } else { pool };
         let locked = self.locked();
         let target = self.chain_tip() + 1;
         let mut coins: Vec<Coin> = self
@@ -2084,6 +2142,9 @@ impl Wallet {
                     return Err(WalletError::PreviewStale("a shielded note was spent or is no longer spendable".into()));
                 }
                 let target = self.chain_tip() + 1;
+                if plan_uses_orchard(&plan) && !self.data.network.orchard_at(target) {
+                    return Err(self.refuse_orchard_before_nu1("this payment"));
+                }
                 let expiry = self.expiry_for(target, plan_has_t_out(&plan))?;
                 let state = self.data.sapling.as_ref().expect("set");
                 let anchor = state.anchor()?;
@@ -2196,6 +2257,12 @@ pub fn node_status(rpc_cfg: &RpcConfig, network: Network) -> NodeStatus {
     }
     s.synced = is_synced_mode(s.mode, s.reachable, s.network_matches, s.blocks, network, s.peers, s.health.as_ref());
     s
+}
+
+/// Whether a shielded plan spends, pays or keeps anything in Orchard.
+fn plan_uses_orchard(plan: &crate::shield::ShieldedPlan) -> bool {
+    let s = plan.shape();
+    s.orchard_spends > 0 || s.orchard_outputs > 0
 }
 
 /// Whether a shielded plan pays a transparent recipient.

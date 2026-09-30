@@ -541,3 +541,14 @@ Otherwise `WalletError::NotSynced(reason)`.
     `<wallet>.v1.bak`, keeps keys, addresses, labels, imported keys, pending sends and the
     transparent state, restarts the shielded scan from the birthday (the old checkpoints have
     no Orchard tree) and writes version 2 at once.
+  - Orchard only from NU1 (2026-09-30). `Network::nu1_height()` (Mainnet 1, Testnet
+    `TESTNET_NU1_HEIGHT`, Regtest the node's "NU6.2" height as last synced, `None` without one)
+    and `Network::orchard_at(height)`; `Wallet::orchard_active()` is `orchard_at(tip + 1)`.
+    Before NU1 the wallet builds no Orchard bundle, because the Testnet's pre-NU1 nodes map the
+    Genesis branch to the old Orchard circuit: `preview_shield_to(Pool::Orchard)` and
+    `preview_shield_from_to(.., Pool::Orchard)` shield to Sapling (`own_pool` is "sapling");
+    a unified recipient is paid through its Sapling receiver (same memo; `to` stays the unified
+    address), or refused with `WalletError::Refused` when it has none; Orchard notes are not
+    selected and change stays in Sapling. `sign_send` and the builder refuse any Orchard part
+    below NU1 as well (a reorg back across NU1). A Regtest node without an NU1 height counts
+    as before NU1. Nothing changes from NU1 on (Mainnet: from height 1).

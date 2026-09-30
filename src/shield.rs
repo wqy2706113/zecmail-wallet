@@ -232,6 +232,10 @@ pub fn build(
     if expiry < target {
         return Err(WalletError::Internal("expiry before the target block".into()));
     }
+    let shape = plan.shape();
+    if (shape.orchard_spends > 0 || shape.orchard_outputs > 0) && !network.orchard_at(target) {
+        return Err(WalletError::Refused("no Orchard before the network upgrade NU1".into()));
+    }
     let mut b = builder(network, target, anchor, orchard_anchor).with_expiry_height(BlockHeight::from_u32(expiry));
     let mut signing = TransparentSigningSet::new();
     for c in &plan.t_inputs {
@@ -447,6 +451,9 @@ fn verify(network: Network, target: u32, raw: &[u8], plan: &ShieldedPlan, keys: 
     }
     // Orchard: the same, per action.
     let mut got_o = vec![];
+    if tx.orchard_bundle().is_some() && !network.orchard_at(target) {
+        return Err(WalletError::Internal("an Orchard bundle before NU1".into()));
+    }
     match tx.orchard_bundle() {
         Some(b) => {
             if plan.orchard_notes.is_empty() && want_o.is_empty() {
