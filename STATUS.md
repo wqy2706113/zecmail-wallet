@@ -1,6 +1,6 @@
 # zecnero-wallet status
 
-## 0.2.2 (NU1 release, October 3, 2026)
+## 0.2.2 (NU1 release, October 6, 2026)
 
 The shielded-only / NU1 wallet is 0.2.2. The released 0.2.1 fails at NU1 (it expects branch id
 01524d5a), so the upgrade needs its own number; Orchard stays 0.3.0 (branch ws-b/orchard-lib).
