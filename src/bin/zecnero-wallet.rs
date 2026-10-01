@@ -43,8 +43,9 @@ struct Cli {
     #[arg(long, global = true)]
     no_cookie: bool,
     /// Allow spending mature coinbase into transparent outputs for this command only.
-    /// Only Zecnero Testnet (and a Regtest node configured for it) accept this; Mainnet
-    /// consensus requires mined coins to be shielded first, so this is refused there.
+    /// Only Zecnero Testnet before its network upgrade (NU1), and a Regtest node configured
+    /// for it, accept this. Mainnet consensus requires mined coins to be shielded first, so
+    /// this is refused there; the Testnet requires the same from NU1 on.
     #[arg(long, global = true)]
     testnet_allow_unshielded_coinbase: bool,
     /// Regtest only: refuse transparent recipients, for a node run with
@@ -80,7 +81,9 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Show a receive address (first unused). --new always derives a fresh one.
+    /// Show a transparent (nm...) receive address (first unused). --new always derives a fresh
+    /// one. On Mainnet, and on the Testnet from its network upgrade (NU1), only mining rewards
+    /// can be paid to it: give payers your Sapling address (z-address).
     Receive {
         #[arg(long)]
         new: bool,
@@ -259,7 +262,10 @@ fn run(cli: Cli) -> Result<(), WalletError> {
                     println!();
                 }
             }
-            println!("\nFirst receive address: {}", w.addresses()[0].address);
+            println!("\nFirst transparent address (mining rewards): {}", w.addresses()[0].address);
+            if let Ok(z) = w.sapling_address() {
+                println!("Sapling address (for payments): {}", z.address);
+            }
             println!("Node: {}", w.rpc_config().describe());
             if w.rpc_config().mode != NodeMode::OwnNode {
                 println!("\n{PRIVACY}");
@@ -321,7 +327,17 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             println!("Spendable:         {} ZMR", format_zmr(b.spendable));
             println!("Immature coinbase: {} ZMR (needs {} confirmations)", format_zmr(b.immature), zecnero_wallet::COINBASE_MATURITY);
             if b.coinbase_shield_only > 0 {
-                println!("Mined, must be shielded: {} ZMR  (Mainnet rule; on Testnet, --testnet-allow-unshielded-coinbase spends it directly)", format_zmr(b.coinbase_shield_only));
+                // The Testnet exception ends at its network upgrade (NU1): the same binary runs
+                // on both sides of it, so the note follows the height of the next block.
+                let note = if network == Network::Testnet && !network.shielded_only_at(b.tip_height + 1) {
+                    format!(
+                        "Mainnet rule; on Testnet until block {}, --testnet-allow-unshielded-coinbase spends it directly",
+                        zecnero_wallet::params::TESTNET_NU1_HEIGHT
+                    )
+                } else {
+                    "shield it first: zecnero-wallet shield".to_string()
+                };
+                println!("Mined, must be shielded: {} ZMR  ({note})", format_zmr(b.coinbase_shield_only));
             }
             println!("Pending change:    {} ZMR", format_zmr(b.pending_incoming));
             println!("Shielded (Sapling): {} ZMR spendable, {} ZMR pending", format_zmr(b.shielded_spendable), format_zmr(b.shielded_pending));
