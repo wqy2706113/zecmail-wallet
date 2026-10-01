@@ -155,6 +155,85 @@ enum Cmd {
         #[arg(long)]
         birthday: Option<u32>,
     },
+    /// Print this wallet's viewing keys, after a warning about what they reveal. Default: the
+    /// unified full viewing key (nuview1...), which shows every incoming and outgoing payment
+    /// and the balance. --incoming: the unified incoming viewing key (nuivk1...), which shows
+    /// incoming payments only. --sapling: the Sapling-only forms (extended full viewing key
+    /// nxviews1..., or with --incoming the bare incoming viewing key nivks1...). --json: every
+    /// form at once, with the Sapling-only nuivk1... a watch-only wallet can import.
+    /// The passphrase is asked again. Viewing keys cannot spend.
+    ViewingKey {
+        #[arg(long)]
+        incoming: bool,
+        #[arg(long)]
+        sapling: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a WATCH-ONLY wallet from a viewing key (read from ZWALLET_VIEWING_KEY, the
+    /// terminal or stdin): it scans from --birthday, shows deposits and balances, and never
+    /// spends. A full viewing key (nuview1..., nxview...) also sees spends and outgoing
+    /// payments; an incoming one (nuivk1...) sees incoming payments only.
+    ImportViewingKey {
+        /// Height to start scanning from: the account's first transaction or earlier.
+        #[arg(long)]
+        birthday: u32,
+    },
+    /// Exchange: hand out a fresh deposit address (unified by default when the wallet has an
+    /// Orchard key, else Sapling), recorded in the address book with --label.
+    DepositAddress {
+        /// sapling or unified.
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Exchange: the deposit address book.
+    DepositAddresses {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Exchange: deposits after --cursor with at least --minconf confirmations (default 21,
+    /// final), oldest first, and the next cursor. Syncs first.
+    Deposits {
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long, default_value_t = 21)]
+        minconf: u32,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Exchange: what one deposit address (or "#<index>") received.
+    Received {
+        address: String,
+        #[arg(long, default_value_t = 21)]
+        minconf: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Exchange: run the local JSON-RPC server (see docs/exchange-integration.md). It keeps
+    /// the wallet open and synced. Clients send "Authorization: Bearer <token>", the token
+    /// from --token-file (default <wallet>.rpc-token, created with a fresh token if missing).
+    Serve {
+        /// Default 127.0.0.1:8735 (Mainnet) or 127.0.0.1:18735 (Testnet, Regtest).
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Seconds between sync rounds once caught up.
+        #[arg(long, default_value_t = 15)]
+        sync_interval: u64,
+        /// minconf when a request gives none.
+        #[arg(long, default_value_t = 21)]
+        minconf: u32,
+        /// Listen on a non-loopback address (put TLS and access control in front of it).
+        #[arg(long)]
+        allow_non_loopback: bool,
+    },
 }
 
 fn read_secret(prompt: &str, env: &str) -> Result<Zeroizing<String>, WalletError> {
@@ -306,6 +385,34 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             }
             return Ok(());
         }
+        Cmd::ImportViewingKey { birthday } => {
+            let key = read_secret(
+                "Viewing key (nuview1..., nuivk1... or nxview...): ",
+                "ZWALLET_VIEWING_KEY",
+            )?;
+            let pw = passphrase(true)?;
+            let mut w = Wallet::import_viewing_key(&path, &pw, network, rpc, &key, birthday)?;
+            drop(key);
+            let scope = match w.view_scope() {
+                zecnero_wallet::ViewScope::Full => {
+                    "full viewing key: incoming, outgoing and spends"
+                }
+                zecnero_wallet::ViewScope::Incoming => {
+                    "incoming viewing key: incoming payments only"
+                }
+            };
+            println!(
+                "Created a WATCH-ONLY {} wallet at {} ({scope}).",
+                network,
+                w.path().display()
+            );
+            println!("It never holds a spending key and refuses every send.");
+            match w.sync() {
+                Ok(r) => println!("Synced to height {}.", r.tip_height),
+                Err(e) => println!("Not synced yet ({e}); run `sync` when the node is up."),
+            }
+            return Ok(());
+        }
         Cmd::Restore { birthday } => {
             let words = read_secret("Seed phrase (24 words): ", "ZWALLET_SEED")?;
             Wallet::validate_seed_phrase(&words)?;
@@ -339,8 +446,192 @@ fn run(cli: Cli) -> Result<(), WalletError> {
         w.set_shielded_only(true)?;
     }
 
+    if w.is_watch_only() {
+        eprintln!("(watch-only wallet: it cannot spend)");
+    }
+
     match cli.cmd {
-        Cmd::New | Cmd::Restore { .. } | Cmd::SignMessage => unreachable!(),
+        Cmd::New | Cmd::Restore { .. } | Cmd::SignMessage | Cmd::ImportViewingKey { .. } => {
+            unreachable!()
+        }
+        Cmd::ViewingKey {
+            incoming,
+            sapling,
+            json,
+        } => {
+            let pw = read_secret("Wallet passphrase again: ", "ZWALLET_PASSPHRASE")?;
+            let e = w.export_viewing_keys(&pw)?;
+            if json {
+                eprintln!(
+                    "WARNING: {}\n\nWARNING: {}\n",
+                    zecnero_wallet::viewkey::FULL_KEY_WARNING,
+                    zecnero_wallet::viewkey::INCOMING_KEY_WARNING
+                );
+                println!("{}", serde_json::to_string_pretty(&e).unwrap_or_default());
+                return Ok(());
+            }
+            let (key, warning, what) = match (incoming, sapling) {
+                (false, false) => (e.ufvk.clone(), zecnero_wallet::viewkey::FULL_KEY_WARNING, "Unified full viewing key (Sapling + Orchard)"),
+                (false, true) => (e.sapling_extfvk.clone(), zecnero_wallet::viewkey::FULL_KEY_WARNING, "Sapling extended full viewing key"),
+                (true, false) => (Some(e.uivk.clone()), zecnero_wallet::viewkey::INCOMING_KEY_WARNING, "Unified incoming viewing key (Sapling + Orchard)"),
+                (true, true) => (e.sapling_ivk.clone(), zecnero_wallet::viewkey::INCOMING_KEY_WARNING,
+                    "Sapling incoming viewing key (bare ivk: it cannot make addresses; for a watch-only zecnero-wallet use `viewing-key --incoming`, or `sapling_uivk` from --json)"),
+            };
+            let key = key.ok_or_else(|| WalletError::WatchOnly("this wallet cannot export that key (a watch-only wallet exports at most what it imported)".into()))?;
+            eprintln!("WARNING: {warning}\n");
+            eprintln!(
+                "{what}, {network}, account 0. The transparent (mining) key is not included."
+            );
+            println!("{key}");
+        }
+        Cmd::DepositAddress { kind, label, json } => {
+            let kind = match kind {
+                Some(k) => k.parse()?,
+                None if w.unified_address().is_ok() => {
+                    zecnero_wallet::exchange::DepositAddressKind::Unified
+                }
+                None => zecnero_wallet::exchange::DepositAddressKind::Sapling,
+            };
+            let e = w.new_deposit_address(kind, label)?;
+            if json {
+                println!("{}", serde_json::to_string(&e).unwrap_or_default());
+            } else {
+                println!("{}", e.address);
+            }
+        }
+        Cmd::DepositAddresses { json } => {
+            let book = w.deposit_addresses();
+            if json {
+                println!("{}", serde_json::to_string_pretty(book).unwrap_or_default());
+            } else {
+                for e in book {
+                    println!(
+                        "{:>6} {:<8} {}{}",
+                        e.index,
+                        format!("{:?}", e.kind),
+                        e.address,
+                        e.label
+                            .as_ref()
+                            .map(|l| format!("  [{l}]"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
+        }
+        Cmd::Deposits {
+            cursor,
+            minconf,
+            limit,
+            json,
+        } => {
+            w.sync()?;
+            let page = w.list_deposits(cursor.as_deref(), minconf, limit)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&page).unwrap_or_default()
+                );
+            } else {
+                if let Some(r) = &page.reorg {
+                    println!(
+                        "REORG below the cursor (height {}): list again from {}",
+                        r.cursor_height, r.rewind_cursor
+                    );
+                }
+                for d in &page.deposits {
+                    println!(
+                        "{} {:>8} {:>4} conf {} ZMR {} {}{}{}",
+                        d.id,
+                        d.height,
+                        d.confirmations,
+                        format_zmr(d.value),
+                        d.pool,
+                        d.address,
+                        d.label
+                            .as_ref()
+                            .map(|l| format!(" [{l}]"))
+                            .unwrap_or_default(),
+                        d.memo
+                            .as_ref()
+                            .map(|m| format!(" memo: {m}"))
+                            .unwrap_or_default()
+                    );
+                }
+                println!("next cursor: {}", page.next_cursor.unwrap_or_default());
+                if page.more {
+                    println!("(more: ask again with the next cursor)");
+                }
+            }
+        }
+        Cmd::Received {
+            address,
+            minconf,
+            json,
+        } => {
+            w.sync()?;
+            let r = w.received_by_address(&address, minconf)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+            } else {
+                println!(
+                    "{} (index {}{}): {} ZMR with {}+ confirmations, {} ZMR pending, {} deposits",
+                    r.address,
+                    r.diversifier_index,
+                    r.label
+                        .as_ref()
+                        .map(|l| format!(", {l}"))
+                        .unwrap_or_default(),
+                    format_zmr(r.received),
+                    r.minconf,
+                    format_zmr(r.pending),
+                    r.deposits.len()
+                );
+            }
+        }
+        Cmd::Serve {
+            listen,
+            token_file,
+            sync_interval,
+            minconf,
+            allow_non_loopback,
+        } => {
+            let listen = listen.unwrap_or_else(|| {
+                let port = if network == Network::Mainnet {
+                    8735
+                } else {
+                    18735
+                };
+                std::net::SocketAddr::from(([127, 0, 0, 1], port))
+            });
+            let token_path = token_file.unwrap_or_else(|| {
+                let mut n = w
+                    .path()
+                    .file_name()
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_default();
+                n.push(".rpc-token");
+                w.path().with_file_name(n)
+            });
+            let token = zecnero_wallet::exchange::server::load_or_create_token(&token_path)?;
+            let opts = zecnero_wallet::exchange::server::ServeOptions {
+                listen,
+                token,
+                sync_interval: std::time::Duration::from_secs(sync_interval.max(1)),
+                default_minconf: minconf,
+                allow_non_loopback,
+            };
+            let listener = zecnero_wallet::exchange::server::bind(&opts)?;
+            eprintln!(
+                "Serving {} {}wallet {} on http://{} (token in {}); default minconf {minconf}.",
+                network,
+                if w.is_watch_only() { "watch-only " } else { "" },
+                w.path().display(),
+                listener.local_addr()?,
+                token_path.display()
+            );
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            zecnero_wallet::exchange::server::serve_on(listener, w, opts, stop)?;
+        }
         Cmd::Import { label } => {
             let wif = read_secret("WIF private key: ", "ZWALLET_WIF")?;
             let a = w.import_wif(&wif, label)?;
@@ -350,6 +641,9 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             }
         }
         Cmd::Addresses => {
+            if w.is_watch_only() {
+                println!("A watch-only wallet has no transparent addresses. Its shielded addresses: z-address, unified-address, deposit-addresses.");
+            }
             for a in w.addresses() {
                 println!("{}  {:<8} {}{}", a.address, format!("{:?}", a.kind), a.path.unwrap_or_default(),
                     a.label.map(|l| format!("  [{l}]")).unwrap_or_default());
@@ -357,6 +651,14 @@ fn run(cli: Cli) -> Result<(), WalletError> {
         }
         Cmd::Balance => {
             let b = w.balance()?;
+            if w.is_watch_only() {
+                match w.view_scope() {
+                    zecnero_wallet::ViewScope::Full => println!("Watch-only (full viewing key): balances are exact; this wallet cannot spend."),
+                    zecnero_wallet::ViewScope::Incoming => println!(
+                        "Watch-only (incoming viewing key): amounts are everything RECEIVED since the birthday; spends are not visible. This wallet cannot spend."
+                    ),
+                }
+            }
             println!("Height:            {}", b.tip_height);
             println!("Spendable:         {} ZMR", format_zmr(b.spendable));
             println!("Immature coinbase: {} ZMR (needs {} confirmations)", format_zmr(b.immature), zecnero_wallet::COINBASE_MATURITY);
@@ -463,6 +765,9 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             println!("Node: {}", w.rpc_config().describe());
             println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
             let st = w.sync_state();
+            if w.is_watch_only() {
+                println!("Wallet: WATCH-ONLY ({:?} viewing key)", w.view_scope());
+            }
             println!(
                 "Wallet: scanned to {}, transparent as of {} (birthday {})",
                 st.scanned_height.map(|h| h.to_string()).unwrap_or_else(|| "nothing yet".into()),
