@@ -3,7 +3,7 @@
 Command-line wallet and Rust library for Zecnero (ZMR). It holds your keys, scans for your coins and signs on your computer, and reaches the network through the public node, your own zecnerod, or a node URL you choose.
 
 [![License: MIT OR Apache-2.0](docs/badges/license.svg)](#license)
-[![Release 0.2.1](docs/badges/release.svg)](https://zecnero.org/wallets)
+[![Release 0.2.2](docs/badges/release.svg)](https://zecnero.org/wallets)
 [![Status: testnet beta](docs/badges/testnet-beta.svg)](#status)
 
 Each command is followed by what it printed.
@@ -123,7 +123,7 @@ These were recorded on a local Regtest node (a Regtest node has no peers, so `pe
 
 ## Download
 
-Release pages: [zecnero.org/wallets](https://zecnero.org/wallets). Files for 0.2.1 are at <https://downloads.zecnero.org/wallet-v0.2.1/>:
+Release pages: [zecnero.org/wallets](https://zecnero.org/wallets). Files for 0.2.2 are at <https://downloads.zecnero.org/wallet-v0.2.2/>:
 
 | File | What |
 |---|---|
@@ -139,9 +139,9 @@ Check the signature before you run anything. The release key fingerprint is `FFF
 Linux:
 
 ```sh
-curl -fLO https://downloads.zecnero.org/wallet-v0.2.1/zecnero-wallet-linux-x86_64
-curl -fLO https://downloads.zecnero.org/wallet-v0.2.1/SHA256SUMS
-curl -fLO https://downloads.zecnero.org/wallet-v0.2.1/SHA256SUMS.asc
+curl -fLO https://downloads.zecnero.org/wallet-v0.2.2/zecnero-wallet-linux-x86_64
+curl -fLO https://downloads.zecnero.org/wallet-v0.2.2/SHA256SUMS
+curl -fLO https://downloads.zecnero.org/wallet-v0.2.2/SHA256SUMS.asc
 curl -fsSL https://zecnero.org/zecnero.asc | gpg --import
 gpg --fingerprint 653209A344E75767
 gpg --verify SHA256SUMS.asc SHA256SUMS
@@ -154,7 +154,7 @@ chmod +x zecnero-wallet-linux-x86_64
 Windows (PowerShell, with [Gpg4win](https://www.gpg4win.org/) installed):
 
 ```powershell
-$base = "https://downloads.zecnero.org/wallet-v0.2.1"
+$base = "https://downloads.zecnero.org/wallet-v0.2.2"
 foreach ($f in "zecnero-wallet.exe", "SHA256SUMS", "SHA256SUMS.asc") { curl.exe -fLO "$base/$f" }
 curl.exe -fLO https://zecnero.org/zecnero.asc
 $gpg = "C:\Program Files\GnuPG\bin\gpg.exe"
