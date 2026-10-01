@@ -16,7 +16,7 @@ regtest_migration_021 on the real 0.2.1 CLI, the multisig ceremony and node mode
 1 ignored (the params download, run separately: pass). GUI: windows-gnu build, 37 unit tests,
 and the driven Windows run (shield before NU1 to Sapling, after NU1 to Orchard) pass.
 
-## 0.2.2 (NU1 release, October 3, 2026)
+## 0.2.2 (NU1 release, October 6, 2026)
 
 The shielded-only / NU1 wallet is 0.2.2. The released 0.2.1 fails at NU1 (it expects branch id
 01524d5a), so the upgrade needs its own number; Orchard stays 0.3.0 (branch ws-b/orchard-lib).
