@@ -31,6 +31,16 @@ const ELSEWHERE: &str = "nmFjRjhupgdgVhG9GW8USBQyWhoJ84tLMND";
 const NU1_FROM_1: &str =
     "[network.testnet_parameters.activation_heights]\nNU6 = 1\n\"NU6.2\" = 1\n";
 
+/// NU1 from block 1, as on Mainnet; with `ZWALLET_EXCHANGE_NU2_FROM_1` set (a node with NU2),
+/// NU2 from block 1 too, as Mainnet will have it.
+fn activation() -> String {
+    let mut s = NU1_FROM_1.to_string();
+    if std::env::var_os("ZWALLET_EXCHANGE_NU2_FROM_1").is_some() {
+        s.push_str("\"NU6.3\" = 1\n");
+    }
+    s
+}
+
 fn cli(
     rpc: &RpcConfig,
     wallet: &Path,
@@ -279,7 +289,7 @@ impl Poller {
 #[ignore = "needs a zecnerod binary with NU1, and the Sapling params"]
 fn regtest_exchange_rpc_poll_rescan_reorg_and_withdrawals() {
     std::env::set_var("ZWALLET_TEST_FAST_KDF", "1");
-    let node = start_node_with(false, NU1_FROM_1, Some(39500..39999));
+    let node = start_node_with(false, &activation(), Some(39500..39999));
     let rpc = Rpc::new(node.rpc.clone()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
