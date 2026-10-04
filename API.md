@@ -480,13 +480,13 @@ Otherwise `WalletError::NotSynced(reason)`.
 - v3.2, also (NU1, 2026-09-27): the consensus branch id follows the network upgrade schedule.
   `params::branch_id_for(network, height)` is 0x01524D5A (`ZECNERO_BRANCH_ID`, Genesis) below NU1
   and 0x02524D5A (`ZECNERO_NU1_BRANCH_ID`) from NU1: Mainnet from height 1, Testnet from
-  `params::TESTNET_NU1_HEIGHT` (13,982, read from the vendored zcash_protocol), Regtest from the
+  `params::TESTNET_NU1_HEIGHT` (16,529, read from the vendored zcash_protocol), Regtest from the
   node's configured "NU6.2" height, read from `getblockchaininfo` "upgrades" at each sync.
   Shielded-only is an NU1 rule, so it starts at the same height on every network. The node's
   `consensus.nextblock` must equal the branch id the wallet expects for the next block, and on
   Mainnet/Testnet the node's NU1 height must equal the wallet's; otherwise sync fails with
   "update the wallet or the node". No expiry crosses the branch change. Wallets older than this
-  (0.2.1) cannot sign on the Testnet from block 13,982.
+  (0.2.1) cannot sign on the Testnet from block 16,529.
 - v3.2, also (zecnero-multisig, 2026-09-27), additive:
   - New module `zecnero_wallet::multisig::ceremony` (offline key ceremony for the founder
     keys): `dice_to_entropy` (99 rolls as one base-6 number, big-endian, no hash),
