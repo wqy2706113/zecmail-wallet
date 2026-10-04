@@ -269,7 +269,7 @@ mod tests {
         assert_eq!(b(Network::Mainnet, 1), ZECNERO_NU1_BRANCH_ID);
         assert_eq!(b(Network::Mainnet, 1_000_000), ZECNERO_NU1_BRANCH_ID);
         // Testnet: Genesis below NU1, NU1 at and above.
-        assert_eq!(TESTNET_NU1_HEIGHT, 25_200);
+        assert_eq!(TESTNET_NU1_HEIGHT, 13_982);
         assert_eq!(b(Network::Testnet, 1), ZECNERO_BRANCH_ID);
         assert_eq!(b(Network::Testnet, TESTNET_NU1_HEIGHT - 1), ZECNERO_BRANCH_ID);
         assert_eq!(b(Network::Testnet, TESTNET_NU1_HEIGHT), ZECNERO_NU1_BRANCH_ID);

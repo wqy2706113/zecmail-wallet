@@ -34,7 +34,7 @@ zecnero-multisig sign spend.psbt --seed-prompt [--expect-change <address>]
   list (or a unique 4-letter start) and re-asked if wrong, then the checksum.
 - NU1 and shielded-only (on ws-b/shielded-only's params): `create` signs with
   `branch_id_for(network, tip + 1)` (0x01524D5A before NU1, 0x02524D5A from it: Mainnet from
-  block 1, Testnet from `TESTNET_NU1_HEIGHT` 25,200, Regtest from the node's "NU6.2" height,
+  block 1, Testnet from `TESTNET_NU1_HEIGHT` 13,982, Regtest from the node's "NU6.2" height,
   read from getblockchaininfo and stored in the file as `regtest_nu1_height` for offline
   signers). Before NU1 the expiry is capped at NU1 - 1 (never "no expiry"), so a spend is
   never mined under another branch or rule than it was signed for. Every command checks the
