@@ -8,6 +8,7 @@ pub mod params;
 pub mod rpc;
 pub mod sapling;
 pub mod shield;
+pub mod signmessage;
 pub mod storage;
 pub mod sync;
 pub mod tx;

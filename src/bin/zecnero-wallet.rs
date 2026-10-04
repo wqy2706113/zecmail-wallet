@@ -71,6 +71,10 @@ enum Cmd {
         #[arg(long)]
         label: Option<String>,
     },
+    /// Sign a message (read from stdin) with a WIF private key, Bitcoin signmessage style with
+    /// the "Zecnero Signed Message:" prefix. Needs no wallet file. The key is read from
+    /// ZWALLET_WIF or the terminal and is never printed. Prints {"address", "signature"}.
+    SignMessage,
     /// List wallet addresses.
     Addresses,
     /// Show balance (spendable, immature coinbase, shield-only coinbase, pending).
@@ -248,6 +252,16 @@ fn run(cli: Cli) -> Result<(), WalletError> {
     let rpc = requested.clone().unwrap_or_else(|| default_node(network));
 
     match cli.cmd {
+        Cmd::SignMessage => {
+            let wif = read_secret("WIF private key: ", "ZWALLET_WIF")?;
+            let sk = zecnero_wallet::keys::parse_wif(network, &wif)?;
+            drop(wif);
+            let mut message = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut message)?;
+            let (address, signature) = zecnero_wallet::signmessage::sign(network, &sk, &message);
+            println!("{}", serde_json::json!({ "address": address, "signature": signature }));
+            return Ok(());
+        }
         Cmd::New => {
             let pw = passphrase(true)?;
             let (w, seed) = Wallet::create(&path, &pw, network, rpc)?;
@@ -300,7 +314,7 @@ fn run(cli: Cli) -> Result<(), WalletError> {
     }
 
     match cli.cmd {
-        Cmd::New | Cmd::Restore { .. } => unreachable!(),
+        Cmd::New | Cmd::Restore { .. } | Cmd::SignMessage => unreachable!(),
         Cmd::Import { label } => {
             let wif = read_secret("WIF private key: ", "ZWALLET_WIF")?;
             let a = w.import_wif(&wif, label)?;
