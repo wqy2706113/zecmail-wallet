@@ -5,7 +5,7 @@ Command-line wallet and Rust library for Zecnero (ZMR). It holds your keys, scan
 Every Zecnero payment is shielded. Transparent outputs exist only in mining rewards, which must be shielded before they can be spent. Mainnet enforces this from block 1. The testnet enforces it from its network upgrade (NU1).
 
 [![License: MIT OR Apache-2.0](docs/badges/license.svg)](#license)
-[![Release 0.3.0](docs/badges/release.svg)](https://zecnero.org/wallets)
+[![Release 0.2.2](docs/badges/release.svg)](https://zecnero.org/wallets)
 [![Status: testnet beta](docs/badges/testnet-beta.svg)](#status)
 
 Each command is followed by what it printed.
@@ -125,7 +125,7 @@ These were recorded on a local Regtest node (a Regtest node has no peers, so `pe
 
 ## Download
 
-Release pages: [zecnero.org/wallets](https://zecnero.org/wallets). Files for 0.3.0 are at <https://downloads.zecnero.org/wallet-v0.3.0/>:
+Release pages: [zecnero.org/wallets](https://zecnero.org/wallets). Files for 0.2.2, the recommended release, are at <https://downloads.zecnero.org/wallet-v0.2.2/>:
 
 | File | What |
 |---|---|
@@ -136,14 +136,18 @@ Release pages: [zecnero.org/wallets](https://zecnero.org/wallets). Files for 0.3
 
 The desktop wallet for Windows is [zecnero-wallet-gui](https://gitlab.com/zecnero/zecnero-wallet-gui).
 
+**0.3.0-beta (Orchard).** A beta of 0.3.0 is at <https://downloads.zecnero.org/wallet-v0.3.0-beta/>, with the same file names and the same checks (replace `wallet-v0.2.2` with `wallet-v0.3.0-beta` in the commands below). It adds Orchard and unified addresses. Orchard starts at NU1 (Testnet block 16,529); before that the beta shields to Sapling and pays a unified address through its Sapling receiver. 0.2.2 stays the recommended release.
+
+The beta changes the wallet file to format 2, which 0.2.2 cannot open. The first time it opens a wallet, it copies the file unchanged to `<wallet file>.v1.bak` (for example `testnet.wallet.v1.bak`, next to `testnet.wallet`), rewrites the wallet file in format 2 and scans the shielded pools again from the wallet's birthday. It does not replace a `.v1.bak` that already exists. To go back to 0.2.2, close the wallet and copy the `.v1.bak` file over the wallet file. To keep your 0.2.2 file untouched, try the beta on a copy instead: with no wallet program running, `cp testnet.wallet beta.wallet` in the data directory (below), then `zecnero-wallet --wallet beta.wallet balance` (the same passphrase opens it).
+
 Check the signature before you run anything. The release key fingerprint is `FFFC 8AC0 2BF7 B4B4 50B4 3B1F 6532 09A3 44E7 5767`. Compare it by eye with what gpg prints; gpg says "Good signature" for any key you have imported.
 
 Linux:
 
 ```sh
-curl -fLO https://downloads.zecnero.org/wallet-v0.3.0/zecnero-wallet-linux-x86_64
-curl -fLO https://downloads.zecnero.org/wallet-v0.3.0/SHA256SUMS
-curl -fLO https://downloads.zecnero.org/wallet-v0.3.0/SHA256SUMS.asc
+curl -fLO https://downloads.zecnero.org/wallet-v0.2.2/zecnero-wallet-linux-x86_64
+curl -fLO https://downloads.zecnero.org/wallet-v0.2.2/SHA256SUMS
+curl -fLO https://downloads.zecnero.org/wallet-v0.2.2/SHA256SUMS.asc
 curl -fsSL https://zecnero.org/zecnero.asc | gpg --import
 gpg --fingerprint 653209A344E75767
 gpg --verify SHA256SUMS.asc SHA256SUMS
@@ -156,7 +160,7 @@ chmod +x zecnero-wallet-linux-x86_64
 Windows (PowerShell, with [Gpg4win](https://www.gpg4win.org/) installed):
 
 ```powershell
-$base = "https://downloads.zecnero.org/wallet-v0.3.0"
+$base = "https://downloads.zecnero.org/wallet-v0.2.2"
 foreach ($f in "zecnero-wallet.exe", "SHA256SUMS", "SHA256SUMS.asc") { curl.exe -fLO "$base/$f" }
 curl.exe -fLO https://zecnero.org/zecnero.asc
 $gpg = "C:\Program Files\GnuPG\bin\gpg.exe"
