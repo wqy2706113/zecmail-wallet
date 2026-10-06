@@ -1,9 +1,9 @@
 [package]
 name = "zecnero-wallet"
-version = "0.2.2"
+version = "0.3.0-beta"
 edition = "2021"
 rust-version = "1.85"
-description = "Zecnero wallet library and CLI (transparent and Sapling): public node, your own zecnerod or a node URL"
+description = "Zecnero wallet library and CLI (transparent, Sapling and Orchard): public node, your own zecnerod or a node URL"
 license = "MIT OR Apache-2.0"
 repository = "https://gitlab.com/zecnero/zecnero-wallet"
 publish = false

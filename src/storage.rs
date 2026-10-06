@@ -1,7 +1,7 @@
 //! Encrypted wallet file: Argon2id (64 MiB, t=3, p=1) -> XChaCha20-Poly1305.
 //!
 //! On disk (JSON):
-//! `{"format":"zecnero-wallet","version":1,"network":"Testnet","kdf":{...},"nonce":b64,"ciphertext":b64}`.
+//! `{"format":"zecnero-wallet","version":2,"network":"Testnet","kdf":{...},"nonce":b64,"ciphertext":b64}`.
 //! The header (everything but the ciphertext) is the AEAD associated data, so it cannot be
 //! altered without detection. Writes are atomic: temp file in the same directory, fsync,
 //! rename, fsync of the directory. A fresh salt and nonce are drawn for every write.
@@ -22,7 +22,13 @@ use crate::error::{Result, WalletError};
 use crate::params::Network;
 
 pub const FORMAT: &str = "zecnero-wallet";
-pub const VERSION: u32 = 1;
+/// Version written. 2 (API v4): the scan checkpoints carry the Orchard tree and notes.
+/// Version 1 files (zecnero-wallet 0.2.x) are read and migrated by `Wallet::open`; a 0.2.x
+/// wallet refuses a version 2 file (`UnsupportedWalletVersion`), so it can never rewrite one
+/// without its Orchard state.
+pub const VERSION: u32 = 2;
+/// Oldest version read.
+pub const MIN_VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct KdfParams {
@@ -108,6 +114,11 @@ pub fn write_encrypted(path: &Path, network: Network, passphrase: &str, plaintex
 
 /// Reads and decrypts. Returns the network recorded in the header and the plaintext.
 pub fn read_encrypted(path: &Path, passphrase: &str) -> Result<(Network, Zeroizing<Vec<u8>>)> {
+    read_encrypted_versioned(path, passphrase).map(|(n, _, p)| (n, p))
+}
+
+/// As `read_encrypted`, also returning the file's format version.
+pub fn read_encrypted_versioned(path: &Path, passphrase: &str) -> Result<(Network, u32, Zeroizing<Vec<u8>>)> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -120,7 +131,7 @@ pub fn read_encrypted(path: &Path, passphrase: &str) -> Result<(Network, Zeroizi
     if repr.header.format != FORMAT {
         return Err(WalletError::CorruptWalletFile("not a zecnero-wallet file".into()));
     }
-    if repr.header.version != VERSION {
+    if !(MIN_VERSION..=VERSION).contains(&repr.header.version) {
         return Err(WalletError::UnsupportedWalletVersion(repr.header.version));
     }
     let nonce = B64
@@ -136,7 +147,7 @@ pub fn read_encrypted(path: &Path, passphrase: &str) -> Result<(Network, Zeroizi
     let pt = cipher
         .decrypt(XNonce::from_slice(&nonce), Payload { msg: &ct, aad: &aad(&repr.header) })
         .map_err(|_| WalletError::WrongPassphrase)?;
-    Ok((repr.header.network, Zeroizing::new(pt)))
+    Ok((repr.header.network, repr.header.version, Zeroizing::new(pt)))
 }
 
 /// Takes an exclusive, non-blocking lock on `<wallet>.lock` next to the wallet file. The lock

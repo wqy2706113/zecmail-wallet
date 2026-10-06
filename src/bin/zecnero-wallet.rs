@@ -1,4 +1,4 @@
-//! zecnero-wallet CLI: a Zecnero wallet (transparent and Sapling) that talks to the public
+//! zecnero-wallet CLI: a Zecnero wallet (transparent, Sapling and Orchard) that talks to the public
 //! node, your own zecnerod, or a node at a URL you choose. Keys, scanning and signing stay
 //! on this computer in every case.
 
@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 #[command(
     name = "zecnero-wallet",
     version,
-    about = "Zecnero wallet: transparent and Sapling, using the public node, your own zecnerod or a node URL",
+    about = "Zecnero wallet: transparent, Sapling and Orchard, using the public node, your own zecnerod or a node URL",
     after_help = PRIVACY
 )]
 struct Cli {
@@ -92,18 +92,19 @@ enum Cmd {
         #[arg(long)]
         new: bool,
     },
-    /// Send AMOUNT ZMR to ADDRESS: a Sapling address (payments are shielded-only on Mainnet,
-    /// and on the Testnet from its network upgrade: transparent addresses then only receive
-    /// mined coins). Spends transparent funds, with Sapling change, or shielded funds with
+    /// Send AMOUNT ZMR to ADDRESS: a Sapling or unified address (a unified address is paid to
+    /// its Orchard receiver). Payments are shielded-only on Mainnet, and on the Testnet from its
+    /// network upgrade: transparent addresses then only receive mined coins. Spends transparent
+    /// funds, with shielded change, or shielded funds (Sapling and Orchard notes) with
     /// --from-shielded.
     Send {
         address: String,
         /// Amount in ZMR, e.g. 1.5
         amount: String,
-        /// Text memo (Sapling recipients only, up to 512 bytes).
+        /// Text memo (Sapling and unified recipients only, up to 512 bytes).
         #[arg(long)]
         memo: Option<String>,
-        /// Spend Sapling notes instead of transparent coins.
+        /// Spend shielded notes (Sapling and Orchard) instead of transparent coins.
         #[arg(long)]
         from_shielded: bool,
         /// Skip the confirmation prompt.
@@ -129,12 +130,23 @@ enum Cmd {
         #[arg(long)]
         new: bool,
     },
+    /// Show the unified address (Orchard, Sapling and transparent receivers). --new moves
+    /// to fresh shielded receivers.
+    #[command(alias = "ua")]
+    UnifiedAddress {
+        #[arg(long)]
+        new: bool,
+    },
     /// Shield mined (mature coinbase) and other transparent coins into this wallet's
-    /// Sapling address. Needed before mined coins can be spent (Mainnet rule).
+    /// Sapling address, or its Orchard address (the unified address's pool) with
+    /// --pool orchard. Needed before mined coins can be spent (Mainnet rule).
     Shield {
         /// Only shield the coins of this wallet address (e.g. an imported key).
         #[arg(long)]
         from: Option<String>,
+        /// sapling (default) or orchard.
+        #[arg(long, default_value = "sapling")]
+        pool: String,
         #[arg(long)]
         yes: bool,
     },
@@ -173,9 +185,11 @@ fn passphrase(confirm: bool) -> Result<Zeroizing<String>, WalletError> {
 }
 
 fn confirm(p: &SendPreview) -> Result<bool, WalletError> {
-    let what = match p.kind.as_str() {
-        "shield" => "Shield mined/transparent coins into this wallet's Sapling address",
-        "shielded" => "Send from shielded (Sapling) funds",
+    let what = match (p.kind.as_str(), p.own_pool.as_str()) {
+        ("shield", "orchard") => "Shield mined/transparent coins into this wallet's Orchard address",
+        ("shield", _) => "Shield mined/transparent coins into this wallet's Sapling address",
+        ("shielded", _) if p.orchard_notes > 0 => "Send from shielded (Sapling and Orchard) funds",
+        ("shielded", _) => "Send from shielded (Sapling) funds",
         _ => "Send from transparent funds",
     };
     println!("  {what}");
@@ -190,7 +204,13 @@ fn confirm(p: &SendPreview) -> Result<bool, WalletError> {
         Some(a) => println!("  Change:      {} ZMR -> {} (this wallet)", format_zmr(p.change), a),
         None => println!("  Change:      none"),
     }
-    println!("  Inputs:      {} transparent, {} shielded notes ({} ZMR)", p.inputs, p.notes, format_zmr(p.total_in));
+    println!(
+        "  Inputs:      {} transparent, {} shielded notes ({} Orchard) ({} ZMR)",
+        p.inputs,
+        p.notes,
+        p.orchard_notes,
+        format_zmr(p.total_in)
+    );
     println!("  Total spent: {} ZMR", format_zmr(p.amount + p.fee));
     print!("Send? Type 'yes' to confirm: ");
     std::io::stdout().flush()?;
@@ -355,6 +375,7 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             }
             println!("Pending change:    {} ZMR", format_zmr(b.pending_incoming));
             println!("Shielded (Sapling): {} ZMR spendable, {} ZMR pending", format_zmr(b.shielded_spendable), format_zmr(b.shielded_pending));
+            println!("Shielded (Orchard): {} ZMR spendable, {} ZMR pending", format_zmr(b.orchard_spendable), format_zmr(b.orchard_pending));
             println!("Total:             {} ZMR", format_zmr(b.total));
         }
         Cmd::History { limit } => {
@@ -365,7 +386,7 @@ fn run(cli: Cli) -> Result<(), WalletError> {
                     h.height.map(|x| x.to_string()).unwrap_or_else(|| "pending".into()),
                     sign, format_zmr(h.net.unsigned_abs()),
                     h.fee.map(|f| format!(" fee {}", format_zmr(f))).unwrap_or_default(),
-                    if h.is_coinbase { " coinbase" } else if h.shielded { " shielded" } else { "" },
+                    if h.is_coinbase { " coinbase" } else if h.orchard { " shielded (Orchard)" } else if h.shielded { " shielded" } else { "" },
                     if h.counterparties.is_empty() { String::new() } else { format!(" to {}", h.counterparties.join(",")) });
                 for m in &h.memos {
                     println!("    memo: {m}");
@@ -383,6 +404,9 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             } else {
                 w.preview_send_memo(&address, z, memo.as_deref())?
             };
+            if address.trim().starts_with("nu") && !w.orchard_active() {
+                eprintln!("Before the network upgrade NU1 the unified address is paid through its Sapling receiver.");
+            }
             if !yes && !confirm(&p)? {
                 println!("Cancelled.");
                 return Ok(());
@@ -406,11 +430,23 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             let a = if new { w.new_sapling_address()? } else { w.sapling_address()? };
             println!("{}", a.address);
         }
-        Cmd::Shield { from, yes } => {
-            let p = match from {
-                Some(f) => w.preview_shield_from(&f)?,
-                None => w.preview_shield()?,
+        Cmd::UnifiedAddress { new } => {
+            let a = if new { w.new_unified_address()? } else { w.unified_address()? };
+            println!("{}", a.address);
+        }
+        Cmd::Shield { from, pool, yes } => {
+            let pool = match pool.to_ascii_lowercase().as_str() {
+                "sapling" => zecnero_wallet::Pool::Sapling,
+                "orchard" | "unified" => zecnero_wallet::Pool::Orchard,
+                other => return Err(WalletError::Internal(format!("unknown pool {other}: use sapling or orchard"))),
             };
+            let p = match from {
+                Some(f) => w.preview_shield_from_to(&f, pool)?,
+                None => w.preview_shield_to(pool)?,
+            };
+            if pool == zecnero_wallet::Pool::Orchard && p.own_pool != "orchard" {
+                eprintln!("Before the network upgrade NU1 coins are shielded into Sapling, not Orchard.");
+            }
             if !yes && !confirm(&p)? {
                 println!("Cancelled.");
                 return Ok(());
