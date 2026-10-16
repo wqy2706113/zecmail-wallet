@@ -41,8 +41,10 @@ use zcash_protocol::consensus::{BranchId, NetworkConstants, Parameters};
 use zip32::{AccountId, ChildIndex, Scope};
 
 use crate::error::{Result, WalletError};
+use crate::orchard_pool::{OrchardNoteRec, OrchardTree, OrchardWitness};
 use crate::params::Network;
 use crate::rpc::Rpc;
+use orchard::tree::MerkleHashOrchard;
 
 pub const REORG_DEPTH: u32 = 20;
 
@@ -216,13 +218,20 @@ fn witness_hex(w: &Witness) -> String {
     hex::encode(v)
 }
 
-/// The scan cursor: everything the wallet knows after block `height`.
+/// The scan cursor: everything the wallet knows after block `height`, for both shielded
+/// pools, so a reorg rewinds Sapling and Orchard together.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ScanPoint {
     pub height: u32,
     pub block_hash: String,
     pub tree: String,
     pub notes: Vec<NoteRec>,
+    /// Orchard note commitment tree after this block, hex (wallet file v2). Empty in points
+    /// written by v0.2.x, which are never scanned from: opening such a file restarts the scan.
+    #[serde(default)]
+    pub orchard_tree: String,
+    #[serde(default)]
+    pub orchard_notes: Vec<OrchardNoteRec>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -258,6 +267,16 @@ impl SaplingState {
         self.tip.as_ref().map(|t| &t.notes[..]).unwrap_or(&[])
     }
 
+    pub fn orchard_notes(&self) -> &[OrchardNoteRec] {
+        self.tip.as_ref().map(|t| &t.orchard_notes[..]).unwrap_or(&[])
+    }
+
+    /// Orchard anchor (tree root) at the scanned tip.
+    pub fn orchard_anchor(&self) -> Result<orchard::Anchor> {
+        let t = self.tip.as_ref().ok_or_else(|| WalletError::Internal("not scanned".into()))?;
+        Ok(orchard::Anchor::from(crate::orchard_pool::tree_from_hex(&t.orchard_tree)?.root()))
+    }
+
     pub fn scanned_height(&self) -> Option<u32> {
         self.tip.as_ref().map(|t| t.height)
     }
@@ -286,8 +305,14 @@ pub struct TxInfo {
     pub sapling_spends: u32,
     /// Sapling value balance (positive: value leaving the Sapling pool).
     pub sapling_value_balance: i64,
-    /// Sapling outputs to others, recovered with the wallet's outgoing viewing key.
+    /// Sapling and Orchard outputs to others, recovered with the wallet's outgoing viewing keys.
     pub sent_to: Vec<(String, u64)>,
+    /// Orchard actions (each may hold a real or a dummy spend). Wallet file v2.
+    #[serde(default)]
+    pub orchard_actions: u32,
+    /// Orchard value balance (positive: value leaving the Orchard pool). Wallet file v2.
+    #[serde(default)]
+    pub orchard_value_balance: i64,
 }
 
 /// The transparent address a standard output script pays, if it is P2PKH or P2SH.
@@ -303,9 +328,16 @@ pub fn script_address(network: Network, script: &[u8]) -> Option<String> {
     Some(bs58::encode(v).with_check().into_string())
 }
 
-/// Builds the history record of `tx`. `dfvk` recovers the recipients of our own Sapling
-/// sends (outputs to our own addresses are left out).
-pub fn tx_info(network: Network, tx: &Transaction, height: Option<u32>, time: Option<i64>, dfvk: &DiversifiableFullViewingKey) -> TxInfo {
+/// Builds the history record of `tx`. `dfvk` and `ofvk` recover the recipients of our own
+/// shielded sends (outputs to our own addresses are left out).
+pub fn tx_info(
+    network: Network,
+    tx: &Transaction,
+    height: Option<u32>,
+    time: Option<i64>,
+    dfvk: &DiversifiableFullViewingKey,
+    ofvk: &orchard::keys::FullViewingKey,
+) -> TxInfo {
     let (mut inputs, mut outputs, mut coinbase) = (vec![], vec![], false);
     if let Some(b) = tx.transparent_bundle() {
         coinbase = b.is_coinbase();
@@ -332,7 +364,31 @@ pub fn tx_info(network: Network, tx: &Transaction, height: Option<u32>, time: Op
             sent_to.push((encode_address(network, &addr), v));
         }
     }
-    TxInfo { txid: tx.txid().to_string(), height, time, coinbase, inputs, outputs, sapling_spends, sapling_value_balance, sent_to }
+    let (mut orchard_actions, mut orchard_value_balance) = (0, 0);
+    if let Some(b) = tx.orchard_bundle() {
+        orchard_actions = b.actions().len() as u32;
+        orchard_value_balance = i64::from(*b.value_balance());
+        let ovks = [ofvk.to_ovk(orchard::keys::Scope::External), ofvk.to_ovk(orchard::keys::Scope::Internal)];
+        for (addr, v, _) in crate::orchard_pool::recover_outputs(b, &ovks).into_iter().flatten() {
+            if v == 0 || ofvk.scope_for_address(&addr).is_some() {
+                continue;
+            }
+            sent_to.push((crate::orchard_pool::encode_orchard_only(network, &addr), v));
+        }
+    }
+    TxInfo {
+        txid: tx.txid().to_string(),
+        height,
+        time,
+        coinbase,
+        inputs,
+        outputs,
+        sapling_spends,
+        sapling_value_balance,
+        sent_to,
+        orchard_actions,
+        orchard_value_balance,
+    }
 }
 
 /// Outcome of a scan.
@@ -429,7 +485,22 @@ fn initial_point(rpc: &Rpc, birthday: u32) -> Result<ScanPoint> {
             return Err(WalletError::Internal(format!("tree root mismatch at {h}: node {root}")));
         }
     }
-    Ok(ScanPoint { height: h, block_hash: rpc.block_hash(h)?, tree: tree_hex(&tree), notes: vec![] })
+    // Orchard: zecnerod leaves `finalState` out while the tree is empty.
+    let ostate = v.pointer("/orchard/commitments/finalState").and_then(|s| s.as_str()).unwrap_or("000000");
+    let otree = crate::orchard_pool::tree_from_hex(ostate)?;
+    if let Some(root) = v.pointer("/orchard/commitments/finalRoot").and_then(|s| s.as_str()) {
+        if crate::orchard_pool::root_rpc_hex(&otree) != root {
+            return Err(WalletError::Internal(format!("Orchard tree root mismatch at {h}: node {root}")));
+        }
+    }
+    Ok(ScanPoint {
+        height: h,
+        block_hash: rpc.block_hash(h)?,
+        tree: tree_hex(&tree),
+        notes: vec![],
+        orchard_tree: crate::orchard_pool::tree_hex(&otree),
+        orchard_notes: vec![],
+    })
 }
 
 /// Blocks per `getblock` batch.
@@ -441,10 +512,12 @@ type FetchedBatch = Result<Vec<(u32, Vec<u8>)>>;
 /// stops after about that long (`done` is then false) with `state` consistent at the last
 /// block scanned, so the caller can save and continue. On an error `state` is also left
 /// consistent at the last block scanned.
+#[allow(clippy::too_many_arguments)]
 pub fn scan(
     state: &mut SaplingState,
     network: Network,
     dfvk: &DiversifiableFullViewingKey,
+    ofvk: &orchard::keys::FullViewingKey,
     rpc: &Rpc,
     tip: u32,
     progress: &ScanProgress,
@@ -495,6 +568,10 @@ pub fn scan(
     }
 
     let cur = state.tip.clone().expect("set");
+    if cur.orchard_tree.is_empty() {
+        // A v0.2.x checkpoint: the file is migrated by restarting the scan when it is opened.
+        return Err(WalletError::Internal("the scan state has no Orchard tree; rescan from the birthday".into()));
+    }
     progress.scanned.store(cur.height, Relaxed);
     let start = cur.height + 1;
     if start > tip {
@@ -510,10 +587,18 @@ pub fn scan(
     // Blocks at or above this height may still be reorganized: keep a checkpoint for each.
     let checkpoint_from = tip.saturating_sub(REORG_DEPTH);
 
+    let oivks = crate::orchard_pool::ivks(ofvk);
     let mut scan = Scanning {
         tree: tree_from_hex(&cur.tree)?,
         witnesses: cur.notes.iter().map(|n| if n.spent_in.is_none() { n.witness().ok() } else { None }).collect(),
         notes: cur.notes,
+        otree: crate::orchard_pool::tree_from_hex(&cur.orchard_tree)?,
+        owitnesses: cur
+            .orchard_notes
+            .iter()
+            .map(|n| if n.spent_in.is_none() { n.witness().map(Some) } else { Ok(None) })
+            .collect::<Result<Vec<_>>>()?,
+        onotes: cur.orchard_notes,
         new_txs: vec![],
         last: (cur.height, cur.block_hash),
         committed: cur.height,
@@ -555,7 +640,7 @@ pub fn scan(
                         // The node's chain changed under us; the next scan rewinds.
                         return Ok(());
                     }
-                    scan.block(network, dfvk, &ivks, &nks, h, &hdr, &txs, &mut report)?;
+                    scan.block(network, dfvk, &ivks, &nks, ofvk, &oivks, h, &hdr, &txs, &mut report)?;
                     progress.scanned.store(h, Relaxed);
                     if h >= checkpoint_from {
                         scan.commit(state);
@@ -584,6 +669,9 @@ struct Scanning {
     tree: Tree,
     notes: Vec<NoteRec>,
     witnesses: Vec<Option<Witness>>,
+    otree: OrchardTree,
+    onotes: Vec<OrchardNoteRec>,
+    owitnesses: Vec<Option<OrchardWitness>>,
     new_txs: Vec<TxInfo>,
     /// Height and hash of the last block processed.
     last: (u32, String),
@@ -599,15 +687,25 @@ impl Scanning {
         dfvk: &DiversifiableFullViewingKey,
         ivks: &[(Scope, PreparedIncomingViewingKey); 2],
         nks: &[(Scope, sapling::keys::NullifierDerivingKey); 2],
+        ofvk: &orchard::keys::FullViewingKey,
+        oivks: &[orchard::keys::IncomingViewingKey; 2],
         h: u32,
         hdr: &BlockHeader,
         txs: &[Transaction],
         report: &mut ScanReport,
     ) -> Result<()> {
         for tx in txs {
-            let Some(bundle) = tx.sapling_bundle() else { continue };
             let mut ours = false;
             let mut txid = None;
+            if let Some(bundle) = tx.orchard_bundle() {
+                ours |= self.orchard_bundle(tx, bundle, ofvk, oivks, h, &mut txid, report)?;
+            }
+            let Some(bundle) = tx.sapling_bundle() else {
+                if ours {
+                    self.new_txs.push(tx_info(network, tx, Some(h), Some(i64::from(hdr.time)), dfvk, ofvk));
+                }
+                continue;
+            };
             for sp in bundle.shielded_spends() {
                 let nf = hex::encode(sp.nullifier().0);
                 for (i, n) in self.notes.iter_mut().enumerate() {
@@ -653,11 +751,64 @@ impl Scanning {
                 }
             }
             if ours {
-                self.new_txs.push(tx_info(network, tx, Some(h), Some(i64::from(hdr.time)), dfvk));
+                self.new_txs.push(tx_info(network, tx, Some(h), Some(i64::from(hdr.time)), dfvk, ofvk));
             }
         }
         self.last = (h, hdr.hash.clone());
         Ok(())
+    }
+
+    /// One Orchard bundle: spends of our notes by nullifier, every commitment into the tree
+    /// and the witnesses, and trial decryption with the external and internal IVKs.
+    #[allow(clippy::too_many_arguments)]
+    fn orchard_bundle<A: orchard::bundle::Authorization, V>(
+        &mut self,
+        tx: &Transaction,
+        bundle: &orchard::Bundle<A, V>,
+        ofvk: &orchard::keys::FullViewingKey,
+        oivks: &[orchard::keys::IncomingViewingKey; 2],
+        h: u32,
+        txid: &mut Option<String>,
+        report: &mut ScanReport,
+    ) -> Result<bool> {
+        let mut ours = false;
+        for action in bundle.actions() {
+            let nf = hex::encode(action.nullifier().to_bytes());
+            for (i, n) in self.onotes.iter_mut().enumerate() {
+                if n.nullifier == nf && n.spent_in.is_none() {
+                    n.spent_in = Some(txid.get_or_insert_with(|| tx.txid().to_string()).clone());
+                    n.spent_height = Some(h);
+                    self.owitnesses[i] = None;
+                    ours = true;
+                }
+            }
+        }
+        let mut found: BTreeMap<usize, (orchard::Note, orchard::Address, [u8; 512])> = bundle
+            .decrypt_outputs_with_keys(oivks)
+            .into_iter()
+            .map(|(i, _, n, a, m)| (i, (n, a, m)))
+            .collect();
+        for (ai, action) in bundle.actions().iter().enumerate() {
+            let leaf = MerkleHashOrchard::from_cmx(action.cmx());
+            self.otree.append(leaf).map_err(|_| WalletError::Internal("orchard tree full".into()))?;
+            for w in self.owitnesses.iter_mut().flatten() {
+                w.append(leaf).map_err(|_| WalletError::Internal("orchard witness full".into()))?;
+            }
+            let Some((note, addr, memo)) = found.remove(&ai) else { continue };
+            // The note must commit to exactly this action's cmx, or its witness would be wrong.
+            if orchard::note::ExtractedNoteCommitment::from(note.commitment()) != *action.cmx() {
+                continue;
+            }
+            let Some(scope) = ofvk.scope_for_address(&addr) else { continue };
+            let w = OrchardWitness::from_tree(self.otree.clone()).ok_or_else(|| WalletError::Internal("orchard witness".into()))?;
+            let nf = note.nullifier(ofvk).to_bytes();
+            let t = txid.get_or_insert_with(|| tx.txid().to_string()).clone();
+            self.onotes.push(OrchardNoteRec::new(t, ai as u32, h, &note, scope == orchard::keys::Scope::Internal, nf, &memo));
+            self.owitnesses.push(Some(w));
+            report.new_notes += 1;
+            ours = true;
+        }
+        Ok(ours)
     }
 
     /// Writes the scan position into `state` as its new tip.
@@ -667,7 +818,19 @@ impl Scanning {
                 n.witness = witness_hex(w);
             }
         }
-        let point = ScanPoint { height: self.last.0, block_hash: self.last.1.clone(), tree: tree_hex(&self.tree), notes: self.notes.clone() };
+        for (n, w) in self.onotes.iter_mut().zip(&self.owitnesses) {
+            if let Some(w) = w {
+                n.witness = crate::orchard_pool::witness_hex(w);
+            }
+        }
+        let point = ScanPoint {
+            height: self.last.0,
+            block_hash: self.last.1.clone(),
+            tree: tree_hex(&self.tree),
+            notes: self.notes.clone(),
+            orchard_tree: crate::orchard_pool::tree_hex(&self.otree),
+            orchard_notes: self.onotes.clone(),
+        };
         if let Some(old) = state.tip.replace(point) {
             state.history.push_back(old);
             while state.history.len() > REORG_DEPTH as usize + 1 {

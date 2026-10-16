@@ -1,4 +1,4 @@
-//! zecnero-wallet CLI: a Zecnero wallet (transparent and Sapling) that talks to the public
+//! zecnero-wallet CLI: a Zecnero wallet (transparent, Sapling and Orchard) that talks to the public
 //! node, your own zecnerod, or a node at a URL you choose. Keys, scanning and signing stay
 //! on this computer in every case.
 
@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 #[command(
     name = "zecnero-wallet",
     version,
-    about = "Zecnero wallet: transparent and Sapling, using the public node, your own zecnerod or a node URL",
+    about = "Zecnero wallet: transparent, Sapling and Orchard, using the public node, your own zecnerod or a node URL",
     after_help = PRIVACY
 )]
 struct Cli {
@@ -43,8 +43,9 @@ struct Cli {
     #[arg(long, global = true)]
     no_cookie: bool,
     /// Allow spending mature coinbase into transparent outputs for this command only.
-    /// Only Zecnero Testnet (and a Regtest node configured for it) accept this; Mainnet
-    /// consensus requires mined coins to be shielded first, so this is refused there.
+    /// Only Zecnero Testnet before its network upgrade (NU1), and a Regtest node configured
+    /// for it, accept this. Mainnet consensus requires mined coins to be shielded first, so
+    /// this is refused there; the Testnet requires the same from NU1 on.
     #[arg(long, global = true)]
     testnet_allow_unshielded_coinbase: bool,
     /// Regtest only: refuse transparent recipients, for a node run with
@@ -71,6 +72,10 @@ enum Cmd {
         #[arg(long)]
         label: Option<String>,
     },
+    /// Sign a message (read from stdin) with a WIF private key, Bitcoin signmessage style with
+    /// the "Zecnero Signed Message:" prefix. Needs no wallet file. The key is read from
+    /// ZWALLET_WIF or the terminal and is never printed. Prints {"address", "signature"}.
+    SignMessage,
     /// List wallet addresses.
     Addresses,
     /// Show balance (spendable, immature coinbase, shield-only coinbase, pending).
@@ -80,23 +85,26 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Show a receive address (first unused). --new always derives a fresh one.
+    /// Show a transparent (nm...) receive address (first unused). --new always derives a fresh
+    /// one. On Mainnet, and on the Testnet from its network upgrade (NU1), only mining rewards
+    /// can be paid to it: give payers your Sapling address (z-address).
     Receive {
         #[arg(long)]
         new: bool,
     },
-    /// Send AMOUNT ZMR to ADDRESS: a Sapling address (payments are shielded-only on Mainnet,
-    /// and on the Testnet from its network upgrade: transparent addresses then only receive
-    /// mined coins). Spends transparent funds, with Sapling change, or shielded funds with
+    /// Send AMOUNT ZMR to ADDRESS: a Sapling or unified address (a unified address is paid to
+    /// its Orchard receiver). Payments are shielded-only on Mainnet, and on the Testnet from its
+    /// network upgrade: transparent addresses then only receive mined coins. Spends transparent
+    /// funds, with shielded change, or shielded funds (Sapling and Orchard notes) with
     /// --from-shielded.
     Send {
         address: String,
         /// Amount in ZMR, e.g. 1.5
         amount: String,
-        /// Text memo (Sapling recipients only, up to 512 bytes).
+        /// Text memo (Sapling and unified recipients only, up to 512 bytes).
         #[arg(long)]
         memo: Option<String>,
-        /// Spend Sapling notes instead of transparent coins.
+        /// Spend shielded notes (Sapling and Orchard) instead of transparent coins.
         #[arg(long)]
         from_shielded: bool,
         /// Skip the confirmation prompt.
@@ -122,12 +130,23 @@ enum Cmd {
         #[arg(long)]
         new: bool,
     },
+    /// Show the unified address (Orchard, Sapling and transparent receivers). --new moves
+    /// to fresh shielded receivers.
+    #[command(alias = "ua")]
+    UnifiedAddress {
+        #[arg(long)]
+        new: bool,
+    },
     /// Shield mined (mature coinbase) and other transparent coins into this wallet's
-    /// Sapling address. Needed before mined coins can be spent (Mainnet rule).
+    /// Sapling address, or its Orchard address (the unified address's pool) with
+    /// --pool orchard. Needed before mined coins can be spent (Mainnet rule).
     Shield {
         /// Only shield the coins of this wallet address (e.g. an imported key).
         #[arg(long)]
         from: Option<String>,
+        /// sapling (default) or orchard.
+        #[arg(long, default_value = "sapling")]
+        pool: String,
         #[arg(long)]
         yes: bool,
     },
@@ -166,9 +185,11 @@ fn passphrase(confirm: bool) -> Result<Zeroizing<String>, WalletError> {
 }
 
 fn confirm(p: &SendPreview) -> Result<bool, WalletError> {
-    let what = match p.kind.as_str() {
-        "shield" => "Shield mined/transparent coins into this wallet's Sapling address",
-        "shielded" => "Send from shielded (Sapling) funds",
+    let what = match (p.kind.as_str(), p.own_pool.as_str()) {
+        ("shield", "orchard") => "Shield mined/transparent coins into this wallet's Orchard address",
+        ("shield", _) => "Shield mined/transparent coins into this wallet's Sapling address",
+        ("shielded", _) if p.orchard_notes > 0 => "Send from shielded (Sapling and Orchard) funds",
+        ("shielded", _) => "Send from shielded (Sapling) funds",
         _ => "Send from transparent funds",
     };
     println!("  {what}");
@@ -183,7 +204,13 @@ fn confirm(p: &SendPreview) -> Result<bool, WalletError> {
         Some(a) => println!("  Change:      {} ZMR -> {} (this wallet)", format_zmr(p.change), a),
         None => println!("  Change:      none"),
     }
-    println!("  Inputs:      {} transparent, {} shielded notes ({} ZMR)", p.inputs, p.notes, format_zmr(p.total_in));
+    println!(
+        "  Inputs:      {} transparent, {} shielded notes ({} Orchard) ({} ZMR)",
+        p.inputs,
+        p.notes,
+        p.orchard_notes,
+        format_zmr(p.total_in)
+    );
     println!("  Total spent: {} ZMR", format_zmr(p.amount + p.fee));
     print!("Send? Type 'yes' to confirm: ");
     std::io::stdout().flush()?;
@@ -248,6 +275,16 @@ fn run(cli: Cli) -> Result<(), WalletError> {
     let rpc = requested.clone().unwrap_or_else(|| default_node(network));
 
     match cli.cmd {
+        Cmd::SignMessage => {
+            let wif = read_secret("WIF private key: ", "ZWALLET_WIF")?;
+            let sk = zecnero_wallet::keys::parse_wif(network, &wif)?;
+            drop(wif);
+            let mut message = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut message)?;
+            let (address, signature) = zecnero_wallet::signmessage::sign(network, &sk, &message);
+            println!("{}", serde_json::json!({ "address": address, "signature": signature }));
+            return Ok(());
+        }
         Cmd::New => {
             let pw = passphrase(true)?;
             let (w, seed) = Wallet::create(&path, &pw, network, rpc)?;
@@ -259,7 +296,10 @@ fn run(cli: Cli) -> Result<(), WalletError> {
                     println!();
                 }
             }
-            println!("\nFirst receive address: {}", w.addresses()[0].address);
+            println!("\nFirst transparent address (mining rewards): {}", w.addresses()[0].address);
+            if let Ok(z) = w.sapling_address() {
+                println!("Sapling address (for payments): {}", z.address);
+            }
             println!("Node: {}", w.rpc_config().describe());
             if w.rpc_config().mode != NodeMode::OwnNode {
                 println!("\n{PRIVACY}");
@@ -300,7 +340,7 @@ fn run(cli: Cli) -> Result<(), WalletError> {
     }
 
     match cli.cmd {
-        Cmd::New | Cmd::Restore { .. } => unreachable!(),
+        Cmd::New | Cmd::Restore { .. } | Cmd::SignMessage => unreachable!(),
         Cmd::Import { label } => {
             let wif = read_secret("WIF private key: ", "ZWALLET_WIF")?;
             let a = w.import_wif(&wif, label)?;
@@ -321,10 +361,21 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             println!("Spendable:         {} ZMR", format_zmr(b.spendable));
             println!("Immature coinbase: {} ZMR (needs {} confirmations)", format_zmr(b.immature), zecnero_wallet::COINBASE_MATURITY);
             if b.coinbase_shield_only > 0 {
-                println!("Mined, must be shielded: {} ZMR  (Mainnet rule; on Testnet, --testnet-allow-unshielded-coinbase spends it directly)", format_zmr(b.coinbase_shield_only));
+                // The Testnet exception ends at its network upgrade (NU1): the same binary runs
+                // on both sides of it, so the note follows the height of the next block.
+                let note = if network == Network::Testnet && !network.shielded_only_at(b.tip_height + 1) {
+                    format!(
+                        "Mainnet rule; on Testnet until block {}, --testnet-allow-unshielded-coinbase spends it directly",
+                        zecnero_wallet::params::TESTNET_NU1_HEIGHT
+                    )
+                } else {
+                    "shield it first: zecnero-wallet shield".to_string()
+                };
+                println!("Mined, must be shielded: {} ZMR  ({note})", format_zmr(b.coinbase_shield_only));
             }
             println!("Pending change:    {} ZMR", format_zmr(b.pending_incoming));
             println!("Shielded (Sapling): {} ZMR spendable, {} ZMR pending", format_zmr(b.shielded_spendable), format_zmr(b.shielded_pending));
+            println!("Shielded (Orchard): {} ZMR spendable, {} ZMR pending", format_zmr(b.orchard_spendable), format_zmr(b.orchard_pending));
             println!("Total:             {} ZMR", format_zmr(b.total));
         }
         Cmd::History { limit } => {
@@ -335,7 +386,7 @@ fn run(cli: Cli) -> Result<(), WalletError> {
                     h.height.map(|x| x.to_string()).unwrap_or_else(|| "pending".into()),
                     sign, format_zmr(h.net.unsigned_abs()),
                     h.fee.map(|f| format!(" fee {}", format_zmr(f))).unwrap_or_default(),
-                    if h.is_coinbase { " coinbase" } else if h.shielded { " shielded" } else { "" },
+                    if h.is_coinbase { " coinbase" } else if h.orchard { " shielded (Orchard)" } else if h.shielded { " shielded" } else { "" },
                     if h.counterparties.is_empty() { String::new() } else { format!(" to {}", h.counterparties.join(",")) });
                 for m in &h.memos {
                     println!("    memo: {m}");
@@ -353,6 +404,9 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             } else {
                 w.preview_send_memo(&address, z, memo.as_deref())?
             };
+            if address.trim().starts_with("nu") && !w.orchard_active() {
+                eprintln!("Before the network upgrade NU1 the unified address is paid through its Sapling receiver.");
+            }
             if !yes && !confirm(&p)? {
                 println!("Cancelled.");
                 return Ok(());
@@ -376,11 +430,23 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             let a = if new { w.new_sapling_address()? } else { w.sapling_address()? };
             println!("{}", a.address);
         }
-        Cmd::Shield { from, yes } => {
-            let p = match from {
-                Some(f) => w.preview_shield_from(&f)?,
-                None => w.preview_shield()?,
+        Cmd::UnifiedAddress { new } => {
+            let a = if new { w.new_unified_address()? } else { w.unified_address()? };
+            println!("{}", a.address);
+        }
+        Cmd::Shield { from, pool, yes } => {
+            let pool = match pool.to_ascii_lowercase().as_str() {
+                "sapling" => zecnero_wallet::Pool::Sapling,
+                "orchard" | "unified" => zecnero_wallet::Pool::Orchard,
+                other => return Err(WalletError::Internal(format!("unknown pool {other}: use sapling or orchard"))),
             };
+            let p = match from {
+                Some(f) => w.preview_shield_from_to(&f, pool)?,
+                None => w.preview_shield_to(pool)?,
+            };
+            if pool == zecnero_wallet::Pool::Orchard && p.own_pool != "orchard" {
+                eprintln!("Before the network upgrade NU1 coins are shielded into Sapling, not Orchard.");
+            }
             if !yes && !confirm(&p)? {
                 println!("Cancelled.");
                 return Ok(());

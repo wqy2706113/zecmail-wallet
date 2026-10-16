@@ -1,6 +1,6 @@
 # zecnero-wallet library API (for the Tauri command layer)
 
-Status: **v3.2** (2026-09-27). The body below describes v1.3; every change since then is in the
+Status: **v4.0** (2026-09-27). The body below describes v1.3; every change since then is in the
 changelog at the bottom, and v3.0 there is the current contract for node modes, syncing and the
 send gate. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
 
@@ -18,8 +18,7 @@ send gate. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
   and input. Never use floats.
 - Payments are **shielded-only** on Mainnet and the Testnet since v3.2: a transparent
   recipient is refused with `WalletError::ShieldedOnly` (see the changelog). This v1.3 body
-  predates Sapling (v2.1); unified/Orchard (`nu…`) destinations are refused with
-  `WalletError::ShieldedNotSupported`.
+  predates Sapling (v2.1); unified (`nu…`) destinations are accepted since v4.0.
 - Networks: `Testnet` and `Regtest`. `Mainnet` returns
   `WalletError::MainnetNotSupported` until the SLIP-44 coin type is decided
   (a later change of coin type would change every derived address).
@@ -482,13 +481,13 @@ Otherwise `WalletError::NotSynced(reason)`.
 - v3.2, also (NU1, 2026-09-27): the consensus branch id follows the network upgrade schedule.
   `params::branch_id_for(network, height)` is 0x01524D5A (`ZECNERO_BRANCH_ID`, Genesis) below NU1
   and 0x02524D5A (`ZECNERO_NU1_BRANCH_ID`) from NU1: Mainnet from height 1, Testnet from
-  `params::TESTNET_NU1_HEIGHT` (25,200, read from the vendored zcash_protocol), Regtest from the
+  `params::TESTNET_NU1_HEIGHT` (16,529, read from the vendored zcash_protocol), Regtest from the
   node's configured "NU6.2" height, read from `getblockchaininfo` "upgrades" at each sync.
   Shielded-only is an NU1 rule, so it starts at the same height on every network. The node's
   `consensus.nextblock` must equal the branch id the wallet expects for the next block, and on
   Mainnet/Testnet the node's NU1 height must equal the wallet's; otherwise sync fails with
   "update the wallet or the node". No expiry crosses the branch change. Wallets older than this
-  (0.2.1) cannot sign on the Testnet from block 25,200.
+  (0.2.1) cannot sign on the Testnet from block 16,529.
 - v3.2, also (zecnero-multisig, 2026-09-27), additive:
   - New module `zecnero_wallet::multisig::ceremony` (offline key ceremony for the founder
     keys): `dice_to_entropy` (99 rolls as one base-6 number, big-endian, no hash),
@@ -509,3 +508,54 @@ Otherwise `WalletError::NotSynced(reason)`.
   {Dice, OsRng} (as_str "dice"/"os-rng", describe), key_record(key, source) (the public
   record keygen --out writes, ending "entropy: <source>"), MAINNET_OS_RNG_CONFIRMATION,
   MAINNET_OS_RNG_SUPPORTED, mainnet_os_rng_confirmed}`. The GUI does not use them.
+- v4.0 (2026-09-27): **Orchard and unified addresses.** Additive for callers, but the wallet
+  file format changes (version 2) and a v0.2.x wallet cannot open a version 2 file.
+  - Orchard keys from the seed: `m_Orchard/32'/coin_type'/0'` (coin type 1 on Testnet/Regtest,
+    8733 on Mainnet). Module `zecnero_wallet::orchard_pool`.
+  - `Wallet::unified_address(&self) -> Result<AddressInfo>` and
+    `Wallet::new_unified_address(&mut self)`: ZIP-316 unified address with Orchard, Sapling
+    (same diversifier index as `sapling_address`) and transparent (the `current_addresses`
+    one) receivers. New `AddressKind::Unified`. HRPs `nu` / `nutest` / `nuregtest`.
+  - Every `to` accepts a unified address: its Orchard receiver is paid, else Sapling, else
+    transparent. A memo is allowed with a unified recipient. Zcash `u1…` addresses and
+    unified addresses of another Zecnero network are refused (`InvalidAddress` /
+    `WrongNetwork`).
+  - `preview_send_shielded` and `preview_send_many_shielded` spend Sapling and Orchard notes
+    (the recipient's pool first). Change goes to the wallet's Orchard change address when an
+    Orchard note is spent (or only Orchard is paid), else to its Sapling change address, as
+    before. `preview_send` (transparent funds) to a unified address shields into Orchard.
+  - `Wallet::preview_shield_to(&mut self, pool: Pool)` and
+    `Wallet::preview_shield_from_to(&mut self, from: &str, pool: Pool)`; `Pool { Sapling,
+    Orchard }` re-exported. `preview_shield` is unchanged (Sapling).
+  - `Balance` gains `orchard_spendable` and `orchard_pending` (in `total`).
+    `shielded_spendable` / `shielded_pending` stay Sapling only.
+  - `SendPreview` gains `orchard_notes` (of `notes`) and `own_pool` ("sapling" | "orchard" |
+    "" for transparent). `notes` counts both pools.
+  - `HistoryEntry` gains `orchard: bool`; `shielded` is also set for Orchard.
+    `counterparties` of Orchard sends are Orchard-only unified addresses recovered with the
+    outgoing viewing key.
+  - Scan: Orchard actions are trial-decrypted in the same pass as Sapling outputs; the
+    Orchard commitment tree and one witness per unspent note live in the same 21 checkpoints,
+    so a reorg rewinds both pools to the same block. Spends are recognized by nullifier.
+  - After signing, every Orchard output is decrypted with the outgoing viewing keys and must
+    match the preview exactly; the planned Orchard and Sapling nullifiers must be in the
+    transaction; fee = transparent in - out + Sapling and Orchard value balances.
+  - `params::check_linked_constants` also refuses a build whose zcash_protocol maps Zecnero's
+    branch (`Nu6`) to any Orchard revision other than `V2` (the fixed post-NU6.2 circuit), and
+    non-Zecnero unified HRPs. The GUI's `[patch.crates-io]` must point at the same vendored
+    zcash_protocol as this crate.
+  - Wallet file version 2. `Wallet::open` migrates a version 1 file (0.2.x): it copies it to
+    `<wallet>.v1.bak`, keeps keys, addresses, labels, imported keys, pending sends and the
+    transparent state, restarts the shielded scan from the birthday (the old checkpoints have
+    no Orchard tree) and writes version 2 at once.
+  - Orchard only from NU1 (2026-09-30). `Network::nu1_height()` (Mainnet 1, Testnet
+    `TESTNET_NU1_HEIGHT`, Regtest the node's "NU6.2" height as last synced, `None` without one)
+    and `Network::orchard_at(height)`; `Wallet::orchard_active()` is `orchard_at(tip + 1)`.
+    Before NU1 the wallet builds no Orchard bundle, because the Testnet's pre-NU1 nodes map the
+    Genesis branch to the old Orchard circuit: `preview_shield_to(Pool::Orchard)` and
+    `preview_shield_from_to(.., Pool::Orchard)` shield to Sapling (`own_pool` is "sapling");
+    a unified recipient is paid through its Sapling receiver (same memo; `to` stays the unified
+    address), or refused with `WalletError::Refused` when it has none; Orchard notes are not
+    selected and change stays in Sapling. `sign_send` and the builder refuse any Orchard part
+    below NU1 as well (a reorg back across NU1). A Regtest node without an NU1 height counts
+    as before NU1. Nothing changes from NU1 on (Mainnet: from height 1).

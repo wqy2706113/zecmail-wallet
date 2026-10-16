@@ -1,9 +1,10 @@
-//! Transactions that touch the Sapling pool, built with zcash_primitives' `Builder`,
-//! proven with zcash_proofs' `LocalTxProver`, and ZIP-317 fees from the library's
-//! `zip317::FeeRule`. After building, the transaction is re-read and every output is
-//! checked against the plan: transparent outputs by script and value, Sapling outputs by
-//! decrypting them with the wallet's outgoing viewing keys. Change always goes to the
-//! wallet's Sapling internal (change) address.
+//! Transactions that touch the Sapling or Orchard pool, built with zcash_primitives'
+//! `Builder`, proven with zcash_proofs' `LocalTxProver` (Sapling) and the orchard crate's
+//! Halo2 prover under the fixed post-NU6.2 circuit (Orchard), with ZIP-317 fees from the
+//! library's `zip317::FeeRule`. After building, the transaction is re-read and every output
+//! is checked against the plan: transparent outputs by script and value, shielded outputs by
+//! decrypting them with the wallet's outgoing viewing keys. Change goes to the wallet's
+//! internal (change) address in the plan's `own_pool`.
 
 use secp256k1::SecretKey;
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,7 @@ use zip32::Scope;
 use crate::error::{Result, WalletError};
 use crate::keys::{hash160, pubkey_of, Destination};
 use crate::params::Network;
+use crate::orchard_pool::{OrchardKeys, OrchardNoteRec};
 use crate::sapling::{NoteRec, SaplingKeys};
 use crate::tx::{txid_to_internal, Coin, FEE_CAP};
 
@@ -30,22 +32,40 @@ pub enum Recipient {
     Transparent(String),
     /// Sapling address string plus memo (512 bytes, hex).
     Sapling { address: String, memo_hex: String },
+    /// The Orchard receiver of a unified address (`address` is the unified address), plus
+    /// memo (512 bytes, hex).
+    Orchard { address: String, memo_hex: String },
+}
+
+/// The wallet's own shielded pool that receives a shield's amount and a send's change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Pool {
+    #[default]
+    Sapling,
+    Orchard,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShieldedPlan {
     pub t_inputs: Vec<Coin>,
+    /// Sapling notes spent.
     pub notes: Vec<NoteRecKey>,
-    /// None for shielding (everything goes to the wallet's own Sapling address).
+    /// Orchard notes spent.
+    #[serde(default)]
+    pub orchard_notes: Vec<NoteRecKey>,
+    /// None for shielding (everything goes to the wallet's own address in `own_pool`).
     pub recipient: Option<Recipient>,
     /// What `recipient` receives. The payments in `more` are on top of it.
     pub amount: u64,
     /// Further payments in the same transaction, after `recipient` (API v2.4).
     #[serde(default)]
     pub more: Vec<PlannedPayment>,
-    /// To the wallet's Sapling internal address.
+    /// To the wallet's internal (change) address in `own_pool`.
     pub change: u64,
     pub fee: u64,
+    /// Where a shield's amount and the change go.
+    #[serde(default)]
+    pub own_pool: Pool,
 }
 
 impl ShieldedPlan {
@@ -63,6 +83,37 @@ impl ShieldedPlan {
     pub fn paid(&self) -> u64 {
         self.amount + self.more.iter().map(|p| p.amount).sum::<u64>()
     }
+
+    /// Value the wallet sends to itself (a shield's amount plus change), by pool.
+    pub fn to_self(&self) -> u64 {
+        self.change + if self.recipient.is_none() { self.amount } else { 0 }
+    }
+
+    /// The transaction's shape for the ZIP-317 fee.
+    pub fn shape(&self) -> Shape {
+        let pays = self.payments();
+        let count = |f: fn(&Recipient) -> bool| pays.iter().filter(|p| f(&p.recipient)).count();
+        let own = usize::from(self.to_self() > 0);
+        Shape {
+            t_inputs: self.t_inputs.len(),
+            t_outputs: count(|r| matches!(r, Recipient::Transparent(_))),
+            sapling_spends: self.notes.len(),
+            sapling_outputs: count(|r| matches!(r, Recipient::Sapling { .. })) + if self.own_pool == Pool::Sapling { own } else { 0 },
+            orchard_spends: self.orchard_notes.len(),
+            orchard_outputs: count(|r| matches!(r, Recipient::Orchard { .. })) + if self.own_pool == Pool::Orchard { own } else { 0 },
+        }
+    }
+}
+
+/// Counts of a transaction's inputs and outputs, before padding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shape {
+    pub t_inputs: usize,
+    pub t_outputs: usize,
+    pub sapling_spends: usize,
+    pub sapling_outputs: usize,
+    pub orchard_spends: usize,
+    pub orchard_outputs: usize,
 }
 
 /// One payment of a multi-recipient plan (API v2.4).
@@ -89,13 +140,18 @@ fn zats(v: u64) -> Result<Zats> {
     Zats::from_u64(v).map_err(|_| WalletError::Internal("amount out of range".into()))
 }
 
-fn builder(network: Network, target: u32, anchor: sapling::Anchor) -> Builder<crate::params::ZecneroParams, ()> {
+fn builder(
+    network: Network,
+    target: u32,
+    anchor: sapling::Anchor,
+    orchard_anchor: orchard::Anchor,
+) -> Builder<crate::params::ZecneroParams, ()> {
     Builder::new(
         network.params(),
         BlockHeight::from_u32(target),
         BuildConfig::Standard {
             sapling_anchor: Some(anchor),
-            orchard_anchor: None,
+            orchard_anchor: Some(orchard_anchor),
             ironwood_anchor: None,
             orchard_padding: BundlePadding::DEFAULT,
             ironwood_padding: BundlePadding::DEFAULT,
@@ -103,64 +159,52 @@ fn builder(network: Network, target: u32, anchor: sapling::Anchor) -> Builder<cr
     )
 }
 
-/// The ZIP-317 fee zcash_primitives computes for a transaction of this shape (it counts
-/// Sapling padding too). Uses dummy Sapling notes/outputs of the right count.
-pub fn zip317_fee_for(
-    network: Network,
-    target: u32,
-    keys: &SaplingKeys,
-    t_inputs: &[Coin],
-    n_notes: usize,
-    t_outputs: usize,
-    z_outputs: usize,
-) -> Result<u64> {
-    let mut b = builder(network, target, sapling::Anchor::empty_tree());
-    let dummy_pk = pubkey_of(&SecretKey::from_slice(&[1u8; 32]).expect("valid"));
-    for (i, c) in t_inputs.iter().enumerate() {
-        let coin = TxOut::new(zats(c.value)?, TransparentAddress::PublicKeyHash(hash160(&dummy_pk)).script().into());
-        b.add_transparent_p2pkh_input(dummy_pk, OutPoint::new([i as u8; 32], i as u32), coin)
-            .map_err(|e| WalletError::Internal(format!("{e:?}")))?;
-    }
-    for _ in 0..t_outputs {
-        b.add_transparent_output(&TransparentAddress::PublicKeyHash([0; 20]), Zats::const_from_u64(1000))
-            .map_err(|e| WalletError::Internal(format!("{e:?}")))?;
-    }
-    let addr = keys.change_address();
-    for _ in 0..z_outputs {
-        b.add_sapling_output::<std::convert::Infallible>(None, addr, Zats::const_from_u64(1000), MemoBytes::empty())
-            .map_err(|e| WalletError::Internal(format!("{e:?}")))?;
-    }
-    // Spends: count them without real witnesses by asking the rule directly.
-    let fee = if n_notes == 0 {
-        b.get_fee(&FeeRule::standard()).map_err(|e| WalletError::Internal(format!("fee: {e:?}")))?
-    } else {
-        use zcash_primitives::transaction::fees::FeeRule as _;
-        let t_in: Vec<zcash_primitives::transaction::fees::transparent::InputSize> = t_inputs
-            .iter()
-            .map(|_| zcash_primitives::transaction::fees::transparent::InputSize::STANDARD_P2PKH)
-            .collect();
-        let t_out: Vec<usize> = (0..t_outputs).map(|_| 34).collect();
-        // Sapling padding, exactly as Builder::get_fee counts it.
-        let z_out = sapling::builder::BundleType::DEFAULT
-            .num_outputs(n_notes, z_outputs)
-            .map_err(|e| WalletError::Internal(format!("padding: {e}")))?;
-        FeeRule::standard()
-            .fee_required(
-                &network.params(),
-                BlockHeight::from_u32(target),
-                t_in,
-                t_out,
-                n_notes,
-                z_out,
-                0,
-                0,
-            )
-            .map_err(|e| WalletError::Internal(format!("fee: {e:?}")))?
-    };
+/// The ZIP-317 fee of a transaction of this shape, with Sapling and Orchard padding counted
+/// exactly as zcash_primitives' `Builder::get_fee` counts it (`build` checks the two agree).
+pub fn zip317_fee(network: Network, target: u32, shape: &Shape) -> Result<u64> {
+    use zcash_primitives::transaction::fees::transparent::InputSize;
+    use zcash_primitives::transaction::fees::FeeRule as _;
+    let e = |x: &str| WalletError::Internal(format!("fee: {x}"));
+    let sapling_out = sapling::builder::BundleType::DEFAULT
+        .num_outputs(shape.sapling_spends, shape.sapling_outputs)
+        .map_err(e)?;
+    let branch = crate::params::branch_id_for(network, target);
+    let version = zcash_primitives::transaction::components::orchard::bundle_version_for_branch(
+        branch,
+        orchard::ValuePool::Orchard,
+    )
+    .ok_or_else(|| e("no Orchard bundle version for this branch"))?;
+    let orchard_actions = orchard::builder::BundleType::DEFAULT
+        .num_actions(version.default_flags(), shape.orchard_spends, shape.orchard_outputs)
+        .map_err(e)?;
+    let fee = FeeRule::standard()
+        .fee_required(
+            &network.params(),
+            BlockHeight::from_u32(target),
+            (0..shape.t_inputs).map(|_| InputSize::STANDARD_P2PKH),
+            (0..shape.t_outputs).map(|_| 34),
+            shape.sapling_spends,
+            sapling_out,
+            orchard_actions,
+            0,
+        )
+        .map_err(|x| WalletError::Internal(format!("fee: {x:?}")))?;
     Ok(fee.into_u64())
 }
 
-/// Builds, proves, signs and verifies a Sapling-touching transaction.
+fn memo_of(memo_hex: &str) -> Result<MemoBytes> {
+    MemoBytes::from_bytes(&hex::decode(memo_hex).map_err(|_| WalletError::Internal("memo".into()))?)
+        .map_err(|_| WalletError::Internal("memo".into()))
+}
+
+/// The Orchard receiver of a unified address.
+pub fn orchard_receiver(network: Network, address: &str) -> Result<orchard::Address> {
+    crate::orchard_pool::decode_unified(network, address)?
+        .and_then(|r| r.orchard)
+        .ok_or_else(|| WalletError::InvalidAddress(format!("{address} has no Orchard receiver")))
+}
+
+/// Builds, proves, signs and verifies a transaction that touches a shielded pool.
 #[allow(clippy::too_many_arguments)]
 pub fn build(
     network: Network,
@@ -169,11 +213,16 @@ pub fn build(
     plan: &ShieldedPlan,
     notes: &[NoteRec],
     anchor: sapling::Anchor,
+    orchard_notes: &[OrchardNoteRec],
+    orchard_anchor: orchard::Anchor,
     keys: &SaplingKeys,
+    okeys: &OrchardKeys,
     t_key_for: &dyn Fn(&str) -> Option<SecretKey>,
     prover: &zcash_proofs::prover::LocalTxProver,
 ) -> Result<Built> {
-    let in_total: u64 = plan.t_inputs.iter().map(|c| c.value).sum::<u64>() + plan.notes.iter().map(|n| n.value).sum::<u64>();
+    let in_total: u64 = plan.t_inputs.iter().map(|c| c.value).sum::<u64>()
+        + plan.notes.iter().map(|n| n.value).sum::<u64>()
+        + plan.orchard_notes.iter().map(|n| n.value).sum::<u64>();
     if in_total != plan.paid() + plan.change + plan.fee {
         return Err(WalletError::Internal("shielded plan does not balance".into()));
     }
@@ -183,7 +232,11 @@ pub fn build(
     if expiry < target {
         return Err(WalletError::Internal("expiry before the target block".into()));
     }
-    let mut b = builder(network, target, anchor).with_expiry_height(BlockHeight::from_u32(expiry));
+    let shape = plan.shape();
+    if (shape.orchard_spends > 0 || shape.orchard_outputs > 0) && !network.orchard_at(target) {
+        return Err(WalletError::Refused("no Orchard before the network upgrade NU1".into()));
+    }
+    let mut b = builder(network, target, anchor, orchard_anchor).with_expiry_height(BlockHeight::from_u32(expiry));
     let mut signing = TransparentSigningSet::new();
     for c in &plan.t_inputs {
         let sk = t_key_for(&c.address).ok_or_else(|| WalletError::Internal(format!("no key for {}", c.address)))?;
@@ -196,7 +249,7 @@ pub fn build(
     for k in &plan.notes {
         let rec = notes
             .iter()
-            .find(|n| n.nullifier == k.nullifier && n.spent_in.is_none())
+            .find(|n| n.nullifier == k.nullifier && n.spent_in.is_none() && n.value == k.value)
             .ok_or_else(|| WalletError::PreviewStale("a shielded note is no longer spendable".into()))?;
         let w = rec.witness()?;
         if sapling::Anchor::from(w.root()) != anchor {
@@ -207,12 +260,45 @@ pub fn build(
         b.add_sapling_spend::<std::convert::Infallible>(keys.fvk(scope), rec.note()?, path)
             .map_err(|e| WalletError::Internal(format!("spend: {e:?}")))?;
     }
+    for k in &plan.orchard_notes {
+        let rec = orchard_notes
+            .iter()
+            .find(|n| n.nullifier == k.nullifier && n.spent_in.is_none() && n.value == k.value)
+            .ok_or_else(|| WalletError::PreviewStale("an Orchard note is no longer spendable".into()))?;
+        let note = rec.note()?;
+        // The stored note must be ours and match its recorded nullifier.
+        if hex::encode(note.nullifier(&okeys.fvk).to_bytes()) != rec.nullifier {
+            return Err(WalletError::Internal("Orchard note does not match its nullifier".into()));
+        }
+        let w = rec.witness()?;
+        if orchard::Anchor::from(w.root()) != orchard_anchor {
+            return Err(WalletError::Internal("Orchard note witness does not match the anchor".into()));
+        }
+        let path: orchard::tree::MerklePath = w.path().ok_or_else(|| WalletError::Internal("empty Orchard witness".into()))?.into();
+        if path.root(orchard::note::ExtractedNoteCommitment::from(note.commitment())) != orchard_anchor {
+            return Err(WalletError::Internal("Orchard witness is not for this note".into()));
+        }
+        b.add_orchard_spend::<std::convert::Infallible>(okeys.fvk.clone(), note, path)
+            .map_err(|e| WalletError::Internal(format!("Orchard spend: {e:?}")))?;
+    }
     let ext_ovk = keys.ovk(Scope::External);
     let int_ovk = keys.ovk(Scope::Internal);
     let own = keys.change_address();
+    let o_ext_ovk = okeys.ovk(orchard::keys::Scope::External);
+    let o_int_ovk = okeys.ovk(orchard::keys::Scope::Internal);
+    let o_own = okeys.change_address();
+    let add_own = |b: &mut Builder<crate::params::ZecneroParams, ()>, v: u64| -> Result<()> {
+        match plan.own_pool {
+            Pool::Sapling => b
+                .add_sapling_output::<std::convert::Infallible>(Some(int_ovk), own, zats(v)?, MemoBytes::empty())
+                .map_err(|e| WalletError::Internal(format!("output: {e:?}"))),
+            Pool::Orchard => b
+                .add_orchard_output::<std::convert::Infallible>(Some(o_int_ovk.clone()), o_own, zats(v)?, MemoBytes::empty())
+                .map_err(|e| WalletError::Internal(format!("Orchard output: {e:?}"))),
+        }
+    };
     if plan.recipient.is_none() {
-        b.add_sapling_output::<std::convert::Infallible>(Some(int_ovk), own, zats(plan.amount)?, MemoBytes::empty())
-            .map_err(|e| WalletError::Internal(format!("output: {e:?}")))?;
+        add_own(&mut b, plan.amount)?;
     }
     for p in plan.payments() {
         match &p.recipient {
@@ -224,16 +310,18 @@ pub fn build(
             Recipient::Sapling { address, memo_hex } => {
                 let to = crate::sapling::decode_address(network, address)
                     .ok_or_else(|| WalletError::InvalidAddress(address.clone()))?;
-                let memo = MemoBytes::from_bytes(&hex::decode(memo_hex).map_err(|_| WalletError::Internal("memo".into()))?)
-                    .map_err(|_| WalletError::Internal("memo".into()))?;
-                b.add_sapling_output::<std::convert::Infallible>(Some(ext_ovk), to, zats(p.amount)?, memo)
+                b.add_sapling_output::<std::convert::Infallible>(Some(ext_ovk), to, zats(p.amount)?, memo_of(memo_hex)?)
                     .map_err(|e| WalletError::Internal(format!("output: {e:?}")))?;
+            }
+            Recipient::Orchard { address, memo_hex } => {
+                let to = orchard_receiver(network, address)?;
+                b.add_orchard_output::<std::convert::Infallible>(Some(o_ext_ovk.clone()), to, zats(p.amount)?, memo_of(memo_hex)?)
+                    .map_err(|e| WalletError::Internal(format!("Orchard output: {e:?}")))?;
             }
         }
     }
     if plan.change > 0 {
-        b.add_sapling_output::<std::convert::Infallible>(Some(int_ovk), own, zats(plan.change)?, MemoBytes::empty())
-            .map_err(|e| WalletError::Internal(format!("change: {e:?}")))?;
+        add_own(&mut b, plan.change)?;
     }
     let lib_fee = b.get_fee(&FeeRule::standard()).map_err(|e| WalletError::Internal(format!("fee: {e:?}")))?.into_u64();
     if lib_fee != plan.fee {
@@ -243,7 +331,7 @@ pub fn build(
         .build(
             &signing,
             &[keys.xsk.clone(), keys.xsk_internal.clone()],
-            &[],
+            &[okeys.ask()],
             rand::rngs::OsRng,
             prover,
             prover,
@@ -256,20 +344,21 @@ pub fn build(
     if u32::from(tx.expiry_height()) != expiry {
         return Err(WalletError::Internal("expiry height differs from the plan".into()));
     }
-    verify(network, target, &raw, plan, keys)?;
+    verify(network, target, &raw, plan, keys, okeys)?;
     Ok(Built { txid: tx.txid().to_string(), raw, expiry_height: u32::from(tx.expiry_height()) })
 }
 
-/// Re-reads the transaction and checks it pays exactly the plan.
-fn verify(network: Network, target: u32, raw: &[u8], plan: &ShieldedPlan, keys: &SaplingKeys) -> Result<()> {
+/// Re-reads the transaction and checks it pays exactly the plan: transparent outputs by
+/// script and value; Sapling and Orchard outputs by decrypting every one with the wallet's
+/// outgoing viewing keys (each output at most once, no deduplication); the spent notes by
+/// nullifier; and the fee from the value balances.
+fn verify(network: Network, target: u32, raw: &[u8], plan: &ShieldedPlan, keys: &SaplingKeys, okeys: &OrchardKeys) -> Result<()> {
+
     let tx = Transaction::read(raw, BranchId::Nu6).map_err(|e| WalletError::Internal(format!("reparse: {e}")))?;
     // The branch of the target block; the expiry cap keeps it valid until the tx expires.
     let want = crate::params::branch_id_for(network, target);
     if tx.consensus_branch_id() != want || crate::params::branch_id_for(network, u32::from(tx.expiry_height())) != want || tx.version() != TxVersion::V5 {
         return Err(WalletError::Internal("wrong version/branch".into()));
-    }
-    if tx.orchard_bundle().is_some() {
-        return Err(WalletError::Internal("unexpected Orchard bundle".into()));
     }
     let t_out: Vec<(Vec<u8>, u64)> = tx
         .transparent_bundle()
@@ -308,46 +397,100 @@ fn verify(network: Network, target: u32, raw: &[u8], plan: &ShieldedPlan, keys: 
             return Err(WalletError::ShieldedOnly("transparent outputs after the shielded-only activation".into()));
         }
     }
-    // Sapling outputs: every non-dummy output must be recoverable with our OVKs, and the
-    // multiset of (recipient, value) must equal the plan's.
-    let own = keys.change_address();
-    let mut want_z: Vec<(sapling::PaymentAddress, u64)> = vec![];
+
+    // Expected shielded outputs, (receiver bytes, value), per pool.
+    type Outs = Vec<([u8; 43], u64)>;
+    let (mut want_z, mut want_o): (Outs, Outs) = (vec![], vec![]);
+    let own_z = keys.change_address().to_bytes();
+    let own_o = okeys.change_address().to_raw_address_bytes();
+    let mut push_own = |v: u64| match plan.own_pool {
+        Pool::Sapling => want_z.push((own_z, v)),
+        Pool::Orchard => want_o.push((own_o, v)),
+    };
     if plan.recipient.is_none() {
-        want_z.push((own, plan.amount));
-    }
-    for p in plan.payments() {
-        if let Recipient::Sapling { address, .. } = &p.recipient {
-            want_z.push((
-                crate::sapling::decode_address(network, address).ok_or_else(|| WalletError::InvalidAddress(address.clone()))?,
-                p.amount,
-            ));
-        }
+        push_own(plan.amount);
     }
     if plan.change > 0 {
-        want_z.push((own, plan.change));
+        push_own(plan.change);
     }
-    let mut got_z = vec![];
-    for ovk in [keys.ovk(Scope::External), keys.ovk(Scope::Internal)] {
-        for (a, v, _) in crate::sapling::recover_outputs(&tx, &ovk).into_iter().flatten() {
-            if v > 0 {
-                got_z.push((a, v));
+    for p in plan.payments() {
+        match &p.recipient {
+            Recipient::Sapling { address, .. } => want_z.push((
+                crate::sapling::decode_address(network, address)
+                    .ok_or_else(|| WalletError::InvalidAddress(address.clone()))?
+                    .to_bytes(),
+                p.amount,
+            )),
+            Recipient::Orchard { address, .. } => {
+                want_o.push((orchard_receiver(network, address)?.to_raw_address_bytes(), p.amount))
             }
+            Recipient::Transparent(_) => {}
         }
     }
-    let key = |x: &(sapling::PaymentAddress, u64)| (x.0.to_bytes(), x.1);
-    let mut w: Vec<_> = want_z.iter().map(key).collect();
-    let mut g: Vec<_> = got_z.iter().map(key).collect();
-    w.sort();
-    g.sort();
-    g.dedup();
-    if w != g {
-        return Err(WalletError::Internal("shielded outputs differ from the plan".into()));
+
+    // Sapling: every output recovered at most once; zero-valued ones are padding.
+    let mut got_z = vec![];
+    if let Some(b) = tx.sapling_bundle() {
+        let ovks = [keys.ovk(Scope::External), keys.ovk(Scope::Internal)];
+        for o in b.shielded_outputs() {
+            let r = ovks.iter().find_map(|k| {
+                sapling::note_encryption::try_sapling_output_recovery(k, o, sapling::note_encryption::Zip212Enforcement::On)
+            });
+            if let Some((n, a, _)) = r {
+                if n.value().inner() > 0 {
+                    got_z.push((a.to_bytes(), n.value().inner()));
+                }
+            }
+        }
+        let nfs: Vec<String> = b.shielded_spends().iter().map(|sp| hex::encode(sp.nullifier().0)).collect();
+        if !plan.notes.iter().all(|k| nfs.contains(&k.nullifier)) || b.shielded_spends().len() < plan.notes.len() {
+            return Err(WalletError::Internal("Sapling spends differ from the plan".into()));
+        }
+    } else if !plan.notes.is_empty() {
+        return Err(WalletError::Internal("Sapling spends differ from the plan".into()));
     }
-    // Value balance: fee = transparent in - transparent out + sapling value balance.
+    // Orchard: the same, per action.
+    let mut got_o = vec![];
+    if tx.orchard_bundle().is_some() && !network.orchard_at(target) {
+        return Err(WalletError::Internal("an Orchard bundle before NU1".into()));
+    }
+    match tx.orchard_bundle() {
+        Some(b) => {
+            if plan.orchard_notes.is_empty() && want_o.is_empty() {
+                return Err(WalletError::Internal("unexpected Orchard bundle".into()));
+            }
+            let ovks = [okeys.ovk(orchard::keys::Scope::External), okeys.ovk(orchard::keys::Scope::Internal)];
+            for (a, v, _) in crate::orchard_pool::recover_outputs(b, &ovks).into_iter().flatten() {
+                if v > 0 {
+                    got_o.push((a.to_raw_address_bytes(), v));
+                }
+            }
+            let nfs: Vec<String> = b.actions().iter().map(|a| hex::encode(a.nullifier().to_bytes())).collect();
+            if !plan.orchard_notes.iter().all(|k| nfs.contains(&k.nullifier)) {
+                return Err(WalletError::Internal("Orchard spends differ from the plan".into()));
+            }
+            if *b.anchor() == orchard::Anchor::empty_tree() && !plan.orchard_notes.is_empty() {
+                return Err(WalletError::Internal("Orchard spends with an empty anchor".into()));
+            }
+        }
+        None if !plan.orchard_notes.is_empty() || !want_o.is_empty() => {
+            return Err(WalletError::Internal("the Orchard bundle is missing".into()));
+        }
+        None => {}
+    }
+    for (mut w, mut g, pool) in [(want_z, got_z, "Sapling"), (want_o, got_o, "Orchard")] {
+        w.sort();
+        g.sort();
+        if w != g {
+            return Err(WalletError::Internal(format!("{pool} outputs differ from the plan")));
+        }
+    }
+    // Value balance: fee = transparent in - transparent out + Sapling and Orchard value balances.
     let sapling_vb: i64 = tx.sapling_bundle().map(|b| i64::from(*b.value_balance())).unwrap_or(0);
+    let orchard_vb: i64 = tx.orchard_bundle().map(|b| i64::from(*b.value_balance())).unwrap_or(0);
     let t_in_sum: u64 = plan.t_inputs.iter().map(|c| c.value).sum();
     let t_out_sum: u64 = t_out.iter().map(|x| x.1).sum();
-    let fee = t_in_sum as i64 - t_out_sum as i64 + sapling_vb;
+    let fee = t_in_sum as i64 - t_out_sum as i64 + sapling_vb + orchard_vb;
     if fee != plan.fee as i64 || plan.fee > FEE_CAP {
         return Err(WalletError::Internal(format!("fee after build is {fee}, plan says {}", plan.fee)));
     }

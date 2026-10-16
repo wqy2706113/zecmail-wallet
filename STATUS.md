@@ -1,11 +1,29 @@
 # zecnero-wallet status
 
-## 0.2.2 (NU1 release, not yet built or uploaded)
+## 0.3.0-beta (Orchard, testnet beta; 0.2.2 stays the recommended release)
+
+Orchard keys, unified addresses (nu/nutest/nuregtest), Orchard scan, spends, shield to Orchard,
+wallet file v2 (API.md v4.0). Orchard only from NU1: before the NU1 height the wallet shields
+to Sapling, pays a unified address through its Sapling receiver and refuses one with only an
+Orchard receiver, so a 0.3.0 installed early is safe on the Testnet (`TESTNET_NU1_HEIGHT`,
+16,529). Released as 0.3.0-beta before the activation, beside 0.2.2: files at
+https://downloads.zecnero.org/wallet-v0.3.0-beta/. The README badge and download links still
+name 0.2.2, the recommended release. A 0.2.x wallet cannot open a format 2 file; the README's
+Download section says how to keep a 0.2.2 copy (`<wallet>.v1.bak`, or try the beta on a copy).
+Tests (zecnerod testnet-v0.2.0 recipe build 47002c3c7, Regtest): regtest_orchard_nu1 (NU1 at
+130: shield asked for Orchard goes to Sapling before NU1, unified address paid through Sapling,
+Orchard-only refused; after NU1 shield to Orchard, Sapling -> Orchard, Orchard -> Sapling, exact
+balances), and the whole Regtest suite: 13 tests in 11 files pass (with regtest_orchard_wallet,
+regtest_migration_021 on the real 0.2.1 CLI, the multisig ceremony and node modes); lib 63 pass,
+1 ignored (the params download, run separately: pass). GUI: windows-gnu build, 37 unit tests,
+and the driven Windows run (shield before NU1 to Sapling, after NU1 to Orchard) pass.
+
+## 0.2.2 (NU1 release, October 5, 2026)
 
 The shielded-only / NU1 wallet is 0.2.2. The released 0.2.1 fails at NU1 (it expects branch id
 01524d5a), so the upgrade needs its own number; Orchard stays 0.3.0 (branch ws-b/orchard-lib).
-Only the crate version changed here. The README badge and download links still name 0.2.1 until
-0.2.2 is built, signed and uploaded (switch them in the release commit, together with the site).
+Only the crate version changed here. Files: https://downloads.zecnero.org/wallet-v0.2.2/ (the
+README badge and download links name 0.2.2).
 
 ## zecnero-multisig: keygen --random on Mainnet, behind a typed confirmation (2026-09-29)
 
@@ -92,7 +110,7 @@ zecnero-multisig sign spend.psbt --seed-prompt [--expect-change <address>]
   list (or a unique 4-letter start) and re-asked if wrong, then the checksum.
 - NU1 and shielded-only (on ws-b/shielded-only's params): `create` signs with
   `branch_id_for(network, tip + 1)` (0x01524D5A before NU1, 0x02524D5A from it: Mainnet from
-  block 1, Testnet from `TESTNET_NU1_HEIGHT` 25,200, Regtest from the node's "NU6.2" height,
+  block 1, Testnet from `TESTNET_NU1_HEIGHT` 16,529, Regtest from the node's "NU6.2" height,
   read from getblockchaininfo and stored in the file as `regtest_nu1_height` for offline
   signers). Before NU1 the expiry is capped at NU1 - 1 (never "no expiry"), so a spend is
   never mined under another branch or rule than it was signed for. Every command checks the

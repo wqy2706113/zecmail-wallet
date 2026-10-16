@@ -55,6 +55,9 @@ struct PendingTx {
     /// Sapling change value (to our internal address), shown as pending.
     #[serde(default)]
     shielded_change: u64,
+    /// Orchard change value (to our internal address), shown as pending. Wallet file v2.
+    #[serde(default)]
+    orchard_change: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -114,6 +117,8 @@ pub enum AddressKind {
     Imported,
     /// A Sapling shielded address (API v2.1).
     Sapling,
+    /// A unified address with Orchard, Sapling and transparent receivers (API v4).
+    Unified,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -136,6 +141,12 @@ pub struct Balance {
     pub shielded_spendable: Zatoshis,
     /// Sapling change of our own unconfirmed sends (v2.1).
     pub shielded_pending: Zatoshis,
+    /// Orchard notes with at least one confirmation, not locked by a pending send (v4).
+    #[serde(default)]
+    pub orchard_spendable: Zatoshis,
+    /// Orchard change (and shielded amounts) of our own unconfirmed sends (v4).
+    #[serde(default)]
+    pub orchard_pending: Zatoshis,
     /// Everything: transparent parts plus shielded parts.
     pub total: Zatoshis,
 }
@@ -156,6 +167,9 @@ pub struct HistoryEntry {
     /// Text memos received in this transaction (v2.1).
     #[serde(default)]
     pub memos: Vec<String>,
+    /// The transaction moved Orchard funds of this wallet (v4). `shielded` is set too.
+    #[serde(default)]
+    pub orchard: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -171,16 +185,24 @@ pub struct SendPreview {
     pub dust_added_to_fee: Zatoshis,
     pub is_sweep: bool,
     pub expiry_height: u32,
-    /// "transparent", "shield" (mined/transparent coins into the Sapling pool) or
-    /// "shielded" (spends Sapling notes). v2.1.
+    /// "transparent", "shield" (mined/transparent coins into a shielded pool) or
+    /// "shielded" (spends shielded notes). v2.1.
     #[serde(default)]
     pub kind: String,
     /// Memo text for a Sapling recipient. v2.1.
     #[serde(default)]
     pub memo: Option<String>,
-    /// Number of Sapling notes spent (inputs counts transparent inputs). v2.1.
+    /// Number of shielded notes spent, Sapling and Orchard (inputs counts transparent
+    /// inputs). v2.1; Orchard notes counted since v4.
     #[serde(default)]
     pub notes: u32,
+    /// Of `notes`, how many are Orchard notes. v4.
+    #[serde(default)]
+    pub orchard_notes: u32,
+    /// The pool that receives the shielded amount of a shield and the change: "sapling",
+    /// "orchard", or empty for a transparent send. v4.
+    #[serde(default)]
+    pub own_pool: String,
     /// Every payment of a multi-recipient send, in output order; empty for a
     /// single-recipient preview. `to` is then the first recipient and `amount` the total.
     /// v2.4.
@@ -318,6 +340,7 @@ pub struct Wallet {
     data: WalletData,
     keys: HashMap<String, KeyEntry>,
     sapling_keys: crate::sapling::SaplingKeys,
+    orchard_keys: crate::orchard_pool::OrchardKeys,
     progress: std::sync::Arc<crate::sapling::ScanProgress>,
     order: Vec<String>,
     /// What the node said in the last successful sync round.
@@ -457,27 +480,60 @@ impl Wallet {
     pub fn open(path: &Path, passphrase: &str) -> Result<Wallet> {
         check_linked_constants()?;
         let lock = storage::lock_wallet(path)?;
-        let (net, pt) = storage::read_encrypted(path, passphrase)?;
+        let (net, version, pt) = storage::read_encrypted_versioned(path, passphrase)?;
         let data: WalletData =
             serde_json::from_slice(&pt).map_err(|e| WalletError::CorruptWalletFile(e.to_string()))?;
         if data.network != net {
             return Err(WalletError::CorruptWalletFile("network mismatch".into()));
         }
-        Wallet::from_data(path, passphrase, data, lock)
+        let mut w = Wallet::from_data(path, passphrase, data, lock)?;
+        if version < storage::VERSION {
+            w.migrate_from(version)?;
+        }
+        Ok(w)
+    }
+
+    /// Wallet file v1 (zecnero-wallet 0.2.x) to v2. A v1 file has no Orchard tree in its scan
+    /// checkpoints, so the shielded scan starts again from the wallet's birthday: that finds
+    /// the Sapling notes again and any Orchard note ever sent to this seed, and builds the
+    /// Orchard tree and witnesses. Keys, addresses, labels, imported keys, pending sends and
+    /// the transparent state are kept. The v1 file is copied to `<wallet>.v1.bak` first, and
+    /// the v2 file is written at once so no v0.2.x wallet can open it and drop Orchard state.
+    fn migrate_from(&mut self, version: u32) -> Result<()> {
+        if version != 1 {
+            return Err(WalletError::UnsupportedWalletVersion(version));
+        }
+        let mut name = self.path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+        name.push(".v1.bak");
+        let bak = self.path.with_file_name(name);
+        if !bak.exists() {
+            let raw = std::fs::read(&self.path)?;
+            storage::atomic_write(&bak, &raw)?;
+        }
+        let st = self.data.sapling.as_mut().expect("set in from_data");
+        let (b, next, cur) = (st.birthday, st.next_diversifier, st.current_diversifier);
+        *st = crate::sapling::SaplingState::new(b);
+        st.next_diversifier = next;
+        st.current_diversifier = cur;
+        self.sapling_gen += 1;
+        self.save()
     }
 
     fn from_data(path: &Path, passphrase: &str, mut data: WalletData, lock: std::fs::File) -> Result<Wallet> {
         if data.sapling.is_none() {
             data.sapling = Some(crate::sapling::SaplingState::new(1));
         }
-        let sapling_keys =
-            crate::sapling::SaplingKeys::from_seed(data.network, &SeedPhrase::parse(&data.seed_phrase)?.to_seed()[..]);
+        let seed = SeedPhrase::parse(&data.seed_phrase)?.to_seed();
+        let sapling_keys = crate::sapling::SaplingKeys::from_seed(data.network, &seed[..]);
+        let orchard_keys = crate::orchard_pool::OrchardKeys::from_seed(data.network, &seed[..])?;
+        drop(seed);
         let mut w = Wallet {
             path: path.to_path_buf(),
             passphrase: Zeroizing::new(passphrase.to_string()),
             data,
             keys: HashMap::new(),
             sapling_keys,
+            orchard_keys,
             progress: Default::default(),
             order: vec![],
             node: None,
@@ -643,6 +699,55 @@ impl Wallet {
     /// activation height (`params::expiry_for`), so it cannot be mined under the new rule.
     pub fn shielded_only(&self) -> bool {
         self.force_shielded_only || self.data.network.shielded_only_at(self.chain_tip() + 1)
+    }
+
+    /// Whether a payment built now may use Orchard (API v4.0): from NU1 on every network
+    /// (`Network::orchard_at` for the next block). Before NU1 the wallet builds no Orchard
+    /// bundle: `preview_shield_to(Pool::Orchard)` shields to Sapling, a unified address is paid
+    /// through its Sapling receiver (refused when it has none), change stays in Sapling and
+    /// Orchard notes are not spent. So a 0.3 wallet installed before NU1 is safe on the
+    /// Testnet, whose older nodes still map the Genesis branch to the pre-NU6.2 circuit.
+    pub fn orchard_active(&self) -> bool {
+        self.data.network.orchard_at(self.chain_tip() + 1)
+    }
+
+    fn refuse_orchard_before_nu1(&self, what: &str) -> WalletError {
+        let at = match self.data.network.nu1_height() {
+            Some(h) => format!("block {h}"),
+            None => "NU1, which this Regtest node does not schedule".into(),
+        };
+        WalletError::Refused(format!(
+            "{what}: Orchard payments start at {at} (the network upgrade NU1). Until then pay a Sapling address, \
+             or a unified address that has a Sapling receiver."
+        ))
+    }
+
+    /// Before NU1 (`orchard_active` false) a unified address's Orchard receiver is not paid:
+    /// its Sapling receiver is, with the same memo, or the payment is refused when it has none.
+    fn gate_orchard_recipient(&self, r: crate::shield::Recipient) -> Result<crate::shield::Recipient> {
+        match r {
+            crate::shield::Recipient::Orchard { address, memo_hex } if !self.orchard_active() => {
+                let ua = crate::orchard_pool::decode_unified(self.data.network, &address)?
+                    .ok_or_else(|| WalletError::InvalidAddress(format!("{address} is not a unified address")))?;
+                match ua.sapling {
+                    Some(sa) => Ok(crate::shield::Recipient::Sapling {
+                        address: crate::sapling::encode_address(self.data.network, &sa),
+                        memo_hex,
+                    }),
+                    None => Err(self.refuse_orchard_before_nu1(&address)),
+                }
+            }
+            r => Ok(r),
+        }
+    }
+
+    /// Orchard notes a payment built now may spend: none before NU1.
+    fn orchard_notes_now(&self) -> Vec<crate::orchard_pool::OrchardNoteRec> {
+        if self.orchard_active() {
+            self.spendable_orchard_notes()
+        } else {
+            vec![]
+        }
     }
 
     /// The expiry height for a transaction built for `target`, or `ShieldedOnly` when it has
@@ -841,6 +946,7 @@ impl Wallet {
             sapling: self.data.sapling.clone().unwrap_or_else(|| crate::sapling::SaplingState::new(1)),
             sapling_gen: self.sapling_gen,
             dfvk: self.sapling_keys.dfvk.clone(),
+            ofvk: self.orchard_keys.fvk.clone(),
             progress: self.progress.clone(),
         })
     }
@@ -1023,6 +1129,17 @@ impl Wallet {
         self.data.pending.iter().flat_map(|p| p.nullifiers.iter().cloned()).collect()
     }
 
+    fn spendable_orchard_notes(&self) -> Vec<crate::orchard_pool::OrchardNoteRec> {
+        let locked = self.locked_nullifiers();
+        let Some(st) = &self.data.sapling else { return vec![] };
+        let Some(h) = st.scanned_height() else { return vec![] };
+        st.orchard_notes()
+            .iter()
+            .filter(|n| n.spent_in.is_none() && !locked.contains(&n.nullifier) && n.height <= h)
+            .cloned()
+            .collect()
+    }
+
     fn spendable_notes(&self) -> Vec<crate::sapling::NoteRec> {
         let locked = self.locked_nullifiers();
         let Some(st) = &self.data.sapling else { return vec![] };
@@ -1070,6 +1187,35 @@ impl Wallet {
             }, j)),
             label: None,
         }
+    }
+
+    /// The wallet's unified address (ZIP-316): the Orchard and Sapling receivers at the
+    /// current diversifier index (the one `sapling_address` shows) and the transparent
+    /// receive address that `current_addresses` shows. Senders that support Orchard pay the
+    /// Orchard receiver. Never saves, never touches the node. API v4.
+    pub fn unified_address(&self) -> Result<AddressInfo> {
+        let st = self.data.sapling.as_ref().ok_or_else(|| WalletError::Internal("no sapling state".into()))?;
+        let (j, sa) = self.sapling_keys.address_from(st.current_diversifier.unwrap_or(0))?;
+        let (t, _) = self.current_addresses()?;
+        let h = match keys::parse_destination(self.data.network, &t.address)? {
+            keys::Destination::P2pkh(h) => h,
+            keys::Destination::P2sh(_) => return Err(WalletError::Internal("receive address is not P2PKH".into())),
+        };
+        let oa = self.orchard_keys.address(j)?;
+        Ok(AddressInfo {
+            address: crate::orchard_pool::encode_unified(self.data.network, &oa, Some(&sa), Some(h))?,
+            kind: AddressKind::Unified,
+            index: u32::try_from(j).ok(),
+            path: Some(format!("m_Orchard/32'/{c}'/0' + m_Sapling/32'/{c}'/0' d{j} + {}", t.path.unwrap_or_default(), c = self.data.network.coin_type())),
+            label: None,
+        })
+    }
+
+    /// A unified address with fresh shielded receivers: moves to the next diversifier index
+    /// (as `new_sapling_address`) and returns the unified address there. API v4.
+    pub fn new_unified_address(&mut self) -> Result<AddressInfo> {
+        self.new_sapling_address()?;
+        self.unified_address()
     }
 
     /// Forget shielded scan state and rescan from `birthday` (default: the current
@@ -1177,7 +1323,16 @@ impl Wallet {
         b.pending_incoming = self.data.pending.iter().map(|p| p.change).sum();
         b.shielded_spendable = self.spendable_notes().iter().map(|n| n.value).sum();
         b.shielded_pending = self.data.pending.iter().map(|p| p.shielded_change).sum();
-        b.total = b.spendable + b.immature + b.coinbase_shield_only + b.pending_incoming + b.shielded_spendable + b.shielded_pending;
+        b.orchard_spendable = self.spendable_orchard_notes().iter().map(|n| n.value).sum();
+        b.orchard_pending = self.data.pending.iter().map(|p| p.orchard_change).sum();
+        b.total = b.spendable
+            + b.immature
+            + b.coinbase_shield_only
+            + b.pending_incoming
+            + b.shielded_spendable
+            + b.shielded_pending
+            + b.orchard_spendable
+            + b.orchard_pending;
         b
     }
 
@@ -1195,6 +1350,7 @@ impl Wallet {
         let empty = BTreeMap::new();
         let z_txs = self.data.sapling.as_ref().map(|s| &s.txs).unwrap_or(&empty);
         let notes: &[crate::sapling::NoteRec] = self.data.sapling.as_ref().map(|s| s.notes()).unwrap_or(&[]);
+        let onotes: &[crate::orchard_pool::OrchardNoteRec] = self.data.sapling.as_ref().map(|s| s.orchard_notes()).unwrap_or(&[]);
         let tip = self.chain_tip().max(self.data.sapling.as_ref().and_then(|s| s.scanned_height()).unwrap_or(0));
 
         let mut out = vec![];
@@ -1203,15 +1359,16 @@ impl Wallet {
             if !seen.insert(info.txid.clone()) {
                 continue;
             }
-            out.push(self.entry(info, &ours, t_txs, notes, tip));
+            out.push(self.entry(info, &ours, t_txs, notes, onotes, tip));
         }
         // Our own sends not seen in a block yet.
         let own_z = crate::sapling::encode_address(self.data.network, &self.sapling_keys.change_address());
+        let own_o = crate::orchard_pool::encode_orchard_only(self.data.network, &self.orchard_keys.change_address());
         for p in &self.data.pending {
             if seen.contains(&p.txid) {
                 continue;
             }
-            let to_self = ours.contains(&p.to) || p.to == own_z;
+            let to_self = ours.contains(&p.to) || p.to == own_z || p.to == own_o;
             let spent = if to_self { p.fee } else { p.amount + p.fee };
             out.push(HistoryEntry {
                 txid: p.txid.clone(),
@@ -1222,8 +1379,9 @@ impl Wallet {
                 fee: Some(p.fee),
                 is_coinbase: false,
                 counterparties: if to_self || p.to.is_empty() { vec![] } else { vec![p.to.clone()] },
-                shielded: !p.nullifiers.is_empty() || p.shielded_change > 0,
+                shielded: !p.nullifiers.is_empty() || p.shielded_change > 0 || p.orchard_change > 0,
                 memos: vec![],
+                orchard: p.orchard_change > 0,
             });
         }
         out.sort_by(|a, b| {
@@ -1241,6 +1399,7 @@ impl Wallet {
         ours: &HashSet<&String>,
         t_txs: &BTreeMap<String, TxInfo>,
         notes: &[crate::sapling::NoteRec],
+        onotes: &[crate::orchard_pool::OrchardNoteRec],
         tip: u32,
     ) -> HistoryEntry {
         let id = &t.txid;
@@ -1269,20 +1428,31 @@ impl Wallet {
                 _ => all_ours = false,
             }
         }
-        let z_in: i64 = notes.iter().filter(|n| &n.txid == id).map(|n| n.value as i64).sum();
-        let z_spent: i64 = notes.iter().filter(|n| n.spent_in.as_deref() == Some(id.as_str())).map(|n| n.value as i64).sum();
+        let o_in: i64 = onotes.iter().filter(|n| &n.txid == id).map(|n| n.value as i64).sum();
+        let o_spent: i64 = onotes.iter().filter(|n| n.spent_in.as_deref() == Some(id.as_str())).map(|n| n.value as i64).sum();
+        let o_our_spends = onotes.iter().filter(|n| n.spent_in.as_deref() == Some(id.as_str())).count();
+        let z_in: i64 = notes.iter().filter(|n| &n.txid == id).map(|n| n.value as i64).sum::<i64>() + o_in;
+        let z_spent: i64 =
+            notes.iter().filter(|n| n.spent_in.as_deref() == Some(id.as_str())).map(|n| n.value as i64).sum::<i64>() + o_spent;
         let our_spends = notes.iter().filter(|n| n.spent_in.as_deref() == Some(id.as_str())).count() as u32;
         if t.sapling_spends != our_spends {
+            all_ours = false;
+        }
+        // Orchard actions hide which spends are dummies: value leaving the Orchard pool
+        // counts as ours only if we spent Orchard notes in this transaction.
+        if t.orchard_value_balance > 0 && o_our_spends == 0 {
             all_ours = false;
         }
         let memos: Vec<String> = notes
             .iter()
             .filter(|n| &n.txid == id && !n.internal)
-            .filter_map(|n| crate::sapling::memo_text(&n.memo))
+            .map(|n| &n.memo)
+            .chain(onotes.iter().filter(|n| &n.txid == id && !n.internal).map(|n| &n.memo))
+            .filter_map(|m| crate::sapling::memo_text(m))
             .filter(|m| !m.is_empty())
             .collect();
-        let fee = if all_ours && (in_total > 0 || t.sapling_spends > 0) {
-            let f = in_total - out_total + t.sapling_value_balance;
+        let fee = if all_ours && (in_total > 0 || t.sapling_spends > 0 || o_our_spends > 0) {
+            let f = in_total - out_total + t.sapling_value_balance + t.orchard_value_balance;
             (f >= 0).then_some(f as u64)
         } else {
             None
@@ -1312,6 +1482,7 @@ impl Wallet {
             counterparties,
             shielded: z_in > 0 || z_spent > 0,
             memos,
+            orchard: o_in > 0 || o_spent > 0,
         }
     }
 
@@ -1329,15 +1500,16 @@ impl Wallet {
         let recipient = self.parse_recipient(to, memo)?;
         self.sync_if_auto()?;
         self.check_send_gate()?;
+        let recipient = self.gate_orchard_recipient(recipient)?;
         let coins = self.spendable_coins();
         match recipient {
-            crate::shield::Recipient::Transparent(_) => {
-                let dest = keys::parse_destination(self.data.network, to)?;
+            crate::shield::Recipient::Transparent(a) => {
+                let dest = keys::parse_destination(self.data.network, &a)?;
                 let plan = tx::select(&coins, amount)?;
                 self.make_preview(to, dest, plan, false)
             }
-            r @ crate::shield::Recipient::Sapling { .. } => {
-                let plan = self.select_shielded(&coins, &[], Some(r), amount)?;
+            r => {
+                let plan = self.select_shielded(&coins, &[], &[], Some(r), amount)?;
                 self.make_shielded_preview(to, plan, "transparent", false)
             }
         }
@@ -1350,7 +1522,7 @@ impl Wallet {
         if !self.keys.contains_key(from.trim()) {
             return Err(WalletError::InvalidAddress(format!("{from} is not an address of this wallet")));
         }
-        if crate::sapling::decode_address(self.data.network, to.trim()).is_some() {
+        if self.is_shielded_destination(to) {
             return self.sweep_shielded(Some(from.trim().to_string()), to);
         }
         let dest = keys::parse_destination(self.data.network, to)?;
@@ -1369,11 +1541,11 @@ impl Wallet {
         if !self.keys.contains_key(from.trim()) {
             return Err(WalletError::InvalidAddress(format!("{from} is not an address of this wallet")));
         }
-        self.shield_impl(Some(from.trim().to_string()))
+        self.shield_impl(Some(from.trim().to_string()), crate::shield::Pool::Sapling)
     }
 
     pub fn preview_sweep(&mut self, to: &str) -> Result<SendPreview> {
-        if crate::sapling::decode_address(self.data.network, to.trim()).is_some() {
+        if self.is_shielded_destination(to) {
             return self.sweep_shielded(None, to);
         }
         let dest = keys::parse_destination(self.data.network, to)?;
@@ -1391,10 +1563,20 @@ impl Wallet {
     /// only, if given) into one Sapling output, no change. Mature coinbase is included only
     /// with the unshielded-coinbase opt-in, as for a transparent sweep; `preview_shield` moves
     /// mined coins to the wallet's own Sapling address.
+    /// A Sapling address, or a unified address with a Sapling or Orchard receiver.
+    fn is_shielded_destination(&self, to: &str) -> bool {
+        crate::sapling::decode_address(self.data.network, to.trim()).is_some()
+            || crate::orchard_pool::decode_unified(self.data.network, to.trim())
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.orchard.is_some() || r.sapling.is_some())
+    }
+
     fn sweep_shielded(&mut self, from: Option<String>, to: &str) -> Result<SendPreview> {
         let recipient = self.parse_recipient(to, None)?;
         self.sync_if_auto()?;
         self.check_send_gate()?;
+        let recipient = self.gate_orchard_recipient(recipient)?;
         let mut coins: Vec<Coin> =
             self.spendable_coins().into_iter().filter(|c| from.as_ref().is_none_or(|f| &c.address == f)).collect();
         coins.sort_by(|a, b| b.value.cmp(&a.value).then(a.outpoint_key().cmp(&b.outpoint_key())));
@@ -1404,7 +1586,14 @@ impl Wallet {
         }
         let total: u64 = coins.iter().map(|c| c.value).sum();
         let target = self.chain_tip() + 1;
-        let fee = crate::shield::zip317_fee_for(self.data.network, target, &self.sapling_keys, &coins, 0, 0, 1)?;
+        let orchard_to = matches!(recipient, crate::shield::Recipient::Orchard { .. });
+        let shape = crate::shield::Shape {
+            t_inputs: coins.len(),
+            sapling_outputs: usize::from(!orchard_to),
+            orchard_outputs: usize::from(orchard_to),
+            ..Default::default()
+        };
+        let fee = crate::shield::zip317_fee(self.data.network, target, &shape)?;
         if total < fee + tx::DUST {
             return Err(WalletError::InsufficientFunds { needed: fee + tx::DUST, spendable: total });
         }
@@ -1414,23 +1603,32 @@ impl Wallet {
         let plan = crate::shield::ShieldedPlan {
             t_inputs: coins,
             notes: vec![],
+            orchard_notes: vec![],
             recipient: Some(recipient),
             amount: total - fee,
             more: vec![],
             change: 0,
             fee,
+            own_pool: if orchard_to { crate::shield::Pool::Orchard } else { crate::shield::Pool::Sapling },
         };
         self.make_shielded_preview(to, plan, "transparent", true)
     }
 
     /// Spend Sapling notes to a transparent or Sapling address, with an optional memo for
     /// a Sapling recipient. Change goes to the wallet's Sapling change address. v2.1.
+    /// Spend shielded notes (Sapling and Orchard) to a transparent, Sapling or unified
+    /// address, with an optional memo for a shielded recipient. Notes of the recipient's pool
+    /// are used first. Change goes to the wallet's Orchard change address when Orchard notes
+    /// are spent (or only Orchard is paid), else to its Sapling change address. v2.1; Orchard
+    /// since v4.
     pub fn preview_send_shielded(&mut self, to: &str, amount: Zatoshis, memo: Option<&str>) -> Result<SendPreview> {
         let recipient = self.parse_recipient(to, memo)?;
         self.sync_if_auto()?;
         self.check_send_gate()?;
+        let recipient = self.gate_orchard_recipient(recipient)?;
         let notes = self.spendable_notes();
-        let plan = self.select_shielded(&[], &notes, Some(recipient), amount)?;
+        let onotes = self.orchard_notes_now();
+        let plan = self.select_shielded(&[], &notes, &onotes, Some(recipient), amount)?;
         self.make_shielded_preview(to, plan, "shielded", false)
     }
 
@@ -1455,8 +1653,13 @@ impl Wallet {
         }
         self.sync_if_auto()?;
         self.check_send_gate()?;
+        let planned = planned
+            .into_iter()
+            .map(|p| Ok(crate::shield::PlannedPayment { recipient: self.gate_orchard_recipient(p.recipient)?, amount: p.amount }))
+            .collect::<Result<Vec<_>>>()?;
         let notes = self.spendable_notes();
-        let plan = self.select_shielded_payments(&[], &notes, planned)?;
+        let onotes = self.orchard_notes_now();
+        let plan = self.select_shielded_payments(&[], &notes, &onotes, planned)?;
         let mut preview = self.make_shielded_preview(&payments[0].to, plan, "shielded", false)?;
         let recipients: Vec<Payment> = payments
             .iter()
@@ -1473,12 +1676,28 @@ impl Wallet {
     /// wallet's own Sapling address. This is how mined coins become spendable under the
     /// Mainnet rule. v2.1.
     pub fn preview_shield(&mut self) -> Result<SendPreview> {
-        self.shield_impl(None)
+        self.shield_impl(None, crate::shield::Pool::Sapling)
     }
 
-    fn shield_impl(&mut self, from: Option<String>) -> Result<SendPreview> {
+    /// As `preview_shield`, into the wallet's own address in `pool` (Orchard: the internal
+    /// Orchard address of this wallet's account). API v4.
+    pub fn preview_shield_to(&mut self, pool: crate::shield::Pool) -> Result<SendPreview> {
+        self.shield_impl(None, pool)
+    }
+
+    /// As `preview_shield_from`, into `pool`. API v4.
+    pub fn preview_shield_from_to(&mut self, from: &str, pool: crate::shield::Pool) -> Result<SendPreview> {
+        if !self.keys.contains_key(from.trim()) {
+            return Err(WalletError::InvalidAddress(format!("{from} is not an address of this wallet")));
+        }
+        self.shield_impl(Some(from.trim().to_string()), pool)
+    }
+
+    fn shield_impl(&mut self, from: Option<String>, pool: crate::shield::Pool) -> Result<SendPreview> {
         self.sync_if_auto()?;
         self.check_send_gate()?;
+        // Before NU1 a shield to Orchard goes to Sapling (the preview's `own_pool` says which).
+        let pool = if pool == crate::shield::Pool::Orchard && !self.orchard_active() { crate::shield::Pool::Sapling } else { pool };
         let locked = self.locked();
         let target = self.chain_tip() + 1;
         let mut coins: Vec<Coin> = self
@@ -1503,22 +1722,45 @@ impl Wallet {
             return Err(WalletError::InsufficientFunds { needed: 1, spendable: 0 });
         }
         let total: u64 = coins.iter().map(|c| c.value).sum();
-        let fee = crate::shield::zip317_fee_for(self.data.network, target, &self.sapling_keys, &coins, 0, 0, 1)?;
+        let shape = crate::shield::Shape {
+            t_inputs: coins.len(),
+            sapling_outputs: usize::from(pool == crate::shield::Pool::Sapling),
+            orchard_outputs: usize::from(pool == crate::shield::Pool::Orchard),
+            ..Default::default()
+        };
+        let fee = crate::shield::zip317_fee(self.data.network, target, &shape)?;
         if total < fee + tx::DUST {
             return Err(WalletError::InsufficientFunds { needed: fee + tx::DUST, spendable: total });
         }
         if fee > tx::FEE_CAP {
             return Err(WalletError::FeeCapExceeded { fee, cap: tx::FEE_CAP });
         }
-        let plan =
-            crate::shield::ShieldedPlan { t_inputs: coins, notes: vec![], recipient: None, amount: total - fee, more: vec![], change: 0, fee };
-        let own = crate::sapling::encode_address(self.data.network, &self.sapling_keys.change_address());
+        let plan = crate::shield::ShieldedPlan {
+            t_inputs: coins,
+            notes: vec![],
+            orchard_notes: vec![],
+            recipient: None,
+            amount: total - fee,
+            more: vec![],
+            change: 0,
+            fee,
+            own_pool: pool,
+        };
+        let own = self.own_address(pool);
         self.make_shielded_preview(&own, plan, "shield", true)
+    }
+
+    /// The wallet's internal (change) address in `pool`, as shown in previews.
+    fn own_address(&self, pool: crate::shield::Pool) -> String {
+        match pool {
+            crate::shield::Pool::Sapling => crate::sapling::encode_address(self.data.network, &self.sapling_keys.change_address()),
+            crate::shield::Pool::Orchard => crate::orchard_pool::encode_orchard_only(self.data.network, &self.orchard_keys.change_address()),
+        }
     }
 
     fn parse_recipient(&self, to: &str, memo: Option<&str>) -> Result<crate::shield::Recipient> {
         let to = to.trim();
-        if crate::sapling::decode_address(self.data.network, to).is_some() {
+        let memo_hex = || -> Result<String> {
             let memo_bytes = match memo.filter(|m| !m.is_empty()) {
                 Some(m) => {
                     let memo: zcash_protocol::memo::Memo = m
@@ -1528,7 +1770,39 @@ impl Wallet {
                 }
                 None => zcash_protocol::memo::MemoBytes::empty(),
             };
-            return Ok(crate::shield::Recipient::Sapling { address: to.to_string(), memo_hex: hex::encode(memo_bytes.as_array()) });
+            Ok(hex::encode(memo_bytes.as_array()))
+        };
+        if crate::sapling::decode_address(self.data.network, to).is_some() {
+            return Ok(crate::shield::Recipient::Sapling { address: to.to_string(), memo_hex: memo_hex()? });
+        }
+        // A unified address (ZIP-316): pay its Orchard receiver, else its Sapling receiver,
+        // else its transparent one.
+        if let Some(r) = crate::orchard_pool::decode_unified(self.data.network, to)? {
+            if r.orchard.is_some() {
+                return Ok(crate::shield::Recipient::Orchard { address: to.to_string(), memo_hex: memo_hex()? });
+            }
+            if let Some(sa) = r.sapling {
+                return Ok(crate::shield::Recipient::Sapling {
+                    address: crate::sapling::encode_address(self.data.network, &sa),
+                    memo_hex: memo_hex()?,
+                });
+            }
+            if memo.is_some_and(|m| !m.is_empty()) {
+                return Err(WalletError::InvalidAddress("a memo needs a shielded recipient".into()));
+            }
+            let t = match (r.p2pkh, r.p2sh) {
+                (Some(h), _) => keys::encode_p2pkh(self.data.network, &h),
+                (None, Some(h)) => {
+                    let mut v = zcash_protocol::consensus::NetworkConstants::b58_script_address_prefix(&self.data.network.params()).to_vec();
+                    v.extend_from_slice(&h);
+                    bs58::encode(v).with_check().into_string()
+                }
+                (None, None) => return Err(WalletError::InvalidAddress(format!("{to} has no receiver this wallet can pay"))),
+            };
+            if self.shielded_only() {
+                return Err(self.refuse_transparent_recipient(to));
+            }
+            return Ok(crate::shield::Recipient::Transparent(t));
         }
         // Not Sapling: must be a transparent address of this network (the parser refuses
         // unified/Orchard and other networks with a clear error).
@@ -1537,22 +1811,23 @@ impl Wallet {
             return Err(self.refuse_transparent_recipient(to));
         }
         if memo.is_some_and(|m| !m.is_empty()) {
-            return Err(WalletError::InvalidAddress("a memo needs a shielded (Sapling) recipient".into()));
+            return Err(WalletError::InvalidAddress("a memo needs a shielded (Sapling or unified) recipient".into()));
         }
         Ok(crate::shield::Recipient::Transparent(to.to_string()))
     }
 
-    /// Largest-first selection over Sapling notes, then transparent coins, with the
-    /// ZIP-317 fee computed by zcash_primitives for the resulting shape.
+    /// Largest-first selection over shielded notes (the recipient's pool first, then the
+    /// other pool), then transparent coins, with the ZIP-317 fee of the resulting shape.
     fn select_shielded(
         &self,
         coins: &[Coin],
         notes: &[crate::sapling::NoteRec],
+        onotes: &[crate::orchard_pool::OrchardNoteRec],
         recipient: Option<crate::shield::Recipient>,
         amount: u64,
     ) -> Result<crate::shield::ShieldedPlan> {
         let recipient = recipient.ok_or_else(|| WalletError::Internal("a send needs a recipient".into()))?;
-        self.select_shielded_payments(coins, notes, vec![crate::shield::PlannedPayment { recipient, amount }])
+        self.select_shielded_payments(coins, notes, onotes, vec![crate::shield::PlannedPayment { recipient, amount }])
     }
 
     /// As `select_shielded`, for one or more payments.
@@ -1560,8 +1835,10 @@ impl Wallet {
         &self,
         coins: &[Coin],
         notes: &[crate::sapling::NoteRec],
+        onotes: &[crate::orchard_pool::OrchardNoteRec],
         payments: Vec<crate::shield::PlannedPayment>,
     ) -> Result<crate::shield::ShieldedPlan> {
+        use crate::shield::{Pool, Recipient};
         for p in &payments {
             if p.amount < tx::DUST {
                 return Err(WalletError::AmountBelowDust { amount: p.amount, dust: tx::DUST });
@@ -1569,76 +1846,112 @@ impl Wallet {
         }
         let amount: u64 = payments.iter().map(|p| p.amount).sum();
         let target = self.chain_tip() + 1;
-        let t_out = payments.iter().filter(|p| matches!(p.recipient, crate::shield::Recipient::Transparent(_))).count();
+        let t_out = payments.iter().filter(|p| matches!(p.recipient, Recipient::Transparent(_))).count();
         if t_out > 0 && self.shielded_only() {
             return Err(self.refuse_transparent_recipient("a transparent recipient"));
         }
-        let z_pay = payments.len() - t_out;
+        let pays_orchard = payments.iter().any(|p| matches!(p.recipient, Recipient::Orchard { .. }));
+        let pays_sapling = payments.iter().any(|p| matches!(p.recipient, Recipient::Sapling { .. }));
+        // Orchard notes first when paying Orchard and not Sapling: that keeps value inside
+        // one pool where it can.
+        let orchard_first = pays_orchard && !pays_sapling;
         let mut cs = coins.to_vec();
         cs.sort_by(|a, b| b.value.cmp(&a.value).then(a.outpoint_key().cmp(&b.outpoint_key())));
         cs.truncate(tx::MAX_INPUTS);
         let mut ns = notes.to_vec();
         ns.sort_by(|a, b| b.value.cmp(&a.value).then(a.nullifier.cmp(&b.nullifier)));
         ns.truncate(tx::MAX_INPUTS);
-        let available: u64 = cs.iter().map(|c| c.value).sum::<u64>() + ns.iter().map(|n| n.value).sum::<u64>();
-        let mut t_in: Vec<Coin> = vec![];
-        let mut z_in: Vec<crate::sapling::NoteRec> = vec![];
+        let mut os = onotes.to_vec();
+        os.sort_by(|a, b| b.value.cmp(&a.value).then(a.nullifier.cmp(&b.nullifier)));
+        os.truncate(tx::MAX_INPUTS);
+        let available: u64 = cs.iter().map(|c| c.value).sum::<u64>()
+            + ns.iter().map(|n| n.value).sum::<u64>()
+            + os.iter().map(|n| n.value).sum::<u64>();
+        let mut plan = crate::shield::ShieldedPlan {
+            t_inputs: vec![],
+            notes: vec![],
+            orchard_notes: vec![],
+            recipient: None,
+            amount: 0,
+            more: vec![],
+            change: 0,
+            fee: 0,
+            own_pool: Pool::Sapling,
+        };
+        {
+            let mut it = payments.clone().into_iter();
+            let first = it.next().ok_or_else(|| WalletError::Internal("a send needs a recipient".into()))?;
+            plan.recipient = Some(first.recipient);
+            plan.amount = first.amount;
+            plan.more = it.collect();
+        }
         let mut total = 0u64;
         let mut ci = cs.into_iter();
         let mut ni = ns.into_iter();
+        let mut oi = os.into_iter();
         let net = self.data.network;
-        let k = &self.sapling_keys;
         loop {
-            let fee_nochange = crate::shield::zip317_fee_for(net, target, k, &t_in, z_in.len(), t_out, z_pay)?;
-            let fee_change = crate::shield::zip317_fee_for(net, target, k, &t_in, z_in.len(), t_out, z_pay + 1)?;
-            if !t_in.is_empty() || !z_in.is_empty() {
+            // Change goes where the spent shielded value came from: Orchard if any Orchard
+            // note is spent, or if no Sapling note is spent and Orchard is paid.
+            plan.own_pool = if !plan.orchard_notes.is_empty() || (plan.notes.is_empty() && pays_orchard) {
+                Pool::Orchard
+            } else {
+                Pool::Sapling
+            };
+            plan.change = 0;
+            let fee_nochange = crate::shield::zip317_fee(net, target, &plan.shape())?;
+            plan.change = 1;
+            let fee_change = crate::shield::zip317_fee(net, target, &plan.shape())?;
+            plan.change = 0;
+            if !plan.t_inputs.is_empty() || !plan.notes.is_empty() || !plan.orchard_notes.is_empty() {
                 if total == amount + fee_nochange {
-                    return self.finish_shielded(t_in, z_in, payments, 0, fee_nochange);
+                    return self.finish_shielded(plan, 0, fee_nochange);
                 }
                 if total >= amount + fee_change + tx::DUST {
                     let change = total - amount - fee_change;
-                    return self.finish_shielded(t_in, z_in, payments, change, fee_change);
+                    return self.finish_shielded(plan, change, fee_change);
                 }
                 if total > amount + fee_nochange && total - amount - fee_nochange < tx::DUST {
                     // Remainder below dust goes to the fee rather than a dust change note.
                     let fee = total - amount;
-                    return self.finish_shielded(t_in, z_in, payments, 0, fee);
+                    return self.finish_shielded(plan, 0, fee);
                 }
             }
-            if let Some(n) = ni.next() {
-                total += n.value;
-                z_in.push(n);
-            } else if let Some(c) = ci.next() {
-                total += c.value;
-                t_in.push(c);
+            let next_o = |oi: &mut std::vec::IntoIter<crate::orchard_pool::OrchardNoteRec>, plan: &mut crate::shield::ShieldedPlan, total: &mut u64| {
+                oi.next().map(|n| {
+                    *total += n.value;
+                    plan.orchard_notes.push(crate::shield::NoteRecKey { nullifier: n.nullifier.clone(), value: n.value });
+                })
+            };
+            let next_s = |ni: &mut std::vec::IntoIter<crate::sapling::NoteRec>, plan: &mut crate::shield::ShieldedPlan, total: &mut u64| {
+                ni.next().map(|n| {
+                    *total += n.value;
+                    plan.notes.push(crate::shield::NoteRecKey { nullifier: n.nullifier.clone(), value: n.value });
+                })
+            };
+            let took = if orchard_first {
+                next_o(&mut oi, &mut plan, &mut total).or_else(|| next_s(&mut ni, &mut plan, &mut total))
             } else {
-                return Err(WalletError::InsufficientFunds { needed: amount + fee_change, spendable: available });
+                next_s(&mut ni, &mut plan, &mut total).or_else(|| next_o(&mut oi, &mut plan, &mut total))
+            };
+            if took.is_none() {
+                if let Some(c) = ci.next() {
+                    total += c.value;
+                    plan.t_inputs.push(c);
+                } else {
+                    return Err(WalletError::InsufficientFunds { needed: amount + fee_change, spendable: available });
+                }
             }
         }
     }
 
-    fn finish_shielded(
-        &self,
-        t_in: Vec<Coin>,
-        z_in: Vec<crate::sapling::NoteRec>,
-        payments: Vec<crate::shield::PlannedPayment>,
-        change: u64,
-        fee: u64,
-    ) -> Result<crate::shield::ShieldedPlan> {
+    fn finish_shielded(&self, mut plan: crate::shield::ShieldedPlan, change: u64, fee: u64) -> Result<crate::shield::ShieldedPlan> {
         if fee > tx::FEE_CAP {
             return Err(WalletError::FeeCapExceeded { fee, cap: tx::FEE_CAP });
         }
-        let mut payments = payments.into_iter();
-        let first = payments.next().ok_or_else(|| WalletError::Internal("a send needs a recipient".into()))?;
-        Ok(crate::shield::ShieldedPlan {
-            t_inputs: t_in,
-            notes: z_in.iter().map(|n| crate::shield::NoteRecKey { nullifier: n.nullifier.clone(), value: n.value }).collect(),
-            recipient: Some(first.recipient),
-            amount: first.amount,
-            more: payments.collect(),
-            change,
-            fee,
-        })
+        plan.change = change;
+        plan.fee = fee;
+        Ok(plan)
     }
 
     fn make_shielded_preview(&mut self, to: &str, plan: crate::shield::ShieldedPlan, kind: &str, is_sweep: bool) -> Result<SendPreview> {
@@ -1646,11 +1959,16 @@ impl Wallet {
         rand::rngs::OsRng.fill_bytes(&mut idb);
         let target_height = self.chain_tip() + 1;
         let memo = match &plan.recipient {
-            Some(crate::shield::Recipient::Sapling { memo_hex, .. }) => crate::sapling::memo_text(memo_hex),
+            Some(crate::shield::Recipient::Sapling { memo_hex, .. }) | Some(crate::shield::Recipient::Orchard { memo_hex, .. }) => {
+                crate::sapling::memo_text(memo_hex)
+            }
             _ => None,
         };
-        let change_address = (plan.change > 0)
-            .then(|| crate::sapling::encode_address(self.data.network, &self.sapling_keys.change_address()));
+        let change_address = (plan.change > 0).then(|| self.own_address(plan.own_pool));
+        let own_pool = match plan.own_pool {
+            crate::shield::Pool::Sapling => "sapling",
+            crate::shield::Pool::Orchard => "orchard",
+        };
         let preview = SendPreview {
             id: hex::encode(idb),
             to: to.trim().to_string(),
@@ -1659,13 +1977,17 @@ impl Wallet {
             change: plan.change,
             change_address,
             inputs: plan.t_inputs.len() as u32,
-            total_in: plan.t_inputs.iter().map(|c| c.value).sum::<u64>() + plan.notes.iter().map(|n| n.value).sum::<u64>(),
+            total_in: plan.t_inputs.iter().map(|c| c.value).sum::<u64>()
+                + plan.notes.iter().map(|n| n.value).sum::<u64>()
+                + plan.orchard_notes.iter().map(|n| n.value).sum::<u64>(),
             dust_added_to_fee: 0,
             is_sweep,
             expiry_height: self.expiry_for(target_height, plan_has_t_out(&plan))?,
             kind: kind.to_string(),
             memo,
-            notes: plan.notes.len() as u32,
+            notes: (plan.notes.len() + plan.orchard_notes.len()) as u32,
+            orchard_notes: plan.orchard_notes.len() as u32,
+            own_pool: own_pool.into(),
             recipients: vec![],
         };
         self.previews.insert(
@@ -1710,6 +2032,8 @@ impl Wallet {
             kind: "transparent".into(),
             memo: None,
             notes: 0,
+            orchard_notes: 0,
+            own_pool: String::new(),
             recipients: vec![],
         };
         self.previews.insert(
@@ -1797,6 +2121,7 @@ impl Wallet {
                     created: now(),
                     nullifiers: vec![],
                     shielded_change: 0,
+                    orchard_change: 0,
                 };
                 (signed.raw, signed.txid, p)
             }
@@ -1810,12 +2135,20 @@ impl Wallet {
                     return Err(WalletError::PreviewStale("an input was spent or is no longer spendable".into()));
                 }
                 let notes = self.spendable_notes();
-                if !plan.notes.iter().all(|k| notes.iter().any(|n| n.nullifier == k.nullifier)) {
+                let onotes = self.spendable_orchard_notes();
+                if !plan.notes.iter().all(|k| notes.iter().any(|n| n.nullifier == k.nullifier))
+                    || !plan.orchard_notes.iter().all(|k| onotes.iter().any(|n| n.nullifier == k.nullifier))
+                {
                     return Err(WalletError::PreviewStale("a shielded note was spent or is no longer spendable".into()));
                 }
                 let target = self.chain_tip() + 1;
+                if plan_uses_orchard(&plan) && !self.data.network.orchard_at(target) {
+                    return Err(self.refuse_orchard_before_nu1("this payment"));
+                }
                 let expiry = self.expiry_for(target, plan_has_t_out(&plan))?;
-                let anchor = self.data.sapling.as_ref().expect("set").anchor()?;
+                let state = self.data.sapling.as_ref().expect("set");
+                let anchor = state.anchor()?;
+                let orchard_anchor = state.orchard_anchor()?;
                 let prover = crate::sapling::load_prover()?;
                 let keys = &self.keys;
                 let built = crate::shield::build(
@@ -1825,7 +2158,10 @@ impl Wallet {
                     &plan,
                     &notes,
                     anchor,
+                    &onotes,
+                    orchard_anchor,
                     &self.sapling_keys,
+                    &self.orchard_keys,
                     &|a: &str| keys.get(a).map(|k| k.sk),
                     &prover,
                 )?;
@@ -1839,9 +2175,10 @@ impl Wallet {
                     change_address: None,
                     expiry_height: built.expiry_height,
                     created: now(),
-                    nullifiers: plan.notes.iter().map(|n| n.nullifier.clone()).collect(),
-                    // A shield's whole amount lands in our own Sapling address.
-                    shielded_change: plan.change + if plan.recipient.is_none() { plan.amount } else { 0 },
+                    nullifiers: plan.notes.iter().chain(&plan.orchard_notes).map(|n| n.nullifier.clone()).collect(),
+                    // A shield's whole amount lands in our own address in `own_pool`.
+                    shielded_change: if plan.own_pool == crate::shield::Pool::Sapling { plan.to_self() } else { 0 },
+                    orchard_change: if plan.own_pool == crate::shield::Pool::Orchard { plan.to_self() } else { 0 },
                 };
                 (built.raw, built.txid, p)
             }
@@ -1920,6 +2257,12 @@ pub fn node_status(rpc_cfg: &RpcConfig, network: Network) -> NodeStatus {
     }
     s.synced = is_synced_mode(s.mode, s.reachable, s.network_matches, s.blocks, network, s.peers, s.health.as_ref());
     s
+}
+
+/// Whether a shielded plan spends, pays or keeps anything in Orchard.
+fn plan_uses_orchard(plan: &crate::shield::ShieldedPlan) -> bool {
+    let s = plan.shape();
+    s.orchard_spends > 0 || s.orchard_outputs > 0
 }
 
 /// Whether a shielded plan pays a transparent recipient.

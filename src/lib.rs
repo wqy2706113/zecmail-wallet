@@ -1,13 +1,15 @@
-//! Zecnero wallet: transparent and Sapling, with keys, scanning and signing on this computer.
+//! Zecnero wallet: transparent, Sapling and Orchard, with keys, scanning and signing on this computer.
 //! See API.md for the stable public API.
 
 pub mod error;
 pub mod keys;
 pub mod multisig;
+pub mod orchard_pool;
 pub mod params;
 pub mod rpc;
 pub mod sapling;
 pub mod shield;
+pub mod signmessage;
 pub mod storage;
 pub mod sync;
 pub mod tx;
@@ -17,6 +19,7 @@ pub use error::{Result, WalletError};
 pub use keys::SeedPhrase;
 pub use params::{Network, COINBASE_MATURITY, ZECNERO_BRANCH_ID};
 pub use rpc::{Health, NodeMode, RpcConfig, PUBLIC_NODE_URL};
+pub use shield::Pool;
 pub use sync::{send_gate, NodeView, SyncJob, SyncOutcome, WalletSyncState};
 pub use tx::FEE_CAP;
 pub use wallet::{
