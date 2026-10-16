@@ -37,6 +37,23 @@ use crate::sapling::REORG_DEPTH;
 use crate::viewkey::ViewScope;
 use crate::wallet::{Payment, Wallet};
 
+/// A request id as given, trimmed, or `InvalidAmount` when it is not 1 to 128 characters of
+/// `A-Z a-z 0-9 - _ . :`.
+fn checked_request_id(request_id: &str) -> Result<&str> {
+    let rid = request_id.trim();
+    if rid.is_empty()
+        || rid.len() > 128
+        || !rid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
+    {
+        return Err(WalletError::InvalidAmount(
+            "request_id: 1 to 128 characters of A-Z a-z 0-9 - _ . :".into(),
+        ));
+    }
+    Ok(rid)
+}
+
 /// Confirmations after which a deposit cannot be reversed by any reorg the node accepts:
 /// the node's maximum reorganization depth (20) plus one.
 pub const FINAL_CONFIRMATIONS: u32 = REORG_DEPTH + 1;
@@ -47,9 +64,11 @@ pub const MAX_PAGE: usize = 1000;
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DepositAddressKind {
-    /// A Sapling diversified address (`ns1…`).
+    /// A Sapling diversified address (`ntestsapling1…`). Testnet and Regtest only: Mainnet is
+    /// Orchard only (API v4.3).
     Sapling,
-    /// A unified address with Orchard and Sapling receivers and no transparent one (`nu1…`).
+    /// A unified address with no transparent receiver: an Orchard receiver, plus a Sapling one
+    /// where the network has Sapling (`nu1…` on Mainnet carries the Orchard receiver only).
     Unified,
 }
 
@@ -81,12 +100,17 @@ pub struct BookEntry {
     pub created_height: u32,
 }
 
-/// A withdrawal sent through `exchange_send`, by request id.
+/// A withdrawal sent through `exchange_send`, or a shield through `exchange_shield`, by
+/// request id.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SendRecord {
     pub request_id: String,
     pub txid: String,
+    /// Empty for a shield.
     pub payments: Vec<Payment>,
+    /// A shield of transparent coins into the wallet's own Orchard address (API v4.3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shield: bool,
     pub fee: u64,
     pub expiry_height: u32,
     pub created: u64,
@@ -386,6 +410,12 @@ impl Wallet {
         if kind == DepositAddressKind::Unified && self.view.orchard.is_none() {
             return Err(WalletError::WatchOnly("this watch-only wallet has no Orchard key, so no unified address; use a Sapling address".into()));
         }
+        if kind == DepositAddressKind::Sapling && !self.sapling_allowed() {
+            return Err(WalletError::OrchardOnly(format!(
+                "Zecnero {} is Orchard only: deposit addresses are unified addresses with an Orchard receiver (kind unified)",
+                self.data.network
+            )));
+        }
         if let Some(l) = &label {
             if l.len() > 256 {
                 return Err(WalletError::InvalidAmount(
@@ -393,13 +423,12 @@ impl Wallet {
                 ));
             }
         }
-        let a = self.new_sapling_address()?;
-        let j = u128::from(
-            a.index
-                .ok_or_else(|| WalletError::Internal("diversifier index above 2^32".into()))?,
-        );
+        let j = self.next_address_index()?;
+        if u32::try_from(j).is_err() {
+            return Err(WalletError::Internal("diversifier index above 2^32".into()));
+        }
         let address = match kind {
-            DepositAddressKind::Sapling => a.address,
+            DepositAddressKind::Sapling => self.sapling_address()?.address,
             DepositAddressKind::Unified => self.shielded_unified_address(j)?.address,
         };
         let entry = BookEntry {
@@ -897,11 +926,16 @@ impl Wallet {
             own_index: self.own_address_index(a).ok(),
             reason: None,
         };
+        let sapling = self.sapling_allowed();
         if crate::sapling::decode_address(net, a).is_some() {
             c.kind = "sapling".into();
             c.valid = true;
-            c.can_withdraw_to = true;
-            c.pays_pool = Some("sapling".into());
+            if sapling {
+                c.can_withdraw_to = true;
+                c.pays_pool = Some("sapling".into());
+            } else {
+                c.reason = Some(format!("a Sapling address: Zecnero {net} is Orchard only, so no transaction can pay it"));
+            }
             return c;
         }
         match crate::orchard_pool::decode_unified(net, a) {
@@ -911,6 +945,10 @@ impl Wallet {
                 if r.orchard.is_some() && self.orchard_active() {
                     c.can_withdraw_to = true;
                     c.pays_pool = Some("orchard".into());
+                } else if !sapling {
+                    c.reason = Some(format!(
+                        "no Orchard receiver: Zecnero {net} is Orchard only, so only a unified address with an Orchard receiver can be paid"
+                    ));
                 } else if r.sapling.is_some() {
                     c.can_withdraw_to = true;
                     c.pays_pool = Some("sapling".into());
@@ -974,17 +1012,7 @@ impl Wallet {
     /// different payments is refused. Refused on a watch-only wallet.
     pub fn exchange_send(&mut self, request_id: &str, payments: &[Payment]) -> Result<SendRecord> {
         self.require_spend("a withdrawal needs a spending key")?;
-        let rid = request_id.trim();
-        if rid.is_empty()
-            || rid.len() > 128
-            || !rid
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
-        {
-            return Err(WalletError::InvalidAmount(
-                "request_id: 1 to 128 characters of A-Z a-z 0-9 - _ . :".into(),
-            ));
-        }
+        let rid = checked_request_id(request_id)?;
         let norm: Vec<Payment> = payments
             .iter()
             .map(|p| Payment {
@@ -994,28 +1022,80 @@ impl Wallet {
             })
             .collect();
         if let Some(r) = self.data.exchange.sends.get(rid).cloned() {
+            if r.shield {
+                return Err(WalletError::Refused(format!(
+                    "request_id {rid} was already used for a shield"
+                )));
+            }
             if r.payments != norm {
                 return Err(WalletError::Refused(format!(
                     "request_id {rid} was already used for different payments"
                 )));
             }
-            let st = self.tx_status(&r.txid);
-            if st.status == "pending" {
-                // Broadcast exactly the same transaction again. Its outcome changes nothing
-                // here: a refusal now may only mean it is already mined (and not scanned yet),
-                // so only the chain decides (`tx_status`: mined, or expired).
-                let _ = Rpc::new(self.data.rpc.clone())
-                    .and_then(|rpc| rpc.send_raw_transaction(&r.raw_hex, &r.txid));
-            }
+            self.rebroadcast_if_pending(&r);
             return Ok(r);
         }
         let preview = self.preview_send_many_shielded(&norm)?;
         let signed = self.sign_send(&preview)?;
+        self.record_then_broadcast(rid, norm, false, preview.fee, signed)
+    }
+
+    /// Shields mature transparent coins, mined coinbase included, into the wallet's own
+    /// Orchard address (API v4.3): what a pool paid from its coinbase needs before it can pay
+    /// out, as `zecnero-wallet shield` does. At most `max_inputs` coins (default and cap 150),
+    /// largest first; immature coinbase waits for a later call (`immature_coinbase`).
+    /// Idempotent by `request_id` exactly as `exchange_send` is; a request id is either a
+    /// withdrawal's or a shield's. Refused on a watch-only wallet.
+    pub fn exchange_shield(
+        &mut self,
+        request_id: &str,
+        max_inputs: Option<usize>,
+    ) -> Result<SendRecord> {
+        self.require_spend("shielding needs a spending key")?;
+        let rid = checked_request_id(request_id)?;
+        if let Some(r) = self.data.exchange.sends.get(rid).cloned() {
+            if !r.shield {
+                return Err(WalletError::Refused(format!(
+                    "request_id {rid} was already used for a withdrawal"
+                )));
+            }
+            self.rebroadcast_if_pending(&r);
+            return Ok(r);
+        }
+        let preview = self.shield_impl(
+            None,
+            crate::shield::Pool::Orchard,
+            max_inputs.unwrap_or(crate::tx::MAX_INPUTS),
+        )?;
+        let signed = self.sign_send(&preview)?;
+        self.record_then_broadcast(rid, vec![], true, preview.fee, signed)
+    }
+
+    /// Broadcasts a recorded transaction again while it is pending. Its outcome changes
+    /// nothing here: a refusal now may only mean it is already mined (and not scanned yet),
+    /// so only the chain decides (`tx_status`: mined, or expired).
+    fn rebroadcast_if_pending(&self, r: &SendRecord) {
+        if self.tx_status(&r.txid).status == "pending" {
+            let _ = Rpc::new(self.data.rpc.clone())
+                .and_then(|rpc| rpc.send_raw_transaction(&r.raw_hex, &r.txid));
+        }
+    }
+
+    /// Records a signed transaction under `rid` in the wallet file, then broadcasts it.
+    fn record_then_broadcast(
+        &mut self,
+        rid: &str,
+        payments: Vec<Payment>,
+        shield: bool,
+        fee: u64,
+        signed: crate::wallet::SignedTransaction,
+    ) -> Result<SendRecord> {
         let record = SendRecord {
             request_id: rid.to_string(),
             txid: signed.txid.clone(),
-            payments: norm,
-            fee: preview.fee,
+            payments,
+            shield,
+            fee,
             expiry_height: signed.expiry_height,
             created: crate::wallet::now(),
             raw_hex: signed.raw_hex.clone(),

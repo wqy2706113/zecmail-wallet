@@ -145,7 +145,9 @@ pub enum AddressKind {
     Imported,
     /// A Sapling shielded address (API v2.1).
     Sapling,
-    /// A unified address with Orchard, Sapling and transparent receivers (API v4).
+    /// A unified address: an Orchard receiver, and a Sapling one where the network has Sapling
+    /// (API v4). No transparent receiver since API v4.3: transparent addresses only receive
+    /// mined coins, so payers never see one.
     Unified,
 }
 
@@ -389,6 +391,8 @@ pub struct Wallet {
     allow_unshielded_coinbase: bool,
     /// Session-only: treat this Regtest node as shielded-only (its knob is not visible).
     force_shielded_only: bool,
+    /// Session-only: treat this Regtest node as Orchard only (its knob is not visible).
+    force_orchard_only: bool,
     /// Exclusive lock on `<wallet>.lock`, held while this Wallet exists.
     _lock: std::fs::File,
     previews: HashMap<String, PreviewState>,
@@ -566,7 +570,8 @@ impl Wallet {
     /// `reveal_seed` does. A seeded wallet exports its unified full and incoming viewing
     /// keys, its Sapling extended full viewing key and its Sapling-only incoming viewing key;
     /// a watch-only wallet exports what its imported key allows (an incoming one: no full
-    /// keys). See `viewkey` for what each reveals.
+    /// keys). On a network without Sapling (Mainnet) the unified keys carry only their Orchard
+    /// item and there are no Sapling forms (API v4.3). See `viewkey` for what each reveals.
     pub fn export_viewing_keys(
         &self,
         passphrase: &str,
@@ -577,6 +582,7 @@ impl Wallet {
         let net = self.data.network;
         #[allow(deprecated)]
         let sapling_extfvk = match (&self.sapling_keys, &self.data.watch_only) {
+            _ if !net.sapling_allowed_at(1) => None,
             (Some(k), _) => Some(crate::viewkey::encode_sapling_extfvk(
                 net,
                 &k.xsk.to_extended_full_viewing_key(),
@@ -650,7 +656,14 @@ impl Wallet {
                 let seed = SeedPhrase::parse(&data.seed_phrase)?.to_seed();
                 let s = crate::sapling::SaplingKeys::from_seed(data.network, &seed[..]);
                 let o = crate::orchard_pool::OrchardKeys::from_seed(data.network, &seed[..])?;
-                let view = crate::viewkey::ViewingKeys::full(s.dfvk.clone(), o.fvk.clone());
+                // A network without Sapling (Mainnet) scans, exports and makes addresses with
+                // the Orchard key only. The Sapling spending key is still derived: the builder
+                // takes it for its outgoing viewing keys, and it never pays or receives there.
+                let view = if data.network.sapling_allowed_at(1) {
+                    crate::viewkey::ViewingKeys::full(s.dfvk.clone(), o.fvk.clone())
+                } else {
+                    crate::viewkey::ViewingKeys::orchard_only(o.fvk.clone())
+                };
                 (Some(s), Some(o), view)
             }
         };
@@ -671,6 +684,7 @@ impl Wallet {
             lookahead: HashMap::new(),
             allow_unshielded_coinbase: false,
             force_shielded_only: false,
+            force_orchard_only: false,
             _lock: lock,
             previews: HashMap::new(),
         };
@@ -861,6 +875,68 @@ impl Wallet {
         self.force_shielded_only || self.data.network.shielded_only_at(self.chain_tip() + 1)
     }
 
+    /// Treat this Regtest node as Orchard only now (API v4.3), for a node run with
+    /// `orchard_only = true`, whose setting the wallet cannot see: Mainnet's rule, so a
+    /// Regtest wallet behaves as a Mainnet one. Session only. Refused on Mainnet and the
+    /// Testnet, which follow their own rule.
+    pub fn set_orchard_only(&mut self, on: bool) -> Result<()> {
+        if self.data.network != Network::Regtest {
+            return Err(WalletError::Internal(
+                "set_orchard_only is for Regtest; Mainnet and the Testnet follow their own rule"
+                    .into(),
+            ));
+        }
+        self.force_orchard_only = on;
+        Ok(())
+    }
+
+    /// Whether a payment built now may use Sapling (API v4.3): never on Mainnet, which is
+    /// Orchard only from height 1; always on the Testnet; on Regtest unless
+    /// `set_orchard_only(true)`. Where it may not, a Sapling address and a unified address
+    /// without an Orchard receiver are refused with `OrchardOnly`, shields and change go to
+    /// Orchard, Sapling notes are not spent, unified addresses carry only an Orchard receiver
+    /// and `sapling_address` is refused.
+    pub fn sapling_allowed(&self) -> bool {
+        !self.force_orchard_only && self.data.network.sapling_allowed_at(self.chain_tip() + 1)
+    }
+
+    /// The unified address prefix of this wallet's network, for messages.
+    fn unified_hint(&self) -> &'static str {
+        match self.data.network {
+            Network::Mainnet => "nu1…",
+            Network::Testnet => "nutest1…",
+            Network::Regtest => "nuregtest1…",
+        }
+    }
+
+    fn refuse_sapling_recipient(&self, to: &str) -> WalletError {
+        WalletError::OrchardOnly(format!(
+            "{to} has no Orchard receiver. Zecnero {} is Orchard only: no transaction can pay a Sapling address. Ask \
+             for a unified address ({}) instead.",
+            self.data.network,
+            self.unified_hint()
+        ))
+    }
+
+    /// Mined coinbase that is not mature yet (API v4.3): its total and the first block in
+    /// which some of it can be shielded (`COINBASE_MATURITY` blocks after it was mined).
+    /// `None` when nothing is immature. From the last sync, no node needed.
+    pub fn immature_coinbase(&self) -> Option<(Zatoshis, u32)> {
+        let target = self.data.transparent.height + 1;
+        let immature: Vec<&StoredUtxo> = self
+            .data
+            .transparent
+            .utxos
+            .iter()
+            .filter(|u| u.coinbase && target.saturating_sub(u.node.height) < COINBASE_MATURITY)
+            .collect();
+        let first = immature
+            .iter()
+            .map(|u| u.node.height + COINBASE_MATURITY)
+            .min()?;
+        Some((immature.iter().map(|u| u.node.satoshis).sum(), first))
+    }
+
     /// Whether a payment built now may use Orchard (API v4.0): from NU1 on every network
     /// (`Network::orchard_at` for the next block). Before NU1 the wallet builds no Orchard
     /// bundle: `preview_shield_to(Pool::Orchard)` shields to Sapling, a unified address is paid
@@ -886,6 +962,11 @@ impl Wallet {
     /// its Sapling receiver is, with the same memo, or the payment is refused when it has none.
     fn gate_orchard_recipient(&self, r: crate::shield::Recipient) -> Result<crate::shield::Recipient> {
         match r {
+            crate::shield::Recipient::Orchard { address, .. }
+                if !self.orchard_active() && !self.sapling_allowed() =>
+            {
+                Err(self.refuse_orchard_before_nu1(&address))
+            }
             crate::shield::Recipient::Orchard { address, memo_hex } if !self.orchard_active() => {
                 let ua = crate::orchard_pool::decode_unified(self.data.network, &address)?
                     .ok_or_else(|| WalletError::InvalidAddress(format!("{address} is not a unified address")))?;
@@ -922,13 +1003,24 @@ impl Wallet {
 
     fn refuse_transparent_recipient(&self, to: &str) -> WalletError {
         let (t, z) = match self.data.network {
-            Network::Mainnet => ("N1…", "ns1…"),
-            Network::Testnet => ("nm…", "ntestsapling1…"),
-            Network::Regtest => ("nm…", "nregtestsapling1…"),
+            Network::Mainnet => ("N1…", "a unified address (nu1…)"),
+            Network::Testnet => (
+                "nm…",
+                "a unified (nutest1…) or Sapling (ntestsapling1…) address",
+            ),
+            Network::Regtest => (
+                "nm…",
+                "a unified (nuregtest1…) or Sapling (nregtestsapling1…) address",
+            ),
+        };
+        let z = if self.sapling_allowed() {
+            z.to_string()
+        } else {
+            format!("a unified address ({})", self.unified_hint())
         };
         WalletError::ShieldedOnly(format!(
             "{to} is a transparent address. Zecnero payments are shielded: transparent addresses ({t}) only receive mined \
-             coins. Pay a Sapling address ({z}) instead. To spend mined coins, shield them first."
+             coins. Pay {z} instead. To spend mined coins, shield them first."
         ))
     }
 
@@ -1035,14 +1127,15 @@ impl Wallet {
     }
 
     /// The current receive addresses without any change: the transparent one `receive_address`
-    /// would return (or the newest if all are used) and the Sapling one. Never saves, never
-    /// touches the node. API v3.
+    /// would return (or the newest if all are used) and the Sapling one, or the unified one on
+    /// a network without Sapling (API v4.3). Never saves, never touches the node. API v3.
     pub fn current_addresses(&self) -> Result<(AddressInfo, AddressInfo)> {
         self.require_spend("a watch-only wallet has no transparent addresses")?;
         let used = self.used_addresses();
         let receive: Vec<&String> = self.order.iter().filter(|a| self.keys[*a].kind == AddressKind::Receive).collect();
         let t = receive.iter().find(|a| !used.contains(**a)).or(receive.last()).expect("at least one receive address");
-        Ok((self.info(t), self.sapling_address()?))
+        let shielded = if self.sapling_allowed() { self.sapling_address()? } else { self.unified_address()? };
+        Ok((self.info(t), shielded))
     }
 
     fn used_addresses(&self) -> HashSet<String> {
@@ -1307,6 +1400,15 @@ impl Wallet {
             .collect()
     }
 
+    /// Sapling notes a payment built now may spend: none where the network has no Sapling.
+    fn sapling_notes_now(&self) -> Vec<crate::sapling::NoteRec> {
+        if self.sapling_allowed() {
+            self.spendable_notes()
+        } else {
+            vec![]
+        }
+    }
+
     fn spendable_notes(&self) -> Vec<crate::sapling::NoteRec> {
         let locked = self.locked_nullifiers();
         let Some(st) = &self.data.sapling else { return vec![] };
@@ -1319,8 +1421,12 @@ impl Wallet {
     }
 
     /// The wallet's Sapling receive address (diversifier index 0 or the latest one handed
-    /// out by `new_sapling_address`). v2.1.
+    /// out by `new_sapling_address`). v2.1. Refused with `OrchardOnly` on a network without
+    /// Sapling (Mainnet): use `unified_address` (API v4.3).
     pub fn sapling_address(&self) -> Result<AddressInfo> {
+        if !self.sapling_allowed() {
+            return Err(self.no_sapling_address());
+        }
         let st = self
             .data
             .sapling
@@ -1332,21 +1438,61 @@ impl Wallet {
         Ok(self.sapling_info(j, &a))
     }
 
-    /// A fresh diversified Sapling address (all are scanned by the same key). v2.1.
+    /// A fresh diversified Sapling address (all are scanned by the same key). v2.1. Refused
+    /// with `OrchardOnly` on a network without Sapling: use `new_unified_address` (API v4.3).
     pub fn new_sapling_address(&mut self) -> Result<AddressInfo> {
-        let st = self.data.sapling.as_mut().ok_or_else(|| WalletError::Internal("no sapling state".into()))?;
-        // Strictly after the current address (the default one counts as current).
+        if !self.sapling_allowed() {
+            return Err(self.no_sapling_address());
+        }
+        let j = self.next_address_index()?;
+        let (j, a) = self.view.sapling_address_from(j)?;
+        Ok(self.sapling_info(j, &a))
+    }
+
+    fn no_sapling_address(&self) -> WalletError {
+        WalletError::OrchardOnly(format!(
+            "Zecnero {} is Orchard only and has no Sapling addresses: give payers the unified address ({}) instead",
+            self.data.network,
+            self.unified_hint()
+        ))
+    }
+
+    /// Whether this wallet's unified addresses carry a Sapling receiver: where the network
+    /// allows Sapling and the wallet has a Sapling key.
+    fn unified_has_sapling(&self) -> bool {
+        self.sapling_allowed() && self.view.sapling.is_some()
+    }
+
+    /// The first address index at or after `j` that can be handed out. With a Sapling
+    /// receiver it must be a valid Sapling diversifier index; without one (Orchard only)
+    /// every index is valid, so a watch-only copy that holds only the Orchard key counts the
+    /// same indices.
+    fn address_index_from(&self, j: u128) -> Result<u128> {
+        if self.unified_has_sapling() {
+            Ok(self.view.sapling_address_from(j)?.0)
+        } else {
+            Ok(j)
+        }
+    }
+
+    /// Moves to the next address index, strictly after the current one (the default one
+    /// counts as current), saves it, and returns it.
+    pub(crate) fn next_address_index(&mut self) -> Result<u128> {
+        let st = self
+            .data
+            .sapling
+            .as_ref()
+            .ok_or_else(|| WalletError::Internal("no sapling state".into()))?;
         let current = match st.current_diversifier {
             Some(j) => j,
-            None => self.view.sapling_address_from(0)?.0,
+            None => self.address_index_from(0)?,
         };
-        let (j, a) = self
-            .view
-            .sapling_address_from(current.max(st.next_diversifier.saturating_sub(1)) + 1)?;
+        let j = self.address_index_from(current.max(st.next_diversifier.saturating_sub(1)) + 1)?;
+        let st = self.data.sapling.as_mut().expect("checked above");
         st.next_diversifier = j + 1;
         st.current_diversifier = Some(j);
         self.save()?;
-        Ok(self.sapling_info(j, &a))
+        Ok(j)
     }
 
     fn sapling_info(&self, j: u128, a: &sapling::PaymentAddress) -> AddressInfo {
@@ -1361,61 +1507,52 @@ impl Wallet {
         }
     }
 
-    /// The wallet's unified address (ZIP-316): the Orchard and Sapling receivers at the
-    /// current diversifier index (the one `sapling_address` shows) and the transparent
-    /// receive address that `current_addresses` shows. Senders that support Orchard pay the
-    /// Orchard receiver. Never saves, never touches the node. API v4.
+    /// The wallet's unified address (ZIP-316) at the current address index (the one
+    /// `sapling_address` shows): its Orchard receiver, and its Sapling receiver where the
+    /// network has Sapling. Mainnet's carries the Orchard receiver only. No transparent
+    /// receiver (API v4.3): the transparent address is for mined coins, see `receive_address`.
+    /// Never saves, never touches the node. API v4.
     pub fn unified_address(&self) -> Result<AddressInfo> {
         let st = self.data.sapling.as_ref().ok_or_else(|| WalletError::Internal("no sapling state".into()))?;
-        if self.is_watch_only() {
-            // No transparent key: the Orchard and Sapling receivers only.
-            return self.shielded_unified_address(st.current_diversifier.unwrap_or(0));
-        }
-        let (j, sa) = self
-            .view
-            .sapling_address_from(st.current_diversifier.unwrap_or(0))?;
-        let (t, _) = self.current_addresses()?;
-        let h = match keys::parse_destination(self.data.network, &t.address)? {
-            keys::Destination::P2pkh(h) => h,
-            keys::Destination::P2sh(_) => return Err(WalletError::Internal("receive address is not P2PKH".into())),
-        };
-        let oa = self
-            .view
-            .orchard_address(j)
-            .ok_or_else(|| WalletError::Internal("diversifier index".into()))?;
-        Ok(AddressInfo {
-            address: crate::orchard_pool::encode_unified(self.data.network, &oa, Some(&sa), Some(h))?,
-            kind: AddressKind::Unified,
-            index: u32::try_from(j).ok(),
-            path: Some(format!("m_Orchard/32'/{c}'/0' + m_Sapling/32'/{c}'/0' d{j} + {}", t.path.unwrap_or_default(), c = self.data.network.coin_type())),
-            label: None,
-        })
+        self.shielded_unified_address(st.current_diversifier.unwrap_or(0))
     }
 
-    /// The unified address with only Orchard and Sapling receivers at the first valid Sapling
-    /// diversifier index >= `j` (API v4.2): what an exchange gives as a deposit address. No
-    /// transparent receiver: Zecnero payments are shielded.
+    /// The unified address at the first address index >= `j` that can be handed out (API
+    /// v4.2): an Orchard receiver, a Sapling one where the network has Sapling, never a
+    /// transparent one. What an exchange gives as a deposit address.
     pub fn shielded_unified_address(&self, j: u128) -> Result<AddressInfo> {
-        let (j, sa) = self.view.sapling_address_from(j)?;
+        let j = self.address_index_from(j)?;
         let oa = self.view.orchard_address(j).ok_or_else(|| {
             WalletError::WatchOnly("this watch-only wallet has no Orchard key, so no unified address; use a Sapling address".into())
         })?;
+        let c = self.data.network.coin_type();
+        let (sa, path) = if self.unified_has_sapling() {
+            let (_, sa) = self.view.sapling_address_from(j)?;
+            (
+                Some(sa),
+                format!("m_Orchard/32'/{c}'/0' + m_Sapling/32'/{c}'/0' d{j}"),
+            )
+        } else {
+            (None, format!("m_Orchard/32'/{c}'/0' d{j}"))
+        };
         Ok(AddressInfo {
-            address: crate::orchard_pool::encode_unified(self.data.network, &oa, Some(&sa), None)?,
+            address: crate::orchard_pool::encode_unified(
+                self.data.network,
+                &oa,
+                sa.as_ref(),
+                None,
+            )?,
             kind: AddressKind::Unified,
             index: u32::try_from(j).ok(),
-            path: Some(format!(
-                "m_Orchard/32'/{c}'/0' + m_Sapling/32'/{c}'/0' d{j}",
-                c = self.data.network.coin_type()
-            )),
+            path: Some(path),
             label: None,
         })
     }
 
-    /// A unified address with fresh shielded receivers: moves to the next diversifier index
-    /// (as `new_sapling_address`) and returns the unified address there. API v4.
+    /// A unified address with fresh shielded receivers: moves to the next address index and
+    /// returns the unified address there. API v4.
     pub fn new_unified_address(&mut self) -> Result<AddressInfo> {
-        self.new_sapling_address()?;
+        self.next_address_index()?;
         self.unified_address()
     }
 
@@ -1754,7 +1891,11 @@ impl Wallet {
         if !self.keys.contains_key(from.trim()) {
             return Err(WalletError::InvalidAddress(format!("{from} is not an address of this wallet")));
         }
-        self.shield_impl(Some(from.trim().to_string()), crate::shield::Pool::Sapling)
+        self.shield_impl(
+            Some(from.trim().to_string()),
+            crate::shield::Pool::Orchard,
+            tx::MAX_INPUTS,
+        )
     }
 
     pub fn preview_sweep(&mut self, to: &str) -> Result<SendPreview> {
@@ -1841,7 +1982,7 @@ impl Wallet {
         self.sync_if_auto()?;
         self.check_send_gate()?;
         let recipient = self.gate_orchard_recipient(recipient)?;
-        let notes = self.spendable_notes();
+        let notes = self.sapling_notes_now();
         let onotes = self.orchard_notes_now();
         let plan = self.select_shielded(&[], &notes, &onotes, Some(recipient), amount)?;
         self.make_shielded_preview(to, plan, "shielded", false)
@@ -1873,7 +2014,7 @@ impl Wallet {
             .into_iter()
             .map(|p| Ok(crate::shield::PlannedPayment { recipient: self.gate_orchard_recipient(p.recipient)?, amount: p.amount }))
             .collect::<Result<Vec<_>>>()?;
-        let notes = self.spendable_notes();
+        let notes = self.sapling_notes_now();
         let onotes = self.orchard_notes_now();
         let plan = self.select_shielded_payments(&[], &notes, &onotes, planned)?;
         let mut preview = self.make_shielded_preview(&payments[0].to, plan, "shielded", false)?;
@@ -1889,16 +2030,18 @@ impl Wallet {
     }
 
     /// Shield mature coinbase (and any other spendable transparent coins) into the
-    /// wallet's own Sapling address. This is how mined coins become spendable under the
-    /// Mainnet rule. v2.1.
+    /// wallet's own Orchard address (Sapling before NU1). This is how mined coins become
+    /// spendable under the Mainnet rule. v2.1; Orchard by default since API v4.3. Immature
+    /// coinbase stays where it is: see `immature_coinbase`.
     pub fn preview_shield(&mut self) -> Result<SendPreview> {
-        self.shield_impl(None, crate::shield::Pool::Sapling)
+        self.shield_impl(None, crate::shield::Pool::Orchard, tx::MAX_INPUTS)
     }
 
     /// As `preview_shield`, into the wallet's own address in `pool` (Orchard: the internal
-    /// Orchard address of this wallet's account). API v4.
+    /// Orchard address of this wallet's account). API v4. `Pool::Sapling` is refused with
+    /// `OrchardOnly` where the network has no Sapling.
     pub fn preview_shield_to(&mut self, pool: crate::shield::Pool) -> Result<SendPreview> {
-        self.shield_impl(None, pool)
+        self.shield_impl(None, pool, tx::MAX_INPUTS)
     }
 
     /// As `preview_shield_from`, into `pool`. API v4.
@@ -1906,15 +2049,30 @@ impl Wallet {
         if !self.keys.contains_key(from.trim()) {
             return Err(WalletError::InvalidAddress(format!("{from} is not an address of this wallet")));
         }
-        self.shield_impl(Some(from.trim().to_string()), pool)
+        self.shield_impl(Some(from.trim().to_string()), pool, tx::MAX_INPUTS)
     }
 
-    fn shield_impl(&mut self, from: Option<String>, pool: crate::shield::Pool) -> Result<SendPreview> {
+    pub(crate) fn shield_impl(
+        &mut self,
+        from: Option<String>,
+        pool: crate::shield::Pool,
+        max_inputs: usize,
+    ) -> Result<SendPreview> {
         self.require_spend("shielding needs a spending key")?;
+        if pool == crate::shield::Pool::Sapling && !self.sapling_allowed() {
+            return Err(WalletError::OrchardOnly(format!(
+                "Zecnero {} is Orchard only: mined coins are shielded into Orchard (shield without --pool)",
+                self.data.network
+            )));
+        }
         self.sync_if_auto()?;
         self.check_send_gate()?;
-        // Before NU1 a shield to Orchard goes to Sapling (the preview's `own_pool` says which).
+        // Before NU1 a shield to Orchard goes to Sapling (the preview's `own_pool` says which),
+        // except where there is no Sapling to go to.
         let pool = if pool == crate::shield::Pool::Orchard && !self.orchard_active() { crate::shield::Pool::Sapling } else { pool };
+        if pool == crate::shield::Pool::Sapling && !self.sapling_allowed() {
+            return Err(self.refuse_orchard_before_nu1("shielding"));
+        }
         let locked = self.locked();
         let target = self.chain_tip() + 1;
         let mut coins: Vec<Coin> = self
@@ -1934,7 +2092,7 @@ impl Wallet {
             })
             .collect();
         coins.sort_by(|a, b| b.value.cmp(&a.value).then(a.outpoint_key().cmp(&b.outpoint_key())));
-        coins.truncate(tx::MAX_INPUTS);
+        coins.truncate(max_inputs.clamp(1, tx::MAX_INPUTS));
         if coins.is_empty() {
             return Err(WalletError::InsufficientFunds { needed: 1, spendable: 0 });
         }
@@ -1998,13 +2156,19 @@ impl Wallet {
             Ok(hex::encode(memo_bytes.as_array()))
         };
         if crate::sapling::decode_address(self.data.network, to).is_some() {
+            if !self.sapling_allowed() {
+                return Err(self.refuse_sapling_recipient(to));
+            }
             return Ok(crate::shield::Recipient::Sapling { address: to.to_string(), memo_hex: memo_hex()? });
         }
         // A unified address (ZIP-316): pay its Orchard receiver, else its Sapling receiver,
-        // else its transparent one.
+        // else its transparent one. Without Sapling, only its Orchard receiver.
         if let Some(r) = crate::orchard_pool::decode_unified(self.data.network, to)? {
             if r.orchard.is_some() {
                 return Ok(crate::shield::Recipient::Orchard { address: to.to_string(), memo_hex: memo_hex()? });
+            }
+            if !self.sapling_allowed() {
+                return Err(self.refuse_sapling_recipient(to));
             }
             if let Some(sa) = r.sapling {
                 return Ok(crate::shield::Recipient::Sapling {
@@ -2117,8 +2281,12 @@ impl Wallet {
         let net = self.data.network;
         loop {
             // Change goes where the spent shielded value came from: Orchard if any Orchard
-            // note is spent, or if no Sapling note is spent and Orchard is paid.
-            plan.own_pool = if !plan.orchard_notes.is_empty() || (plan.notes.is_empty() && pays_orchard) {
+            // note is spent, or if no Sapling note is spent and Orchard is paid. Always
+            // Orchard where the network has no Sapling.
+            plan.own_pool = if !self.sapling_allowed()
+                || !plan.orchard_notes.is_empty()
+                || (plan.notes.is_empty() && pays_orchard)
+            {
                 Pool::Orchard
             } else {
                 Pool::Sapling
@@ -2373,6 +2541,13 @@ impl Wallet {
                 if plan_uses_orchard(&plan) && !self.data.network.orchard_at(target) {
                     return Err(self.refuse_orchard_before_nu1("this payment"));
                 }
+                let sapling_allowed = self.sapling_allowed();
+                if plan_uses_sapling(&plan) && !sapling_allowed {
+                    return Err(WalletError::OrchardOnly(format!(
+                        "this payment spends or creates a Sapling note, and Zecnero {} is Orchard only; preview it again",
+                        self.data.network
+                    )));
+                }
                 let expiry = self.expiry_for(target, plan_has_t_out(&plan))?;
                 let state = self.data.sapling.as_ref().expect("set");
                 let anchor = state.anchor()?;
@@ -2386,6 +2561,7 @@ impl Wallet {
                     self.data.network,
                     target,
                     expiry,
+                    sapling_allowed,
                     &plan,
                     &notes,
                     anchor,
@@ -2494,6 +2670,12 @@ pub fn node_status(rpc_cfg: &RpcConfig, network: Network) -> NodeStatus {
 fn plan_uses_orchard(plan: &crate::shield::ShieldedPlan) -> bool {
     let s = plan.shape();
     s.orchard_spends > 0 || s.orchard_outputs > 0
+}
+
+/// Whether a shielded plan spends or creates a Sapling note.
+fn plan_uses_sapling(plan: &crate::shield::ShieldedPlan) -> bool {
+    let s = plan.shape();
+    s.sapling_spends > 0 || s.sapling_outputs > 0
 }
 
 /// Whether a shielded plan pays a transparent recipient.
@@ -2609,7 +2791,11 @@ mod tests {
         let a = &w.addresses()[0];
         assert!(a.address.starts_with("N1"), "{}", a.address);
         assert_eq!(a.path.as_deref(), Some("m/44'/8733'/0'/0/0"));
-        assert!(w.sapling_address().unwrap().address.starts_with("ns1"));
+        assert!(matches!(
+            w.sapling_address(),
+            Err(WalletError::OrchardOnly(_))
+        ));
+        assert!(w.unified_address().unwrap().address.starts_with("nu1"));
         assert!(w.set_allow_unshielded_coinbase(true).is_err());
         assert!(!w.transparent_coinbase_spendable());
         assert_eq!("mainnet".parse::<Network>().unwrap(), Network::Mainnet);
@@ -2642,7 +2828,8 @@ mod tests {
             assert!(refused(w.preview_sweep_from(&own, t)), "{net}");
             assert!(refused(w.preview_send_many_shielded(&[Payment { to: t.into(), amount: 100_000_000, memo: None }])), "{net}");
             let e = w.preview_send(t, 100_000_000).unwrap_err().to_string();
-            assert!(e.contains("Sapling address") && e.contains("shield"), "{e}");
+            assert!(e.contains("unified") && e.contains("shield"), "{e}");
+            assert_eq!(e.contains("Sapling"), net == Network::Testnet, "{e}");
             // Turning the session switch off cannot relax the network's rule.
             w.set_shielded_only(false).unwrap();
             assert!(w.shielded_only(), "{net}");
@@ -2662,6 +2849,216 @@ mod tests {
         assert!(refused(r.preview_send(t, 100_000_000)));
         r.set_shielded_only(false).unwrap();
         assert!(!r.shielded_only());
+    }
+
+    fn sapling_address_of(net: Network) -> String {
+        let s = crate::sapling::SaplingKeys::from_seed(net, &[5u8; 64]);
+        crate::sapling::encode_address(net, &s.address_from(0).unwrap().1)
+    }
+
+    /// A unified address with only a Sapling receiver.
+    fn sapling_only_unified(net: Network) -> String {
+        use zcash_address::unified::{self, Encoding};
+        use zcash_protocol::consensus::Parameters;
+        let s = crate::sapling::SaplingKeys::from_seed(net, &[5u8; 64]);
+        let items = vec![unified::Receiver::Sapling(
+            s.address_from(0).unwrap().1.to_bytes(),
+        )];
+        unified::Address::try_from_items(items)
+            .unwrap()
+            .encode(&net.params().network_type())
+    }
+
+    fn receivers(w: &Wallet, ua: &str) -> (bool, bool, bool) {
+        let r = crate::orchard_pool::decode_unified(w.network(), ua)
+            .unwrap()
+            .unwrap();
+        (
+            r.orchard.is_some(),
+            r.sapling.is_some(),
+            r.p2pkh.is_some() || r.p2sh.is_some(),
+        )
+    }
+
+    #[test]
+    fn mainnet_is_orchard_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = Network::Mainnet;
+        let (mut w, _) =
+            Wallet::create(&dir.path().join("m.wallet"), "pw", net, offline(net)).unwrap();
+        assert!(!w.sapling_allowed());
+        let orchard_only = |r: &Result<SendPreview>| matches!(r, Err(WalletError::OrchardOnly(_)));
+
+        // Addresses: the unified address has the Orchard receiver only; no Sapling address.
+        let ua = w.unified_address().unwrap();
+        assert!(ua.address.starts_with("nu1"), "{}", ua.address);
+        assert_eq!(receivers(&w, &ua.address), (true, false, false));
+        assert_eq!(ua.path.as_deref(), Some("m_Orchard/32'/8733'/0' d0"));
+        assert!(matches!(
+            w.sapling_address(),
+            Err(WalletError::OrchardOnly(_))
+        ));
+        assert!(matches!(
+            w.new_sapling_address(),
+            Err(WalletError::OrchardOnly(_))
+        ));
+        assert_eq!(w.current_addresses().unwrap().1.address, ua.address);
+        // Every Orchard index can be handed out: no Sapling diversifier to skip to.
+        let next = w.new_unified_address().unwrap();
+        assert_eq!(
+            (next.index, receivers(&w, &next.address)),
+            (Some(1), (true, false, false))
+        );
+        assert_eq!(w.new_unified_address().unwrap().index, Some(2));
+
+        // Recipients: a Sapling address and a unified address without Orchard are refused.
+        let z = sapling_address_of(net);
+        assert!(z.starts_with("ns1"), "{z}");
+        let zu = sapling_only_unified(net);
+        for to in [&z, &zu] {
+            assert!(orchard_only(&w.preview_send(to, 100_000_000)), "{to}");
+            assert!(
+                orchard_only(&w.preview_send_shielded(to, 100_000_000, None)),
+                "{to}"
+            );
+            assert!(orchard_only(&w.preview_sweep(to)), "{to}");
+            assert!(
+                orchard_only(&w.preview_send_many_shielded(&[Payment {
+                    to: to.clone(),
+                    amount: 100_000_000,
+                    memo: None
+                }])),
+                "{to}"
+            );
+        }
+        let e = w.preview_send(&z, 100_000_000).unwrap_err().to_string();
+        assert!(e.contains("Orchard only") && e.contains("nu1"), "{e}");
+        // Shields go to Orchard: a Sapling shield is refused before any node is asked.
+        assert!(orchard_only(
+            &w.preview_shield_to(crate::shield::Pool::Sapling)
+        ));
+
+        // Viewing keys: the Orchard item only, no Sapling forms.
+        let e = w.export_viewing_keys("pw").unwrap();
+        assert!(e.sapling_extfvk.is_none() && e.sapling_uivk.is_none() && e.sapling_ivk.is_none());
+        let k = crate::viewkey::decode(net, e.ufvk.as_deref().unwrap()).unwrap();
+        assert!(k.keys.sapling.is_none() && k.keys.orchard.is_some());
+        let k = crate::viewkey::decode(net, &e.uivk).unwrap();
+        assert!(k.keys.sapling.is_none() && k.keys.orchard.is_some());
+
+        // Exchange: unified deposit addresses only; Sapling withdrawals refused.
+        assert!(matches!(
+            w.new_deposit_address(crate::exchange::DepositAddressKind::Sapling, None),
+            Err(WalletError::OrchardOnly(_))
+        ));
+        let d = w
+            .new_deposit_address(crate::exchange::DepositAddressKind::Unified, None)
+            .unwrap();
+        assert_eq!(receivers(&w, &d.address), (true, false, false));
+        for to in [&z, &zu] {
+            let c = w.validate_address(to);
+            assert!(c.valid && !c.can_withdraw_to, "{to}: {c:?}");
+        }
+        let c = w.validate_address(&d.address);
+        assert!(
+            c.can_withdraw_to && c.pays_pool.as_deref() == Some("orchard"),
+            "{c:?}"
+        );
+        // The Regtest switch is not for Mainnet.
+        assert!(w.set_orchard_only(true).is_err());
+    }
+
+    #[test]
+    fn testnet_keeps_sapling_and_regtest_switches_to_orchard_only() {
+        let dir = tempfile::tempdir().unwrap();
+        // Testnet: Sapling stays; the unified address has Orchard and Sapling, no transparent.
+        let net = Network::Testnet;
+        let (mut t, _) =
+            Wallet::create(&dir.path().join("t.wallet"), "pw", net, offline(net)).unwrap();
+        assert!(t.sapling_allowed());
+        assert_eq!(
+            receivers(&t, &t.unified_address().unwrap().address),
+            (true, true, false)
+        );
+        assert!(t
+            .sapling_address()
+            .unwrap()
+            .address
+            .starts_with("ntestsapling1"));
+        assert!(t.validate_address(&sapling_address_of(net)).can_withdraw_to);
+        assert!(
+            t.set_orchard_only(true).is_err(),
+            "the switch is Regtest only"
+        );
+        assert!(t
+            .export_viewing_keys("pw")
+            .unwrap()
+            .sapling_extfvk
+            .is_some());
+
+        // Regtest: as the Testnet until the switch is on, then as Mainnet.
+        let net = Network::Regtest;
+        let (mut r, _) =
+            Wallet::create(&dir.path().join("r.wallet"), "pw", net, offline(net)).unwrap();
+        let z = sapling_address_of(net);
+        assert!(r.sapling_allowed());
+        assert_eq!(
+            receivers(&r, &r.unified_address().unwrap().address),
+            (true, true, false)
+        );
+        r.set_orchard_only(true).unwrap();
+        assert!(!r.sapling_allowed());
+        assert_eq!(
+            receivers(&r, &r.unified_address().unwrap().address),
+            (true, false, false)
+        );
+        assert!(matches!(
+            r.sapling_address(),
+            Err(WalletError::OrchardOnly(_))
+        ));
+        assert!(matches!(
+            r.preview_send(&z, 100_000_000),
+            Err(WalletError::OrchardOnly(_))
+        ));
+        assert!(matches!(
+            r.preview_shield_to(crate::shield::Pool::Sapling),
+            Err(WalletError::OrchardOnly(_))
+        ));
+        assert!(!r.validate_address(&z).can_withdraw_to);
+        r.set_orchard_only(false).unwrap();
+        assert!(r.sapling_allowed() && r.sapling_address().is_ok());
+    }
+
+    #[test]
+    fn immature_coinbase_says_when_it_can_be_shielded() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = Network::Regtest;
+        let (mut w, _) =
+            Wallet::create(&dir.path().join("c.wallet"), "pw", net, offline(net)).unwrap();
+        assert_eq!(w.immature_coinbase(), None);
+        let address = w.addresses()[0].address.clone();
+        let utxo = |height: u32, satoshis: u64, coinbase: bool| StoredUtxo {
+            node: NodeUtxo {
+                address: address.clone(),
+                txid: format!("{height:064x}"),
+                output_index: 0,
+                script: String::new(),
+                satoshis,
+                height,
+            },
+            coinbase,
+        };
+        // Tip 200: coinbase from 101 on is immature (the next block is 201); 150 matures at 250.
+        w.data.transparent.height = 200;
+        w.data.transparent.utxos = vec![
+            utxo(100, 1, true),
+            utxo(150, 20, true),
+            utxo(180, 300, true),
+            utxo(190, 4000, false),
+        ];
+        assert_eq!(w.immature_coinbase(), Some((320, 250)));
+        w.data.transparent.height = 280;
+        assert_eq!(w.immature_coinbase(), None);
     }
 
     #[test]

@@ -205,11 +205,15 @@ pub fn orchard_receiver(network: Network, address: &str) -> Result<orchard::Addr
 }
 
 /// Builds, proves, signs and verifies a transaction that touches a shielded pool.
+/// `sapling_allowed` is false where the network has no Sapling (Mainnet, Orchard only, or a
+/// Regtest node with `orchard_only`): a plan with a Sapling spend or output is refused, and
+/// so is a built transaction that carries a Sapling bundle.
 #[allow(clippy::too_many_arguments)]
 pub fn build(
     network: Network,
     target: u32,
     expiry: u32,
+    sapling_allowed: bool,
     plan: &ShieldedPlan,
     notes: &[NoteRec],
     anchor: sapling::Anchor,
@@ -235,6 +239,11 @@ pub fn build(
     let shape = plan.shape();
     if (shape.orchard_spends > 0 || shape.orchard_outputs > 0) && !network.orchard_at(target) {
         return Err(WalletError::Refused("no Orchard before the network upgrade NU1".into()));
+    }
+    if (shape.sapling_spends > 0 || shape.sapling_outputs > 0) && !sapling_allowed {
+        return Err(WalletError::OrchardOnly(
+            "this network has no Sapling: the payment would spend or create a Sapling note".into(),
+        ));
     }
     let mut b = builder(network, target, anchor, orchard_anchor).with_expiry_height(BlockHeight::from_u32(expiry));
     let mut signing = TransparentSigningSet::new();
@@ -344,7 +353,7 @@ pub fn build(
     if u32::from(tx.expiry_height()) != expiry {
         return Err(WalletError::Internal("expiry height differs from the plan".into()));
     }
-    verify(network, target, &raw, plan, keys, okeys)?;
+    verify(network, target, sapling_allowed, &raw, plan, keys, okeys)?;
     Ok(Built { txid: tx.txid().to_string(), raw, expiry_height: u32::from(tx.expiry_height()) })
 }
 
@@ -352,9 +361,22 @@ pub fn build(
 /// script and value; Sapling and Orchard outputs by decrypting every one with the wallet's
 /// outgoing viewing keys (each output at most once, no deduplication); the spent notes by
 /// nullifier; and the fee from the value balances.
-fn verify(network: Network, target: u32, raw: &[u8], plan: &ShieldedPlan, keys: &SaplingKeys, okeys: &OrchardKeys) -> Result<()> {
-
+fn verify(
+    network: Network,
+    target: u32,
+    sapling_allowed: bool,
+    raw: &[u8],
+    plan: &ShieldedPlan,
+    keys: &SaplingKeys,
+    okeys: &OrchardKeys,
+) -> Result<()> {
     let tx = Transaction::read(raw, BranchId::Nu6).map_err(|e| WalletError::Internal(format!("reparse: {e}")))?;
+    // Orchard only: no Sapling bundle at all, not even a padded one.
+    if !sapling_allowed && tx.sapling_bundle().is_some() {
+        return Err(WalletError::OrchardOnly(
+            "the built transaction has a Sapling bundle on a network without Sapling".into(),
+        ));
+    }
     // The branch of the target block; the expiry cap keeps it valid until the tx expires.
     let want = crate::params::branch_id_for(network, target);
     if tx.consensus_branch_id() != want || crate::params::branch_id_for(network, u32::from(tx.expiry_height())) != want || tx.version() != TxVersion::V5 {

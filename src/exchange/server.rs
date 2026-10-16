@@ -17,6 +17,7 @@
 //! `list_deposit_addresses {offset?, limit?}`, `list_deposits {cursor?, minconf?, limit?}`,
 //! `pending_deposits {minconf?}`, `received_by_address {address, minconf?}`,
 //! `balance {minconf?}`, `send {request_id, payments: [{address, amount, memo?}]}`,
+//! `shield {request_id, max_inputs?}` (API v4.3),
 //! `tx_status {txid}` / `confirmations {txid}`, `validate_address {address}`, `rescan {}`,
 //! `final_confirmations`. Amounts are zatoshis (integers). Viewing keys are deliberately not
 //! exported over the server: use the CLI's `viewing-key`.
@@ -462,6 +463,18 @@ fn call(shared: &Shared, method: &str, p: &Value) -> std::result::Result<Value, 
             }
             let mut w = lock(&shared.wallet);
             let r = w.exchange_send(rid, &payments)?;
+            let mut v = to_value(&r)?;
+            if let Some(o) = v.as_object_mut() {
+                o.remove("raw_hex");
+            }
+            v["status"] = to_value(&w.tx_status(&r.txid))?;
+            Ok(v)
+        }
+        "shield" => {
+            let rid = req_str(p, "request_id")?;
+            let max_inputs = opt_u32(p, "max_inputs")?.map(|n| n as usize);
+            let mut w = lock(&shared.wallet);
+            let r = w.exchange_shield(rid, max_inputs)?;
             let mut v = to_value(&r)?;
             if let Some(o) = v.as_object_mut() {
                 o.remove("raw_hex");
