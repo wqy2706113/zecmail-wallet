@@ -31,14 +31,9 @@ const ELSEWHERE: &str = "nmFjRjhupgdgVhG9GW8USBQyWhoJ84tLMND";
 const NU1_FROM_1: &str =
     "[network.testnet_parameters.activation_heights]\nNU6 = 1\n\"NU6.2\" = 1\n";
 
-/// NU1 from block 1, as on Mainnet; with `ZWALLET_EXCHANGE_NU2_FROM_1` set (a node with NU2),
-/// NU2 from block 1 too, as Mainnet will have it.
+/// NU1 from block 1, as on Mainnet.
 fn activation() -> String {
-    let mut s = NU1_FROM_1.to_string();
-    if std::env::var_os("ZWALLET_EXCHANGE_NU2_FROM_1").is_some() {
-        s.push_str("\"NU6.3\" = 1\n");
-    }
-    s
+    NU1_FROM_1.to_string()
 }
 
 fn cli(
