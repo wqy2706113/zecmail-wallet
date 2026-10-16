@@ -39,15 +39,15 @@ impl Drop for ImportedKey {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-struct PendingTx {
-    txid: String,
+pub(crate) struct PendingTx {
+    pub(crate) txid: String,
     inputs: Vec<String>,
     to: String,
     amount: u64,
     fee: u64,
     change: u64,
     change_address: Option<String>,
-    expiry_height: u32,
+    pub(crate) expiry_height: u32,
     created: u64,
     /// Sapling notes this transaction spends (nullifiers), locked until it settles.
     #[serde(default)]
@@ -60,11 +60,30 @@ struct PendingTx {
     orchard_change: u64,
 }
 
+/// A watch-only wallet's key (API v4.2): the viewing key as imported. Such a file has no
+/// `seed_phrase`, so a wallet before v4.2 refuses to open it ("missing field") instead of
+/// misreading it.
 #[derive(Serialize, Deserialize)]
-struct WalletData {
+pub(crate) struct WatchOnlyData {
+    pub(crate) viewing_key: String,
+    /// "ufvk", "uivk" or "sapling-extfvk".
+    pub(crate) encoding: String,
+    pub(crate) imported: u64,
+}
+
+impl Drop for WatchOnlyData {
+    fn drop(&mut self) {
+        self.viewing_key.zeroize();
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct WalletData {
+    /// Empty (and left out of the file) for a watch-only wallet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     seed_phrase: String,
-    network: Network,
-    rpc: RpcConfig,
+    pub(crate) network: Network,
+    pub(crate) rpc: RpcConfig,
     next_external: u32,
     next_internal: u32,
     #[serde(default)]
@@ -72,15 +91,24 @@ struct WalletData {
     #[serde(default)]
     labels: BTreeMap<String, String>,
     #[serde(default)]
-    pending: Vec<PendingTx>,
+    pub(crate) pending: Vec<PendingTx>,
     #[serde(default)]
     coinbase_cache: BTreeMap<String, bool>,
     /// Sapling scan state (absent in v1 files: created on open with birthday 1).
     #[serde(default)]
-    sapling: Option<crate::sapling::SaplingState>,
+    pub(crate) sapling: Option<crate::sapling::SaplingState>,
     /// Transparent state from the last sync (absent in files before API v3).
     #[serde(default)]
     transparent: TransparentState,
+    /// Watch-only wallets (API v4.2): the imported viewing key, instead of a seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) watch_only: Option<WatchOnlyData>,
+    /// Exchange tooling (API v4.2): the deposit address book and withdrawal records.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::exchange::ExchangeData::is_empty"
+    )]
+    pub(crate) exchange: crate::exchange::ExchangeData,
 
     // v1.x files also carry `regtest_coinbase_spendable`; serde ignores it. The
     // unshielded-coinbase exception is now per session (`set_allow_unshielded_coinbase`).
@@ -337,10 +365,13 @@ struct PreviewState {
 pub struct Wallet {
     path: PathBuf,
     passphrase: Zeroizing<String>,
-    data: WalletData,
+    pub(crate) data: WalletData,
     keys: HashMap<String, KeyEntry>,
-    sapling_keys: crate::sapling::SaplingKeys,
-    orchard_keys: crate::orchard_pool::OrchardKeys,
+    /// Spending keys: `None` in a watch-only wallet (API v4.2).
+    sapling_keys: Option<crate::sapling::SaplingKeys>,
+    orchard_keys: Option<crate::orchard_pool::OrchardKeys>,
+    /// Viewing keys: derived from the seed, or the imported key of a watch-only wallet.
+    pub(crate) view: crate::viewkey::ViewingKeys,
     progress: std::sync::Arc<crate::sapling::ScanProgress>,
     order: Vec<String>,
     /// What the node said in the last successful sync round.
@@ -463,6 +494,8 @@ impl Wallet {
             coinbase_cache: BTreeMap::new(),
             sapling: None,
             transparent: TransparentState::default(),
+            watch_only: None,
+            exchange: Default::default(),
         };
         // New wallet: nothing can have been paid to it before the current tip, so scanning
         // starts there. Restore: the given birthday, or 1 (full scan).
@@ -475,6 +508,90 @@ impl Wallet {
         let w = Wallet::from_data(path, passphrase, data, lock)?;
         w.save()?;
         Ok(w)
+    }
+
+    /// Creates a watch-only wallet from a viewing key (API v4.2): a unified full viewing key
+    /// (`nuview…`), a unified incoming viewing key (`nuivk…`) or a Sapling extended full
+    /// viewing key (`nxview…`) of this network. The shielded scan starts at `birthday` (the
+    /// height of the account's first transaction or earlier; 1 scans everything). No spending
+    /// key is ever stored: every send, shield and sign is refused with `WatchOnly`. The file is
+    /// encrypted with `passphrase` like any wallet file (format 2). No network I/O; the caller
+    /// syncs.
+    pub fn import_viewing_key(
+        path: &Path,
+        passphrase: &str,
+        network: Network,
+        rpc: RpcConfig,
+        key: &str,
+        birthday: u32,
+    ) -> Result<Wallet> {
+        check_linked_constants()?;
+        rpc.validate()?;
+        let decoded = crate::viewkey::decode(network, key)?;
+        if passphrase.is_empty() {
+            return Err(WalletError::Internal("passphrase must not be empty".into()));
+        }
+        if path.exists() {
+            return Err(WalletError::FileExists(path.to_path_buf()));
+        }
+        let lock = storage::lock_wallet(path)?;
+        if path.exists() {
+            return Err(WalletError::FileExists(path.to_path_buf()));
+        }
+        let data = WalletData {
+            seed_phrase: String::new(),
+            network,
+            rpc,
+            next_external: 0,
+            next_internal: 0,
+            imported: vec![],
+            labels: BTreeMap::new(),
+            pending: vec![],
+            coinbase_cache: BTreeMap::new(),
+            sapling: Some(crate::sapling::SaplingState::new(birthday.max(1))),
+            transparent: TransparentState::default(),
+            watch_only: Some(WatchOnlyData {
+                viewing_key: key.trim().to_string(),
+                encoding: decoded.encoding.to_string(),
+                imported: now(),
+            }),
+            exchange: Default::default(),
+        };
+        let w = Wallet::from_data(path, passphrase, data, lock)?;
+        w.save()?;
+        Ok(w)
+    }
+
+    /// This wallet's viewing keys (API v4.2), after checking `passphrase` again as
+    /// `reveal_seed` does. A seeded wallet exports its unified full and incoming viewing
+    /// keys, its Sapling extended full viewing key and its Sapling-only incoming viewing key;
+    /// a watch-only wallet exports what its imported key allows (an incoming one: no full
+    /// keys). See `viewkey` for what each reveals.
+    pub fn export_viewing_keys(
+        &self,
+        passphrase: &str,
+    ) -> Result<crate::viewkey::ViewingKeyExport> {
+        if !subtle_eq::ct_eq(passphrase.as_bytes(), self.passphrase.as_bytes()) {
+            return Err(WalletError::WrongPassphrase);
+        }
+        let net = self.data.network;
+        #[allow(deprecated)]
+        let sapling_extfvk = match (&self.sapling_keys, &self.data.watch_only) {
+            (Some(k), _) => Some(crate::viewkey::encode_sapling_extfvk(
+                net,
+                &k.xsk.to_extended_full_viewing_key(),
+            )),
+            (None, Some(w)) if w.encoding == "sapling-extfvk" => Some(w.viewing_key.clone()),
+            _ => None,
+        };
+        Ok(crate::viewkey::ViewingKeyExport {
+            network: net,
+            ufvk: self.view.encode_ufvk(net),
+            uivk: self.view.encode_uivk(net)?,
+            sapling_extfvk,
+            sapling_uivk: self.view.encode_sapling_uivk(net),
+            sapling_ivk: self.view.encode_sapling_ivk(net),
+        })
     }
 
     pub fn open(path: &Path, passphrase: &str) -> Result<Wallet> {
@@ -523,10 +640,20 @@ impl Wallet {
         if data.sapling.is_none() {
             data.sapling = Some(crate::sapling::SaplingState::new(1));
         }
-        let seed = SeedPhrase::parse(&data.seed_phrase)?.to_seed();
-        let sapling_keys = crate::sapling::SaplingKeys::from_seed(data.network, &seed[..]);
-        let orchard_keys = crate::orchard_pool::OrchardKeys::from_seed(data.network, &seed[..])?;
-        drop(seed);
+        let (sapling_keys, orchard_keys, view) = match &data.watch_only {
+            Some(w) => {
+                let d = crate::viewkey::decode(data.network, &w.viewing_key)
+                    .map_err(|e| WalletError::CorruptWalletFile(format!("watch-only key: {e}")))?;
+                (None, None, d.keys)
+            }
+            None => {
+                let seed = SeedPhrase::parse(&data.seed_phrase)?.to_seed();
+                let s = crate::sapling::SaplingKeys::from_seed(data.network, &seed[..]);
+                let o = crate::orchard_pool::OrchardKeys::from_seed(data.network, &seed[..])?;
+                let view = crate::viewkey::ViewingKeys::full(s.dfvk.clone(), o.fvk.clone());
+                (Some(s), Some(o), view)
+            }
+        };
         let mut w = Wallet {
             path: path.to_path_buf(),
             passphrase: Zeroizing::new(passphrase.to_string()),
@@ -534,6 +661,7 @@ impl Wallet {
             keys: HashMap::new(),
             sapling_keys,
             orchard_keys,
+            view,
             progress: Default::default(),
             order: vec![],
             node: None,
@@ -551,12 +679,40 @@ impl Wallet {
     }
 
     fn seed(&self) -> Result<Zeroizing<[u8; 64]>> {
+        self.require_spend("this needs the seed")?;
         Ok(SeedPhrase::parse(&self.data.seed_phrase)?.to_seed())
+    }
+
+    /// Whether this is a watch-only wallet (API v4.2): it has viewing keys and no seed, so it
+    /// scans, shows notes, balances and history, and refuses every send, shield and sign.
+    pub fn is_watch_only(&self) -> bool {
+        self.data.watch_only.is_some()
+    }
+
+    /// What this wallet can see (API v4.2): `Full` for a seeded wallet or one watching a full
+    /// viewing key, `Incoming` for one watching an incoming viewing key (no spends, no change,
+    /// no outgoing payments).
+    pub fn view_scope(&self) -> crate::viewkey::ViewScope {
+        self.view.scope()
+    }
+
+    /// `WatchOnly` for a watch-only wallet.
+    pub(crate) fn require_spend(&self, what: &str) -> Result<()> {
+        if self.is_watch_only() {
+            return Err(WalletError::WatchOnly(format!(
+                "{what}, and this wallet has only a viewing key. It can show deposits and balances but never \
+                 spend; send from the wallet that holds the seed."
+            )));
+        }
+        Ok(())
     }
 
     fn rebuild_keys(&mut self) -> Result<()> {
         self.keys.clear();
         self.order.clear();
+        if self.is_watch_only() {
+            return Ok(());
+        }
         let seed = self.seed()?;
         let net = self.data.network;
         for (chain, n, kind) in [
@@ -593,12 +749,15 @@ impl Wallet {
         addr
     }
 
-    fn save(&self) -> Result<()> {
+    pub(crate) fn save(&self) -> Result<()> {
         let pt = Zeroizing::new(serde_json::to_vec(&self.data).map_err(|e| WalletError::Internal(e.to_string()))?);
         storage::write_encrypted(&self.path, self.data.network, &self.passphrase, &pt)
     }
 
     pub fn verify_seed(&self, words: &str) -> bool {
+        if self.is_watch_only() {
+            return false;
+        }
         match SeedPhrase::parse(words) {
             Ok(s) => {
                 use subtle_eq::ct_eq;
@@ -612,6 +771,7 @@ impl Wallet {
         if !subtle_eq::ct_eq(passphrase.as_bytes(), self.passphrase.as_bytes()) {
             return Err(WalletError::WrongPassphrase);
         }
+        self.require_spend("there is no seed to show")?;
         SeedPhrase::parse(&self.data.seed_phrase)
     }
 
@@ -878,6 +1038,7 @@ impl Wallet {
     /// would return (or the newest if all are used) and the Sapling one. Never saves, never
     /// touches the node. API v3.
     pub fn current_addresses(&self) -> Result<(AddressInfo, AddressInfo)> {
+        self.require_spend("a watch-only wallet has no transparent addresses")?;
         let used = self.used_addresses();
         let receive: Vec<&String> = self.order.iter().filter(|a| self.keys[*a].kind == AddressKind::Receive).collect();
         let t = receive.iter().find(|a| !used.contains(**a)).or(receive.last()).expect("at least one receive address");
@@ -894,6 +1055,7 @@ impl Wallet {
     }
 
     pub fn import_wif(&mut self, wif: &str, label: Option<String>) -> Result<AddressInfo> {
+        self.require_spend("importing a private key")?;
         let sk = keys::parse_wif(self.data.network, wif)?;
         let addr = keys::address_of(self.data.network, &sk);
         if self.keys.contains_key(&addr) {
@@ -915,9 +1077,15 @@ impl Wallet {
     /// and quick. API v3.
     pub fn begin_sync(&mut self) -> Result<SyncJob> {
         self.data.rpc.validate()?;
-        let seed = self.seed()?;
+        let seed = if self.is_watch_only() {
+            None
+        } else {
+            Some(self.seed()?)
+        };
         let mut lookahead = vec![];
         for (chain, tag) in [(Chain::External, 0u8), (Chain::Internal, 1u8)] {
+            // A watch-only wallet has no transparent keys.
+            let Some(seed) = &seed else { break };
             let start = match chain {
                 Chain::External => self.data.next_external,
                 Chain::Internal => self.data.next_internal,
@@ -945,8 +1113,7 @@ impl Wallet {
             pending: self.data.pending.iter().map(|p| p.txid.clone()).collect(),
             sapling: self.data.sapling.clone().unwrap_or_else(|| crate::sapling::SaplingState::new(1)),
             sapling_gen: self.sapling_gen,
-            dfvk: self.sapling_keys.dfvk.clone(),
-            ofvk: self.orchard_keys.fvk.clone(),
+            keys: self.view.clone(),
             progress: self.progress.clone(),
         })
     }
@@ -1154,11 +1321,14 @@ impl Wallet {
     /// The wallet's Sapling receive address (diversifier index 0 or the latest one handed
     /// out by `new_sapling_address`). v2.1.
     pub fn sapling_address(&self) -> Result<AddressInfo> {
-        let st = self.data.sapling.as_ref().ok_or_else(|| WalletError::Internal("no sapling state".into()))?;
-        let (j, a) = match st.current_diversifier {
-            Some(j) => self.sapling_keys.address_from(j)?,
-            None => self.sapling_keys.address_from(0)?,
-        };
+        let st = self
+            .data
+            .sapling
+            .as_ref()
+            .ok_or_else(|| WalletError::Internal("no sapling state".into()))?;
+        let (j, a) = self
+            .view
+            .sapling_address_from(st.current_diversifier.unwrap_or(0))?;
         Ok(self.sapling_info(j, &a))
     }
 
@@ -1168,9 +1338,11 @@ impl Wallet {
         // Strictly after the current address (the default one counts as current).
         let current = match st.current_diversifier {
             Some(j) => j,
-            None => self.sapling_keys.address_from(0)?.0,
+            None => self.view.sapling_address_from(0)?.0,
         };
-        let (j, a) = self.sapling_keys.address_from(current.max(st.next_diversifier.saturating_sub(1)) + 1)?;
+        let (j, a) = self
+            .view
+            .sapling_address_from(current.max(st.next_diversifier.saturating_sub(1)) + 1)?;
         st.next_diversifier = j + 1;
         st.current_diversifier = Some(j);
         self.save()?;
@@ -1195,18 +1367,47 @@ impl Wallet {
     /// Orchard receiver. Never saves, never touches the node. API v4.
     pub fn unified_address(&self) -> Result<AddressInfo> {
         let st = self.data.sapling.as_ref().ok_or_else(|| WalletError::Internal("no sapling state".into()))?;
-        let (j, sa) = self.sapling_keys.address_from(st.current_diversifier.unwrap_or(0))?;
+        if self.is_watch_only() {
+            // No transparent key: the Orchard and Sapling receivers only.
+            return self.shielded_unified_address(st.current_diversifier.unwrap_or(0));
+        }
+        let (j, sa) = self
+            .view
+            .sapling_address_from(st.current_diversifier.unwrap_or(0))?;
         let (t, _) = self.current_addresses()?;
         let h = match keys::parse_destination(self.data.network, &t.address)? {
             keys::Destination::P2pkh(h) => h,
             keys::Destination::P2sh(_) => return Err(WalletError::Internal("receive address is not P2PKH".into())),
         };
-        let oa = self.orchard_keys.address(j)?;
+        let oa = self
+            .view
+            .orchard_address(j)
+            .ok_or_else(|| WalletError::Internal("diversifier index".into()))?;
         Ok(AddressInfo {
             address: crate::orchard_pool::encode_unified(self.data.network, &oa, Some(&sa), Some(h))?,
             kind: AddressKind::Unified,
             index: u32::try_from(j).ok(),
             path: Some(format!("m_Orchard/32'/{c}'/0' + m_Sapling/32'/{c}'/0' d{j} + {}", t.path.unwrap_or_default(), c = self.data.network.coin_type())),
+            label: None,
+        })
+    }
+
+    /// The unified address with only Orchard and Sapling receivers at the first valid Sapling
+    /// diversifier index >= `j` (API v4.2): what an exchange gives as a deposit address. No
+    /// transparent receiver: Zecnero payments are shielded.
+    pub fn shielded_unified_address(&self, j: u128) -> Result<AddressInfo> {
+        let (j, sa) = self.view.sapling_address_from(j)?;
+        let oa = self.view.orchard_address(j).ok_or_else(|| {
+            WalletError::WatchOnly("this watch-only wallet has no Orchard key, so no unified address; use a Sapling address".into())
+        })?;
+        Ok(AddressInfo {
+            address: crate::orchard_pool::encode_unified(self.data.network, &oa, Some(&sa), None)?,
+            kind: AddressKind::Unified,
+            index: u32::try_from(j).ok(),
+            path: Some(format!(
+                "m_Orchard/32'/{c}'/0' + m_Sapling/32'/{c}'/0' d{j}",
+                c = self.data.network.coin_type()
+            )),
             label: None,
         })
     }
@@ -1270,7 +1471,7 @@ impl Wallet {
 
     /// The node's tip as of the last sync round (the transparent refresh height before the
     /// first round of this session).
-    fn chain_tip(&self) -> u32 {
+    pub(crate) fn chain_tip(&self) -> u32 {
         self.node.as_ref().map(|n| n.tip).unwrap_or(self.data.transparent.height)
     }
 
@@ -1362,13 +1563,23 @@ impl Wallet {
             out.push(self.entry(info, &ours, t_txs, notes, onotes, tip));
         }
         // Our own sends not seen in a block yet.
-        let own_z = crate::sapling::encode_address(self.data.network, &self.sapling_keys.change_address());
-        let own_o = crate::orchard_pool::encode_orchard_only(self.data.network, &self.orchard_keys.change_address());
+        let own_z = self
+            .view
+            .sapling_change_address()
+            .map(|a| crate::sapling::encode_address(self.data.network, &a))
+            .unwrap_or_default();
+        let own_o = self
+            .view
+            .orchard_change_address()
+            .map(|a| crate::orchard_pool::encode_orchard_only(self.data.network, &a))
+            .unwrap_or_default();
         for p in &self.data.pending {
             if seen.contains(&p.txid) {
                 continue;
             }
-            let to_self = ours.contains(&p.to) || p.to == own_z || p.to == own_o;
+            let to_self = ours.contains(&p.to)
+                || (!own_z.is_empty() && p.to == own_z)
+                || (!own_o.is_empty() && p.to == own_o);
             let spent = if to_self { p.fee } else { p.amount + p.fee };
             out.push(HistoryEntry {
                 txid: p.txid.clone(),
@@ -1497,6 +1708,7 @@ impl Wallet {
     /// As `preview_send`, with a memo for a Sapling recipient (v2.1). A memo with a
     /// transparent recipient is refused.
     pub fn preview_send_memo(&mut self, to: &str, amount: Zatoshis, memo: Option<&str>) -> Result<SendPreview> {
+        self.require_spend("sending needs a spending key")?;
         let recipient = self.parse_recipient(to, memo)?;
         self.sync_if_auto()?;
         self.check_send_gate()?;
@@ -1519,6 +1731,7 @@ impl Wallet {
     /// Mature coinbase is included only with the unshielded-coinbase opt-in; otherwise use
     /// `preview_shield_from`. v2.2.
     pub fn preview_sweep_from(&mut self, from: &str, to: &str) -> Result<SendPreview> {
+        self.require_spend("sweeping needs a spending key")?;
         if !self.keys.contains_key(from.trim()) {
             return Err(WalletError::InvalidAddress(format!("{from} is not an address of this wallet")));
         }
@@ -1545,6 +1758,7 @@ impl Wallet {
     }
 
     pub fn preview_sweep(&mut self, to: &str) -> Result<SendPreview> {
+        self.require_spend("sweeping needs a spending key")?;
         if self.is_shielded_destination(to) {
             return self.sweep_shielded(None, to);
         }
@@ -1622,6 +1836,7 @@ impl Wallet {
     /// are spent (or only Orchard is paid), else to its Sapling change address. v2.1; Orchard
     /// since v4.
     pub fn preview_send_shielded(&mut self, to: &str, amount: Zatoshis, memo: Option<&str>) -> Result<SendPreview> {
+        self.require_spend("sending needs a spending key")?;
         let recipient = self.parse_recipient(to, memo)?;
         self.sync_if_auto()?;
         self.check_send_gate()?;
@@ -1636,6 +1851,7 @@ impl Wallet {
     /// for example a pool's batch payout. Recipients must be distinct. Change goes to the
     /// wallet's Sapling change address. v2.4.
     pub fn preview_send_many_shielded(&mut self, payments: &[Payment]) -> Result<SendPreview> {
+        self.require_spend("sending needs a spending key")?;
         if payments.is_empty() {
             return Err(WalletError::InvalidAmount("no payments".into()));
         }
@@ -1694,6 +1910,7 @@ impl Wallet {
     }
 
     fn shield_impl(&mut self, from: Option<String>, pool: crate::shield::Pool) -> Result<SendPreview> {
+        self.require_spend("shielding needs a spending key")?;
         self.sync_if_auto()?;
         self.check_send_gate()?;
         // Before NU1 a shield to Orchard goes to Sapling (the preview's `own_pool` says which).
@@ -1753,8 +1970,16 @@ impl Wallet {
     /// The wallet's internal (change) address in `pool`, as shown in previews.
     fn own_address(&self, pool: crate::shield::Pool) -> String {
         match pool {
-            crate::shield::Pool::Sapling => crate::sapling::encode_address(self.data.network, &self.sapling_keys.change_address()),
-            crate::shield::Pool::Orchard => crate::orchard_pool::encode_orchard_only(self.data.network, &self.orchard_keys.change_address()),
+            crate::shield::Pool::Sapling => self
+                .view
+                .sapling_change_address()
+                .map(|a| crate::sapling::encode_address(self.data.network, &a))
+                .unwrap_or_default(),
+            crate::shield::Pool::Orchard => self
+                .view
+                .orchard_change_address()
+                .map(|a| crate::orchard_pool::encode_orchard_only(self.data.network, &a))
+                .unwrap_or_default(),
         }
     }
 
@@ -1955,6 +2180,7 @@ impl Wallet {
     }
 
     fn make_shielded_preview(&mut self, to: &str, plan: crate::shield::ShieldedPlan, kind: &str, is_sweep: bool) -> Result<SendPreview> {
+        self.require_spend("sending needs a spending key")?;
         let mut idb = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut idb);
         let target_height = self.chain_tip() + 1;
@@ -1998,6 +2224,7 @@ impl Wallet {
     }
 
     fn make_preview(&mut self, to: &str, dest: keys::Destination, plan: Plan, is_sweep: bool) -> Result<SendPreview> {
+        self.require_spend("sending needs a spending key")?;
         tx::check_plan(&plan)?;
         // Checked again after the sync that every caller runs: the tip decides.
         if self.shielded_only() {
@@ -2061,6 +2288,7 @@ impl Wallet {
     /// the result, then calls `broadcast`. A signed transaction that is never broadcast
     /// unlocks its inputs once the tip passes its expiry height.
     pub fn sign_send(&mut self, preview: &SendPreview) -> Result<SignedTransaction> {
+        self.require_spend("signing needs a spending key")?;
         let st = self
             .previews
             .remove(&preview.id)
@@ -2149,6 +2377,9 @@ impl Wallet {
                 let state = self.data.sapling.as_ref().expect("set");
                 let anchor = state.anchor()?;
                 let orchard_anchor = state.orchard_anchor()?;
+                let (Some(skeys), Some(okeys)) = (&self.sapling_keys, &self.orchard_keys) else {
+                    return Err(WalletError::WatchOnly("no spending key".into()));
+                };
                 let prover = crate::sapling::load_prover()?;
                 let keys = &self.keys;
                 let built = crate::shield::build(
@@ -2160,8 +2391,8 @@ impl Wallet {
                     anchor,
                     &onotes,
                     orchard_anchor,
-                    &self.sapling_keys,
-                    &self.orchard_keys,
+                    skeys,
+                    okeys,
                     &|a: &str| keys.get(a).map(|k| k.sk),
                     &prover,
                 )?;

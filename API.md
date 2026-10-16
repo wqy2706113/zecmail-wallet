@@ -1,6 +1,6 @@
 # zecnero-wallet library API (for the Tauri command layer)
 
-Status: **v4.0** (2026-09-27). The body below describes v1.3; every change since then is in the
+Status: **v4.2** (2026-10-01). The body below describes v1.3; every change since then is in the
 changelog at the bottom, and v3.0 there is the current contract for node modes, syncing and the
 send gate. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
 
@@ -552,3 +552,50 @@ Otherwise `WalletError::NotSynced(reason)`.
     selected and change stays in Sapling. `sign_send` and the builder refuse any Orchard part
     below NU1 as well (a reorg back across NU1). A Regtest node without an NU1 height counts
     as before NU1. Nothing changes from NU1 on (Mainnet: from height 1).
+- v4.2 (2026-10-01; v4.1 is NU2 on nu2/wallet): **exchange tooling: viewing keys, watch-only wallets, deposits,
+  withdrawals.** Additive; the file format stays version 2. Guide: docs/exchange-integration.md.
+  - Module `viewkey`: `ViewingKeys` (Sapling and Orchard, each full or incoming),
+    `viewkey::decode(network, s)` (unified full `nuview…` / incoming `nuivk…` viewing keys,
+    ZIP-316, and the ZIP-32 Sapling extended full viewing key `nxviews…`; Zcash keys, other
+    networks' keys, spending keys and bare Sapling `nivks…`/`nviews…` keys are refused with
+    `InvalidKey` / `WrongNetwork`), `ViewScope { Full, Incoming }`, `ViewingKeyExport`, and
+    the CLI warnings `FULL_KEY_WARNING`, `INCOMING_KEY_WARNING`. Account 0; coin type 8733 on
+    Mainnet. No transparent key is ever exported.
+  - `Wallet::export_viewing_keys(&self, passphrase) -> Result<ViewingKeyExport>` (`ufvk`,
+    `uivk`, `sapling_extfvk`, `sapling_uivk` (Sapling-only UIVK), `sapling_ivk` (bare
+    `nivks…`, spec "Sapling Encodings"; not importable: no diversifier key)).
+  - Watch-only wallets: `Wallet::import_viewing_key(path, passphrase, network, rpc, key,
+    birthday)`, `is_watch_only()`, `view_scope()`. The file holds the viewing key (encrypted as
+    usual) and no `seed_phrase`, so a wallet before v4.2 refuses to open it. It scans like any
+    wallet (an incoming key: external scope only, no nullifiers, so spends, change and
+    outgoing payments are not seen and `Balance` counts everything received), shows history
+    and balances, and refuses every preview, `sign_send`, `confirm_send`, `reveal_seed`,
+    `import_wif` and transparent address with the new error `WalletError::WatchOnly` (kind
+    `"WatchOnly"`). It has no transparent addresses; `unified_address` gives its Orchard and
+    Sapling receivers only.
+  - `Wallet::shielded_unified_address(j)`: the unified address with Orchard and Sapling
+    receivers (no transparent one) at diversifier index `j`.
+  - Module `exchange` (methods on `Wallet`): `new_deposit_address(kind, label)` (address book
+    in the wallet file, field `exchange`), `deposit_addresses()`, `deposits()` (every
+    external-scope note as a `Deposit`: id `<txid>:<pool>:<index>`, height, block hash,
+    confirmations, value, attributed address / diversifier index / label, memo, spent),
+    `list_deposits(cursor, minconf, limit) -> DepositPage` (reorg-safe cursors, final from
+    `FINAL_CONFIRMATIONS` = 21; needs the node), `pending_deposits(minconf)`,
+    `received_by_address(address | "#<index>", minconf)`, `own_address_index(address)`,
+    `exchange_balance(minconf)`, `tx_status(txid)`, `validate_address(address)`,
+    `sync_status()`, `exchange_send(request_id, payments)` (idempotent by request id; signed
+    and recorded before broadcast; the wallet's shielded-only rule refuses transparent
+    recipients), `send_record(request_id)`.
+  - `exchange::server`: `serve`, `bind`, `serve_on`, `ServeOptions`, `load_or_create_token`:
+    a JSON-RPC 2.0 server over HTTP, 127.0.0.1 by default, bearer token, background sync.
+    CLI `serve`.
+  - Scan: `sapling::scan_view` and `sapling::tx_info_view` (any `ViewingKeys`;
+    `scan`/`tx_info` keep their signatures), `sync::tx_info_from_verbose_view`.
+    `SaplingState.note_blocks` (hash of each block that brought a note; serde default,
+    rewound with the scan). A watch-only sync round asks the node nothing about transparent
+    addresses.
+  - CLI: `viewing-key`, `import-viewing-key`, `deposit-address`, `deposit-addresses`,
+    `deposits`, `received`, `serve`; `ZWALLET_VIEWING_KEY`.
+  - Downgrade note: a wallet before v4.2 that opens and rewrites a hot wallet file drops the
+    `exchange` part (address book labels, withdrawal records); attribution by diversifier
+    index is unaffected.

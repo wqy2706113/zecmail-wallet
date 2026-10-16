@@ -255,10 +255,17 @@ Replace `Ubuntu-22.04` with your distro name (`wsl -l`) and `you` with your WSL 
 | `rescan [--birthday H]` | Drop the shielded scan state and scan again |
 | `status` | Node status as JSON, and how far the wallet has scanned |
 | `sync` | Bring the wallet up to date now (other commands do this when they need it) |
+| `viewing-key [--incoming] [--sapling] [--json]` | Print the wallet's viewing keys (unified full `nuview1…`, incoming `nuivk1…`, Sapling `nxviews1…` / `nivks1…`), after a warning about what each reveals |
+| `import-viewing-key --birthday H` | Create a **watch-only** wallet from a viewing key: it scans, shows deposits and balances, and never spends |
+| `deposit-address [--kind sapling\|unified] [--label L]`, `deposit-addresses` | Exchanges: hand out a deposit address and list the address book |
+| `deposits [--cursor C] [--minconf N]`, `received ADDRESS` | Exchanges: deposits after a cursor, per-address receive history (`--json` everywhere) |
+| `serve [--listen A] [--token-file F]` | Exchanges: a local JSON-RPC server (bearer token) for deposits, balances and withdrawals |
 
 Mined coins must be shielded before they can be spent. That is the Mainnet rule, and the Testnet's since its network upgrade (NU1). Before NU1, `--testnet-allow-unshielded-coinbase` lifted it for one command on the Testnet.
 
-For scripts, the passphrase, seed phrase and WIF key can come from `ZWALLET_PASSPHRASE`, `ZWALLET_SEED` and `ZWALLET_WIF`, or from stdin when it is not a terminal. Environment variables can be read by other processes of the same user, so prefer the prompt.
+Exchanges and custodians: see [docs/exchange-integration.md](docs/exchange-integration.md) (watch-only deposit service, attribution, reorg-safe polling, withdrawals, confirmations).
+
+For scripts, the passphrase, seed phrase, WIF key and viewing key can come from `ZWALLET_PASSPHRASE`, `ZWALLET_SEED`, `ZWALLET_WIF` and `ZWALLET_VIEWING_KEY`, or from stdin when it is not a terminal. Environment variables can be read by other processes of the same user, so prefer the prompt.
 
 ## Build from source
 

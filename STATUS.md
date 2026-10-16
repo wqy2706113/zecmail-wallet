@@ -1,5 +1,66 @@
 # zecnero-wallet status
 
+## Exchange tooling (branch exch/exchange-tooling, API v4.2; proposed release 0.3.2)
+
+Mainnet blocker (tracker 3.8): what an exchange needs to take shielded deposits and pay
+shielded withdrawals. Guide: docs/exchange-integration.md.
+
+- Viewing keys: `viewing-key` prints the unified full (`nuview1…`) or incoming (`nuivk1…`)
+  viewing key, the Sapling extended full viewing key (`nxviews1…`) or the bare Sapling IVK
+  (`nivks1…`, spec "Sapling Encodings"), each after a warning about what it reveals; `--json`
+  gives every form. Account 0, coin type 8733 on Mainnet; no transparent key is exported.
+- Watch-only wallets: `import-viewing-key --birthday H` (UFVK, UIVK or Sapling extfvk). File
+  format 2 with the viewing key and no seed (older wallets refuse the file). Scans, history,
+  balances; every send, shield, sign and seed reveal refused (`WatchOnly`); says "watch-only"
+  on every command. An incoming key sees incoming payments only (no spends, no change).
+- Deposit addresses and attribution: an address book of diversified Sapling and unified
+  (Orchard + Sapling, no transparent receiver) addresses with labels; every deposit is
+  attributed by its diversifier index, so a unified address is credited whichever receiver
+  was paid. Deposits report txid, output index, height, block hash, confirmations, value,
+  memo, pool and the address/label.
+- Polling: `list_deposits(cursor, minconf, limit)` with cursors that name a chain position and
+  its block hash; from 21 confirmations (the node's 20-block reorg limit + 1) a listed deposit
+  is final and nothing can appear before the cursor, so no miss and no double count across
+  restarts, rescans and reorgs; below 21 a reorg under the cursor is reported with a rewind
+  cursor. `pending_deposits`, `received_by_address`, balances by confirmations.
+- Withdrawals: `exchange_send(request_id, payments)`, idempotent by request id (signed and
+  recorded before broadcast; a retry re-broadcasts the same transaction), Sapling/unified
+  recipients only under the wallet's shielded-only rule; `tx_status` (pending, mined, final,
+  rejected, expired once the expiry height is final).
+- Interface: `zecnero-wallet serve`, a JSON-RPC 2.0 server on 127.0.0.1 (8735 Mainnet, 18735
+  Testnet/Regtest) with a bearer token (file `<wallet>.rpc-token`, mode 0600) and a
+  background sync; plus CLI commands with `--json`. A server, because the wallet must stay open
+  and synced between polls (one process holds the wallet lock; opening costs an Argon2 run
+  and a sync), and exchanges expect a bitcoind-style JSON-RPC.
+
+Tests (2026-10-01; own target ~/zecnero/away-build/3.8/target, -j4, through heavy.sh; node =
+the testnet-v0.2.0 recipe zecnerod 47002c3c7 the Orchard 0.3.0 runs used,
+~/zecnero/orchard-build/bin; no zecnerod built): `cargo test --release --lib` 74 pass, 1 ignored
+(params download; passes in the --ignored run); clippy --all-targets: only the 2 known warnings in
+tests/regtest_multisig_ceremony.rs; new code rustfmt-clean, modified files no less clean than
+the base. Regtest, whole suite (`--tests -- --ignored --test-threads=1`): 15/15 pass, the 13
+before plus regtest_exchange (export -> import -> export; full and incoming watch-only views see
+the 5 deposits with the same diversifier indices as the hot wallet; Sapling, Sapling, unified via
+Orchard, unified via its Sapling receiver, all attributed to their book entries and labels;
+neither view can spend; transparent withdrawal refused (ShieldedOnly) and not recorded;
+withdrawal idempotent by request id, one transaction in the mempool; the full view follows the
+spend, the incoming view does not; final listing in pages of 2 gives the 5 deposits once, in
+chain order) and regtest_exchange_rpc (CLI `viewing-key --incoming` -> `import-viewing-key`;
+`serve` with token (401 without); a final poller (minconf 21) and a fast one (minconf 1) across a
+reorg under a deposit the fast one had credited (reorg notice, rewind, listed again, no double
+credit), a `rescan`, and finality: both end with exactly the wallet's deposits, each once, the
+final one never saw a reorg; withdrawals over JSON-RPC: transparent refused, `send` idempotent,
+`tx_status` pending -> mined). In both runs with a full log zecnerod returned the reorged
+transaction to its mempool, so the "reversed" branch of the poller was not taken (the test
+accepts both outcomes). Trial merge with nu2/wallet: see ready-to-sign.
+
+Left / known limits: no mempool (0-conf) deposits; no offline signing of shielded
+withdrawals (cold reserve moves need its seed online); one account per seed; only one wallet
+may issue deposit addresses for an account; a wallet before v4.2 that rewrites a hot wallet
+file drops its address book and withdrawal records (attribution by index is unaffected); the
+reversal branch of the reorg test depends on whether zecnerod returns the reorged transaction
+to its mempool (both outcomes are asserted; see the run notes).
+
 ## 0.3.0-beta (Orchard, testnet beta; 0.2.2 stays the recommended release)
 
 Orchard keys, unified addresses (nu/nutest/nuregtest), Orchard scan, spends, shield to Orchard,
