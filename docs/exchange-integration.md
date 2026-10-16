@@ -9,8 +9,12 @@ wallet API v4.2). Spec references are to `zecnero-protocol.tex` by section title
 Mainnet from block 1 (Transaction Encoding and Consensus, `sec:txencoding`; the rule arrives
 with the network upgrade NU1, which Mainnet has from genesis). So:
 
-- **Deposits and withdrawals are shielded**: Sapling, and Orchard (unified addresses). There
-  is no "Bitcoin-like transparent address" integration.
+- **Deposits and withdrawals are shielded, and on Mainnet they are Orchard only**: from block
+  1 no Mainnet transaction has a Sapling Spend or Output, so every deposit and withdrawal goes
+  through a unified address (`nu1…`) with an Orchard receiver. A Sapling address (`ns1…`)
+  still parses, and `z_validateaddress` on the node still calls it valid, but no Mainnet
+  transaction can pay it: the wallet refuses it (`OrchardOnly`). The Testnet keeps Sapling.
+  There is no "Bitcoin-like transparent address" integration.
 - A transparent address (`N1…` P2PKH, `N3…` P2SH) can only receive **mined coins**. Nobody
   can send you a transparent deposit, and **a withdrawal to a transparent address is invalid
   by consensus**: the wallet refuses it (`ShieldedOnly`).
@@ -27,9 +31,9 @@ with the network upgrade NU1, which Mainnet has from genesis). So:
 | Ticker / unit | ZMR; 1 ZMR = 10^8 zatoshis. Every amount in the API is an integer number of zatoshis |
 | P2P / node RPC port | 8733 / 8732 (node RPC is loopback-only by default, cookie auth) |
 | Exchange JSON-RPC (this wallet) | 127.0.0.1:8735 by default (Testnet and Regtest 18735) |
-| Deposit addresses | unified `nu1…` (Orchard + Sapling receivers, no transparent receiver) or Sapling `ns1…` |
+| Deposit addresses | unified `nu1…` with an Orchard receiver only (no Sapling, no transparent receiver) |
 | Transparent addresses | `N1…`, `N3…`: mining only |
-| Viewing keys | unified full `nuview1…`, unified incoming `nuivk1…`, Sapling extended full `nxviews1…`; the bare Sapling incoming key `nivks1…` is exported for other tools but not imported (it has no diversifier key, so it cannot attribute deposits) |
+| Viewing keys | unified full `nuview1…` and unified incoming `nuivk1…`, each with the Orchard item only; Mainnet has no Sapling viewing keys, and a Mainnet key's Sapling item, if another tool adds one, is ignored |
 | SLIP-44 / ZIP-32 coin type | 8733 (Testnet and Regtest: 1) |
 | Block time | 75 s target; ASERT difficulty, half-life 1 h |
 | Transactions | version 5 only; ZIP-317 fees |
@@ -113,10 +117,12 @@ manager's secret store, not in a unit file).
 derived from one diversifier index; detection costs the same for one address or a million,
 because all of them share one viewing key.
 
-- **Unified** (`kind: "unified"`, the default): Orchard and Sapling receivers at the same
-  index, **no transparent receiver**. A sender's wallet pays the Orchard receiver (or the
-  Sapling one if it has no Orchard). Both land on the same index, so on the same customer.
-- **Sapling** (`kind: "sapling"`): `ns1…`, for senders whose wallet only knows Sapling.
+- **Unified** (`kind: "unified"`, the default): on Mainnet an Orchard receiver only, **no
+  Sapling and no transparent receiver**. On the Testnet it also has a Sapling receiver at the
+  same index; a sender's wallet pays the Orchard receiver (or the Sapling one if it has no
+  Orchard), and both land on the same index, so on the same customer.
+- **Sapling** (`kind: "sapling"`): Testnet only (`ntestsapling1…`), for senders whose wallet
+  only knows Sapling. Refused on Mainnet (`OrchardOnly`).
 
 A deposit is attributed by decrypting the receiving address's diversifier with the viewing
 key: it does not depend on the memo, on the amount or on the sender. Each deposit reports
@@ -177,12 +183,14 @@ totals, `received` (at least `minconf`) and `pending`.
 
 ```json
 {"jsonrpc":"2.0","id":2,"method":"send","params":{"request_id":"wd-000123",
-  "payments":[{"address":"nu1...","amount":150000000,"memo":"thanks"},{"address":"ns1...","amount":2500000}]}}
+  "payments":[{"address":"nu1...","amount":150000000,"memo":"thanks"},{"address":"nu1...","amount":2500000}]}}
 ```
 
-- **Recipients**: Sapling (`ns1…`) and unified (`nu1…`) addresses only. A transparent address
-  is refused (`ShieldedOnly`), as is a unified address with only a transparent receiver.
-  Check addresses when the customer enters them: `validate_address` says `can_withdraw_to`.
+- **Recipients**: on Mainnet, unified addresses (`nu1…`) with an Orchard receiver only. A
+  Sapling address and a unified address without an Orchard receiver are refused
+  (`OrchardOnly`); a transparent address is refused (`ShieldedOnly`). On the Testnet Sapling
+  addresses are paid too. Check addresses when the customer enters them: `validate_address`
+  says `can_withdraw_to`, and `reason` when it is false.
 - **Idempotent by `request_id`**: the transaction is signed and recorded under that id in the
   wallet file before it is broadcast. Repeating the call with the same id never builds a
   second transaction; it returns the record and broadcasts exactly the same transaction again
@@ -194,8 +202,13 @@ totals, `received` (at least `minconf`) and `pending`.
 - **Batching**: up to 50 payments per transaction, distinct addresses. Notes of the
   recipient's pool are spent first; change goes to the wallet's own internal address.
 - **Expiry**: 40 blocks (50 min) after the build height, and never across a network upgrade.
-- **Proving** is local: Sapling needs `sapling-spend.params` and `sapling-output.params`
-  (downloaded once and BLAKE2b-checked); a Sapling spend takes about a second, Orchard a few.
+- **Proving** is local. The builder loads `sapling-spend.params` and `sapling-output.params`
+  even for Orchard-only transactions (downloaded once and BLAKE2b-checked); an Orchard
+  transaction takes a few seconds to prove.
+- **Shielding mined coins** (pools that receive coinbase): `shield {"request_id": ...,
+  "max_inputs": 150}` moves mature transparent coins, coinbase included, into the wallet's own
+  Orchard address, idempotent by `request_id` like `send` (a request id is either a send's or
+  a shield's). Coinbase matures after 100 blocks; immature coins wait for the next call.
 - **Send gate**: the hot wallet sends only when it has scanned to the node's tip in the last
   sync round and the node has peers; otherwise `NotSynced`.
 
@@ -242,8 +255,8 @@ account's complete history; it discloses nothing about other accounts. The trans
 
 ## 8. Keys, files and the server
 
-- **Seed**: 24 BIP-39 words; Sapling `m_Sapling/32'/8733'/0'`, Orchard `m_Orchard/32'/8733'/0'`
-  (ZIP-32, account 0). The seed is the only backup of the hot wallet.
+- **Seed**: 24 BIP-39 words; Orchard `m_Orchard/32'/8733'/0'` (ZIP-32, account 0; Mainnet has
+  no Sapling). The seed is the only backup of the hot wallet.
 - **Wallet files** are encrypted (Argon2id, XChaCha20-Poly1305), written atomically, and
   locked while open. A watch-only file holds the viewing key, encrypted the same way, and no
   seed. File format 2: wallets before 0.3.0 cannot open them.
@@ -251,7 +264,7 @@ account's complete history; it discloses nothing about other accounts. The trans
   control in front of it). Every request needs `Authorization: Bearer <token>`; the token file
   is created with 32 random bytes and mode 0600. It does not export keys.
 - **Fees**: ZIP-317, 5,000 zatoshis per logical action, at least 10,000; a one-output
-  Sapling withdrawal with change costs 10,000 zatoshis; a 50-payment batch about 255,000. The
+  Orchard withdrawal with change costs 10,000 zatoshis; a 50-payment batch about 255,000. The
   wallet caps any fee at 0.01 ZMR.
 
 ## 9. Not supported
@@ -273,10 +286,10 @@ account's complete history; it discloses nothing about other accounts. The trans
 
 - [ ] zecnerod Mainnet release, synced, RPC on loopback; a second node to compare tips
 - [ ] Hot wallet (seed backed up offline) and a watch-only deposit service from its viewing key
-- [ ] One issuer of deposit addresses; unified (or Sapling) per customer; your DB maps them
+- [ ] One issuer of deposit addresses; one unified address (Orchard) per customer; your DB maps them
 - [ ] Credit at 21+ confirmations (more for large amounts), idempotently by deposit `id`,
       storing `next_cursor` with the credits
-- [ ] Withdrawal addresses checked with `validate_address`; transparent refused
+- [ ] Withdrawal addresses checked with `validate_address`; transparent and Sapling refused on Mainnet
 - [ ] Every withdrawal has a unique `request_id`; re-pay only after `rejected` or `expired`
 - [ ] Alerts: node tip stale or diverging, `NotSynced` for long, the server's `last_error`
 - [ ] Security issues: security@zecnero.org

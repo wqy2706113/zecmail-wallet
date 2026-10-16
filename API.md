@@ -1,6 +1,6 @@
 # zecnero-wallet library API (for the Tauri command layer)
 
-Status: **v4.2** (2026-10-01). The body below describes v1.3; every change since then is in the
+Status: **v4.3** (2026-10-15, wallet 0.3.2). The body below describes v1.3; every change since then is in the
 changelog at the bottom, and v3.0 there is the current contract for node modes, syncing and the
 send gate. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
 
@@ -599,3 +599,48 @@ Otherwise `WalletError::NotSynced(reason)`.
   - Downgrade note: a wallet before v4.2 that opens and rewrites a hot wallet file drops the
     `exchange` part (address book labels, withdrawal records); attribution by diversifier
     index is unaffected.
+- v4.3 (2026-10-15, wallet 0.3.2): **Mainnet is Orchard only; shields go to Orchard.**
+  From height 1 no Mainnet transaction has a Sapling Spend or Output (docs/plans/shielded-only.md,
+  decided 2026-10-14). The Testnet keeps Sapling. Regtest follows the node's `orchard_only`
+  setting, which the wallet cannot see, through a session switch.
+  - `Network::sapling_allowed_at(height)` (Mainnet false after genesis; Testnet and Regtest
+    true). `Wallet::sapling_allowed()`: false on Mainnet, true on the Testnet, on Regtest false
+    after `Wallet::set_orchard_only(true)` (Regtest only, session only; CLI
+    `--regtest-orchard-only`). Where it is false:
+    - a Sapling address, and a unified address without an Orchard receiver, are refused as
+      recipients by every preview with the new error `WalletError::OrchardOnly` (kind
+      `"OrchardOnly"`); `preview_shield_to(Pool::Sapling)` too, before any node is asked;
+    - change always goes to Orchard, Sapling notes are never selected, `sign_send` refuses a
+      plan with a Sapling part, and `shield::build` (new `sapling_allowed` argument) refuses
+      such a plan and any built transaction that carries a Sapling bundle;
+    - `sapling_address()` and `new_sapling_address()` are refused (`OrchardOnly`);
+      `current_addresses()` returns the unified address as its second element;
+    - unified addresses carry the Orchard receiver only, and address indices step by one
+      (every Orchard index is valid), so a watch-only copy holding only the Orchard key hands
+      out the same indices;
+    - `exchange`: `new_deposit_address(Sapling, ..)` is refused; `validate_address` gives
+      `can_withdraw_to: false` with a `reason` for Sapling addresses and unified addresses
+      without an Orchard receiver.
+  - Mainnet keys: a seeded Mainnet wallet scans, exports and makes addresses with the Orchard
+    key only (`ViewingKeys::orchard_only`). `export_viewing_keys` on Mainnet gives `ufvk` and
+    `uivk` with the Orchard item only and no Sapling forms. `viewkey::decode` on Mainnet ignores
+    a key's Sapling item and refuses a key with no Orchard item (`InvalidKey`).
+  - Unified addresses never carry a transparent receiver, on every network (`unified_address`
+    is `shielded_unified_address` at the current index). The transparent address is for mined
+    coins only: `receive_address`.
+  - `preview_shield()` and `preview_shield_from(from)` shield into Orchard (Sapling before
+    NU1, where the network has Sapling). `Pool`'s serde default stays Sapling for old previews.
+  - `Wallet::immature_coinbase() -> Option<(Zatoshis, u32)>`: immature coinbase and the first
+    block in which some of it can be shielded. `preview_shield` still answers
+    `InsufficientFunds` when nothing is mature.
+  - `exchange_shield(request_id, max_inputs)`: mature transparent coins, coinbase included,
+    into the wallet's Orchard address, idempotent by request id like `exchange_send`.
+    `SendRecord.shield` (serde default false). JSON-RPC method `shield {request_id,
+    max_inputs?}`.
+  - `params::check_linked_constants` also refuses a build whose vendored Mainnet coin type is
+    not 8733.
+  - CLI: `--regtest-orchard-only`; `shield` defaults to `--pool orchard`; `receive` (alias
+    `mining-address`) prints a "coinbase only" label on standard error and the address alone
+    on standard output; `shield` with only immature coinbase says from which block it can be
+    shielded, and after a shield says what is still immature; `new` shows the unified address
+    first; `z-address` and `viewing-key --sapling` are refused on Mainnet.

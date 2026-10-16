@@ -1,5 +1,44 @@
 # zecnero-wallet status
 
+## 0.3.2 (Mainnet line: Orchard only; replaces 0.2.2 as the recommended Testnet release)
+
+Branch mainnet/orchard-only, API v4.3. Built on 0.3.0-beta (main 0cf1fa4) with the exchange
+tooling merged in (exch/exchange-tooling e87f4fe, its NU2 Regtest switch removed). Nothing from
+the NU2 wallet line: Mainnet runs NU1 (0x02524D5A) from height 1.
+
+- Mainnet is Orchard only (decided 2026-10-14): no Sapling payments, change, shields or
+  addresses; Sapling addresses and unified addresses without an Orchard receiver are refused
+  (OrchardOnly); unified addresses carry the Orchard receiver only; viewing keys carry the
+  Orchard part only. The Testnet keeps Sapling. On Regtest, `--regtest-orchard-only`
+  (`Wallet::set_orchard_only`) gives a wallet Mainnet's rule, for a node run with
+  `orchard_only = true` (the name zecnerod's Regtest key is to take).
+- Unified addresses never carry a transparent receiver. The transparent address is the mining
+  address: `receive` (alias `mining-address`) labels it coinbase only on standard error and
+  prints the address alone on standard output.
+- `shield` goes to Orchard by default, in one step; with only immature coinbase it says from
+  which block it can be shielded, and after a shield it says what is still immature.
+- Exchange tooling: Mainnet deposit addresses are unified (Orchard) only, Sapling withdrawal
+  targets are refused there, and `serve` has a `shield` method (repeat-safe by request id).
+- Mainnet coin type 8733, now also checked against zecnerod's vendored constant at startup.
+- Release: when 0.3.2 is uploaded it becomes the recommended Testnet release in place of 0.2.2;
+  the README badge and download links name 0.3.2 already, so push this branch with the upload.
+
+Tests (2026-10-15; worktree ~/zecnero/agent-wt/r15/wallet with `../zecnerod` linked to
+~/zecnero/zecnerod, whose vendored zcash_protocol equals origin/main's but for one comment;
+node = testnet-v0.2.0's shipped zecnerod 0.2.0; builds through heavy.sh):
+`cargo test --release --lib` 79 pass, 1 ignored (the params download: passes with --ignored);
+clippy --all-targets: only the 2 known warnings in tests/regtest_multisig_ceremony.rs;
+exchange.rs and viewkey.rs rustfmt-clean, other changed files no less clean than their base.
+Regtest (`--tests -- --ignored --test-threads=1`): 15 pass, among them the new
+regtest_orchard_only (with the switch: coinbase to the mining address, the CLI's coinbase-only
+label, shield refused while immature and then into Orchard, Orchard send with Orchard change,
+exchange_shield repeat-safe, Sapling address / unified without Orchard / Sapling shield /
+Sapling deposit address / z-address refused; without the switch the default shield is Orchard
+too; every built transaction has no Sapling bundle; exact balances). The node has no
+Orchard-only rule of its own, so this shows the wallet's refusals; run it again on the
+Orchard-only zecnerod. Not run: regtest_multisig (needs zecnero-keygen beside zecnerod) and
+regtest_migration_021 (needs the 0.2.1 binary).
+
 ## Exchange tooling (branch exch/exchange-tooling, API v4.2; proposed release 0.3.2)
 
 Mainnet blocker (tracker 3.8): what an exchange needs to take shielded deposits and pay
