@@ -716,7 +716,7 @@ pub struct Pst {
     pub format: String,
     pub version: u32,
     pub network: Network,
-    /// Consensus branch id, hex ("01524d5a").
+    /// Consensus branch id for block `created_at_height + 1`, hex (e.g. "02524d5a").
     pub branch_id: String,
     pub txid: String,
     /// The complete v5 transaction with empty transparent scriptSigs, hex.

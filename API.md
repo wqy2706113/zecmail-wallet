@@ -294,7 +294,9 @@ Otherwise `WalletError::NotSynced(reason)`.
   hard-capped at 0.01 ZMR (`FEE_CAP`); a preview above the cap is refused.
 - Outputs below the node's dust threshold are refused; dust change is folded into
   the fee and reported in `dust_added_to_fee`.
-- Transactions are v5 with consensus branch ID 0x01524D5A.
+- Transactions are v5 with the consensus branch ID for the block they target,
+  `params::branch_id_for(network, tip + 1)`: 0x02524D5A (NU1) on Mainnet from height 1;
+  on the Testnet 0x01524D5A below `TESTNET_NU1_HEIGHT` and 0x02524D5A from it.
 - UTXOs spent by an unconfirmed send are locked locally until it confirms or
   passes its expiry height (tip + 40).
 
@@ -501,6 +503,11 @@ Otherwise `WalletError::NotSynced(reason)`.
     New `Pst` fields (serde default, omitted when unset): `shielded_only` (bool) and
     `regtest_nu1_height` (Regtest only: the node's NU1 height at creation, so offline signers
     know the schedule). `Review.shielded_only`.
+- v3.2, also (zecnero-multisig keygen, 2026-09-29), additive: `multisig::ceremony::{os_entropy
+  (getrandom(2) directly on Linux, no fallback; fails on error or all zeros), EntropySource
+  {Dice, OsRng} (as_str "dice"/"os-rng", describe), key_record(key, source) (the public
+  record keygen --out writes, ending "entropy: <source>"), MAINNET_OS_RNG_CONFIRMATION,
+  MAINNET_OS_RNG_SUPPORTED, mainnet_os_rng_confirmed}`. The GUI does not use them.
 - v4.0 (2026-09-27): **Orchard and unified addresses.** Additive for callers, but the wallet
   file format changes (version 2) and a v0.2.x wallet cannot open a version 2 file.
   - Orchard keys from the seed: `m_Orchard/32'/coin_type'/0'` (coin type 1 on Testnet/Regtest,

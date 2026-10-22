@@ -473,3 +473,32 @@ fn branch_ids_and_expiry_across_nu1() {
     assert_eq!(multisig_expiry(Network::Mainnet, 5, 2880), 2885);
     assert_eq!(u32::from(crate::params::branch_id_for(Network::Mainnet, 1)), 0x0252_4D5A);
 }
+
+/// Mainnet is NU1 from block 1: a spend created at any tip is signed for 0x02524D5A (never
+/// the Genesis branch 0x01524D5A), and a file claiming the Genesis branch is refused.
+#[test]
+fn mainnet_spends_sign_for_nu1_from_block_1() {
+    let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let net = Network::Mainnet;
+    assert_eq!(u32::from(crate::params::branch_id_for(net, 1)), 0x0252_4D5A);
+    let Ok(prover) = crate::sapling::load_prover() else {
+        eprintln!("Sapling parameters missing: Mainnet create not exercised");
+        return;
+    };
+    let ms = ms_123();
+    let keys = crate::sapling::SaplingKeys::from_seed(net, &[3; 64]);
+    let z = Dest::parse(net, &crate::sapling::encode_address(net, &keys.address_from(0).unwrap().1)).unwrap();
+    let utxos = vec![coin(1, 18_750_000, 150, false)];
+    for tip in [0, 1000] {
+        let p = plan_with(net, tip + 1, &ms, &utxos, z.clone(), Amount::Exact(1_000_000), z.clone(), false, None).unwrap();
+        let mut pst = create(net, tip, DEFAULT_EXPIRY_BLOCKS, &ms, &p, Some(&prover)).unwrap();
+        assert_eq!(pst.branch_id, "02524d5a", "tip {tip}");
+        let mut genesis = pst.clone();
+        genesis.branch_id = "01524d5a".into();
+        assert!(review(&genesis).is_err());
+        sign(&mut pst, &sk(1)).unwrap();
+        sign(&mut pst, &sk(3)).unwrap();
+        let tx = Transaction::read(&hex::decode(&pst.tx).unwrap()[..], BranchId::Nu6).unwrap();
+        assert_eq!(u32::from(tx.consensus_branch_id()), 0x0252_4D5A, "tip {tip}");
+    }
+}

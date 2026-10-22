@@ -1,5 +1,12 @@
 //! The offline key ceremony for a multisig's keys (the founder 2-of-3): a 24-word seed from
-//! 99 dice rolls, the one transparent key each seed stands for, and the public recovery kit.
+//! 99 dice rolls or from the operating system's random number generator, the one transparent
+//! key each seed stands for, and the public recovery kit.
+//!
+//! The entropy source of each key ([`EntropySource`]) is shown and written into its public
+//! key record (`entropy: dice` / `entropy: os-rng`). Dice need nothing but the rolls and can
+//! be checked by hand; the OS generator ([`os_entropy`], getrandom(2) with no fallback) needs
+//! trust in the computer and the program. On Mainnet the tool asks for
+//! [`MAINNET_OS_RNG_CONFIRMATION`] typed at the terminal before using the OS generator.
 //!
 //! # Dice to entropy
 //!
@@ -96,6 +103,114 @@ pub fn dice_to_entropy(rolls: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
         }
     }
     Ok(n)
+}
+
+/// Where a ceremony key's 256 bits of entropy came from. keygen shows it and writes it into
+/// the public key record (`entropy: dice` or `entropy: os-rng`), so the ceremony log says how
+/// each key was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntropySource {
+    /// 99 rolls of a six-sided die, typed at a hidden prompt ([`dice_to_entropy`]).
+    Dice,
+    /// The operating system's random number generator ([`os_entropy`]).
+    OsRng,
+}
+
+impl EntropySource {
+    /// The token in the key record: `dice` or `os-rng`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EntropySource::Dice => "dice",
+            EntropySource::OsRng => "os-rng",
+        }
+    }
+
+    /// One line for the screen, naming the source exactly.
+    pub fn describe(self) -> &'static str {
+        match self {
+            EntropySource::Dice => {
+                "dice: 99 rolls of a six-sided die, read as one base-6 number and used directly as the 256-bit BIP-39 entropy"
+            }
+            #[cfg(target_os = "linux")]
+            EntropySource::OsRng => {
+                "os-rng: 32 bytes (256 bits) from the Linux kernel's random number generator through the getrandom \
+                 system call (flags 0: it waits until the kernel generator is seeded), used directly as the BIP-39 \
+                 entropy; no dice, no fallback"
+            }
+            #[cfg(not(target_os = "linux"))]
+            EntropySource::OsRng => "os-rng: 32 bytes (256 bits) from the operating system's random number generator, no dice",
+        }
+    }
+}
+
+/// What must be typed at the terminal before `keygen --random` makes a Mainnet key.
+pub const MAINNET_OS_RNG_CONFIRMATION: &str = "MAINNET";
+
+/// Mainnet keys from the operating system's generator are made only where [`os_entropy`]
+/// calls getrandom(2) directly, with no fallback (Linux, which is what Tails runs).
+pub const MAINNET_OS_RNG_SUPPORTED: bool = cfg!(target_os = "linux");
+
+/// True when the line typed at the confirmation prompt is exactly
+/// [`MAINNET_OS_RNG_CONFIRMATION`] (capitals; surrounding spaces and the line end ignored).
+pub fn mainnet_os_rng_confirmed(typed: &str) -> bool {
+    typed.trim() == MAINNET_OS_RNG_CONFIRMATION
+}
+
+/// 32 bytes of entropy from the operating system's random number generator, for
+/// `keygen --random`. On Linux this is the getrandom(2) system call with flags 0 (it blocks
+/// until the kernel's generator is initialised, then never blocks), called directly: any
+/// error, including a kernel without getrandom, fails with no key made and no fallback to
+/// /dev/urandom or anything else. All zeros (a broken generator) fails too.
+pub fn os_entropy() -> Result<Zeroizing<[u8; 32]>> {
+    let mut n = Zeroizing::new([0u8; 32]);
+    fill_os_random(&mut n[..])?;
+    if n.iter().all(|b| *b == 0) {
+        return Err(WalletError::Internal("the operating system's random number generator returned zeros; no key was made".into()));
+    }
+    Ok(n)
+}
+
+#[cfg(target_os = "linux")]
+fn fill_os_random(buf: &mut [u8]) -> Result<()> {
+    let mut got = 0;
+    while got < buf.len() {
+        let rest = &mut buf[got..];
+        // SAFETY: getrandom writes at most rest.len() bytes into rest.
+        let r = unsafe { libc::getrandom(rest.as_mut_ptr().cast(), rest.len(), 0) };
+        if r < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(WalletError::Internal(format!("getrandom failed ({e}); no key was made")));
+        }
+        if r == 0 {
+            return Err(WalletError::Internal("getrandom returned no bytes; no key was made".into()));
+        }
+        got += r as usize;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fill_os_random(buf: &mut [u8]) -> Result<()> {
+    use rand::RngCore;
+    rand::rngs::OsRng
+        .try_fill_bytes(buf)
+        .map_err(|e| WalletError::Internal(format!("the operating system's random number generator failed ({e}); no key was made")))
+}
+
+/// The public key record keygen writes with `--out`: network, path, public key, address and
+/// entropy source. Nothing secret.
+pub fn key_record(key: &CeremonyKey, entropy: EntropySource) -> String {
+    format!(
+        "network: {}\npath: {}\npubkey: {}\naddress: {}\nentropy: {}\n",
+        key.network,
+        key.path,
+        key.pubkey,
+        key.address,
+        entropy.as_str()
+    )
 }
 
 /// A warning when the face counts are implausible for a fair die (a roll typed wrongly, a
@@ -218,11 +333,38 @@ pub fn recovery_kit(network: Network, ms: &Multisig, tool_version: &str, tool_sh
          \x20 3. Offline, key holder B: the same, on the file A signed (or on a copy, then `combine`).\n\
          \x20 4. Online:  zecnero-multisig {net} broadcast spend.psbt\n\n\
          Without the tool: any wallet that can sign a P2SH multisig input with a BIP-32 key at\n\
-         the path above, a ZIP-244 (v5) sighash and consensus branch id 0x01524d5a can spend it.\n\
-         Signatures go in the scriptSig as OP_0 <sig>... <redeem script>, in key order.\n",
+         the path above, a ZIP-244 (v5) sighash and the consensus branch id below can spend it.\n\
+         Signatures go in the scriptSig as OP_0 <sig>... <redeem script>, in key order.\n\n",
         m = ms.m,
         n = ms.n(),
     );
+    s += &branch_id_section(network, tool_version);
+    s
+}
+
+/// The kit's branch id section: how the id is chosen, and the ids this build knows. The id
+/// depends on the height and changes at network upgrades, so no single number is given as
+/// the one to use.
+fn branch_id_section(network: Network, tool_version: &str) -> String {
+    let mut s = String::from(
+        "CONSENSUS BRANCH ID (part of what is signed; it depends on the block height):\n\
+         \x20 A spend is signed for the branch id of the block it will be mined in. `create` takes it\n\
+         \x20 for the node's next block, refuses if the node's `getblockchaininfo` \"consensus\" ->\n\
+         \x20 \"nextblock\" is a different id, and records it in the spend file; `sign` refuses a file\n\
+         \x20 whose id is not the one for its height. A network upgrade changes the id: then use a tool\n\
+         \x20 release that knows the upgrade (an older one refuses rather than sign for the wrong id).\n\
+         \x20 Without the tool, use the node's \"nextblock\" value, and an expiry height below the\n\
+         \x20 next upgrade.\n",
+    );
+    s += &format!("\x20 Branch ids zecnero-multisig {tool_version} signs with on {network}:\n");
+    for (h, b) in crate::params::branch_schedule(network) {
+        let id = u32::from(b);
+        let name = crate::params::upgrade_name(id).map(|n| format!(" ({n})")).unwrap_or_default();
+        s += &format!("    0x{id:08X}{name} from height {h}\n");
+    }
+    if network == Network::Regtest {
+        s += "    NU1: from the node's configured height\n";
+    }
     s
 }
 
@@ -318,6 +460,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn os_entropy_is_fresh() {
+        let a = os_entropy().unwrap();
+        let b = os_entropy().unwrap();
+        assert_ne!(*a, *b);
+        assert_ne!(*a, [0u8; 32]);
+        assert_eq!(mnemonic_from_entropy(&a).unwrap().words().len(), SEED_WORDS);
+    }
+
+    #[test]
+    fn mainnet_confirmation_is_exact() {
+        assert!(mainnet_os_rng_confirmed("MAINNET"));
+        assert!(mainnet_os_rng_confirmed("MAINNET\n"));
+        assert!(mainnet_os_rng_confirmed("  MAINNET \r\n"));
+        for no in ["", "\n", "mainnet", "Mainnet", "yes", "y", "MAINNET!", "MAIN NET", "TESTNET", "MAINNETMAINNET"] {
+            assert!(!mainnet_os_rng_confirmed(no), "{no:?}");
+        }
+        assert_eq!(MAINNET_OS_RNG_SUPPORTED, cfg!(target_os = "linux"));
+    }
+
+    /// The public record names the entropy source and carries nothing secret.
+    #[test]
+    fn key_record_names_the_entropy_source() {
+        let seed = mnemonic_from_entropy(&[7u8; 32]).unwrap();
+        let k = CeremonyKey::from_seed(Network::Mainnet, &seed).unwrap();
+        for (src, token) in [(EntropySource::Dice, "dice"), (EntropySource::OsRng, "os-rng")] {
+            let rec = key_record(&k, src);
+            assert_eq!(
+                rec,
+                format!("network: Mainnet\npath: m/44'/8733'/0'/0/0\npubkey: {}\naddress: {}\nentropy: {token}\n", k.pubkey, k.address)
+            );
+            assert!(src.describe().starts_with(token));
+            let words = seed.words();
+            assert!(!words.windows(2).any(|w| rec.contains(&w.join(" "))));
+            assert!(!rec.contains(&hex::encode(k.secret().secret_bytes())));
+        }
+    }
+
     /// Mainnet parameters: coin type 8733, P2PKH "N1..." and P2SH "N3..." addresses.
     #[test]
     fn mainnet_path_and_encodings() {
@@ -354,5 +534,18 @@ mod tests {
             assert!(!kit.contains(&pair.join(" ")), "seed words in the kit");
         }
         assert!(!kit.contains(&hex::encode(k.secret().secret_bytes())));
+        // Mainnet is NU1 from block 1: the Genesis branch id must not appear.
+        assert!(kit.contains("0x02524D5A (NU1) from height 1\n"), "{kit}");
+        assert!(!kit.to_ascii_lowercase().contains("01524d5a"), "{kit}");
+        assert!(kit.contains("\"nextblock\""));
+    }
+
+    #[test]
+    fn kit_branch_ids_per_network() {
+        let ms = Multisig::from_pubkeys(1, &[keys::pubkey_of(&SecretKey::from_slice(&[7; 32]).unwrap())]).unwrap();
+        let kit = recovery_kit(Network::Testnet, &ms, "9.9.9", None);
+        let nu1 = crate::params::TESTNET_NU1_HEIGHT;
+        assert!(kit.contains("0x01524D5A (Genesis) from height 1\n"), "{kit}");
+        assert!(kit.contains(&format!("0x02524D5A (NU1) from height {nu1}\n")), "{kit}");
     }
 }
