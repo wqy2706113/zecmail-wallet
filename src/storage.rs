@@ -56,8 +56,10 @@ struct FileRepr {
 }
 
 fn kdf_defaults() -> (u32, u32, u32) {
-    // Tests may lower the cost; production files always record what was used.
-    if cfg!(test) || std::env::var_os("ZWALLET_TEST_FAST_KDF").is_some() {
+    // Tests may lower the cost; production files always record what was used. Only test and
+    // debug builds read the variable, so a release build always writes the full cost.
+    let fast_env = cfg!(debug_assertions) && std::env::var_os("ZWALLET_TEST_FAST_KDF").is_some();
+    if cfg!(test) || fast_env {
         (8 * 1024, 1, 1)
     } else {
         (64 * 1024, 3, 1)
