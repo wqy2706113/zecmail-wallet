@@ -90,15 +90,19 @@ pub fn select(coins: &[Coin], amount: u64) -> Result<Plan> {
             return finish(Plan { inputs: picked, amount, fee: fee2, change, dust_added_to_fee: 0 });
         }
         let fee1 = zip317_fee(n, 1);
-        if total >= amount + fee1 {
-            // Remainder is below dust: no change output, remainder goes to the fee.
-            let rem = total - amount - fee1;
-            if rem < DUST {
-                return finish(Plan { inputs: picked, amount, fee: fee1 + rem, change: 0, dust_added_to_fee: rem });
-            }
+        if total == amount + fee1 {
+            return finish(Plan { inputs: picked, amount, fee: fee1, change: 0, dust_added_to_fee: 0 });
         }
+        // Change below dust would be refused by the node, and the fee is never more than
+        // ZIP-317: take another coin.
     }
     let n = coins.len().clamp(1, MAX_INPUTS);
+    if spendable > amount + zip317_fee(n, 1) {
+        return Err(change_below_dust(
+            spendable - amount - zip317_fee(n, 1),
+            amount + zip317_fee(n, 2) + DUST - spendable,
+        ));
+    }
     if coins.len() > MAX_INPUTS {
         return Err(WalletError::TooManyInputs { max: MAX_INPUTS });
     }
@@ -118,6 +122,16 @@ pub fn select_sweep(coins: &[Coin]) -> Result<Plan> {
     finish(Plan { amount: total - fee, inputs: sorted, fee, change: 0, dust_added_to_fee: 0 })
 }
 
+/// The refusal for a payment whose change would be below [`DUST`] when no other input can be
+/// added: the wallet makes no dust change and never pays more than the ZIP-317 fee. Paying
+/// `more` uses up the remainder with no change; paying `less` leaves change of at least `DUST`.
+pub(crate) fn change_below_dust(more: u64, less: u64) -> WalletError {
+    WalletError::Refused(format!(
+        "the change would be below the dust limit of {DUST} zats and no other input can be added; \
+         pay {more} zats more (no change) or at least {less} zats less"
+    ))
+}
+
 fn finish(p: Plan) -> Result<Plan> {
     check_plan(&p)?;
     Ok(p)
@@ -133,8 +147,8 @@ pub fn check_plan(p: &Plan) -> Result<()> {
     if total != p.amount + p.fee + p.change {
         return Err(WalletError::Internal("plan does not balance".into()));
     }
-    if p.fee < zip317_fee(p.inputs.len(), n_out) {
-        return Err(WalletError::Internal("fee below ZIP-317".into()));
+    if p.fee != zip317_fee(p.inputs.len(), n_out) {
+        return Err(WalletError::Internal("fee is not the ZIP-317 fee".into()));
     }
     if p.fee > FEE_CAP {
         return Err(WalletError::FeeCapExceeded { fee: p.fee, cap: FEE_CAP });
@@ -318,12 +332,20 @@ mod tests {
         assert_eq!(p.change, 30_000);
     }
 
+    /// 50 zats over the fee is neither dust change nor fee: another coin is taken, and with none
+    /// left the payment is refused.
     #[test]
-    fn selection_dust_change_folds_into_fee() {
-        let p = select(&[coin(70_050, 0)], 60_000).unwrap();
-        assert_eq!(p.change, 0);
-        assert_eq!(p.fee, 10_050);
-        assert_eq!(p.dust_added_to_fee, 50);
+    fn selection_never_pays_dust_as_fee() {
+        let p = select(&[coin(70_050, 0), coin(20_000, 1)], 60_000).unwrap();
+        assert_eq!(
+            (p.inputs.len(), p.fee, p.change, p.dust_added_to_fee),
+            (2, 10_000, 20_050, 0)
+        );
+        let e = select(&[coin(70_050, 0)], 60_000).unwrap_err();
+        assert!(
+            matches!(&e, WalletError::Refused(m) if m.contains("pay 50 zats more") && m.contains("at least 4 zats less")),
+            "{e}"
+        );
         let p = select(&[coin(70_000, 0)], 60_000).unwrap();
         assert_eq!((p.change, p.fee), (0, 10_000));
     }
@@ -341,6 +363,10 @@ mod tests {
         let mut p = select(&[coin(100_000, 0)], 60_000).unwrap();
         p.fee = 2_000_000;
         p.change = 0;
+        assert!(check_plan(&p).is_err());
+        let mut p = select(&[coin(100_000, 0)], 60_000).unwrap();
+        p.fee += 50;
+        p.change -= 50;
         assert!(check_plan(&p).is_err());
     }
 

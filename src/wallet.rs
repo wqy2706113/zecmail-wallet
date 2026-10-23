@@ -2455,11 +2455,8 @@ impl Wallet {
                     let change = total - amount - fee_change;
                     return self.finish_shielded(plan, change, fee_change);
                 }
-                if total > amount + fee_nochange && total - amount - fee_nochange < tx::DUST {
-                    // Remainder below dust goes to the fee rather than a dust change note.
-                    let fee = total - amount;
-                    return self.finish_shielded(plan, 0, fee);
-                }
+                // A remainder below dust makes no change note and is not added to the fee
+                // (never more than ZIP-317): take another input.
             }
             let next_o = |oi: &mut std::vec::IntoIter<crate::orchard_pool::OrchardNoteRec>, plan: &mut crate::shield::ShieldedPlan, total: &mut u64| {
                 oi.next().map(|n| {
@@ -2482,6 +2479,11 @@ impl Wallet {
                 if let Some(c) = ci.next() {
                     total += c.value;
                     plan.t_inputs.push(c);
+                } else if total > amount + fee_nochange {
+                    return Err(tx::change_below_dust(
+                        total - amount - fee_nochange,
+                        amount + fee_change + tx::DUST - total,
+                    ));
                 } else {
                     return Err(WalletError::InsufficientFunds { needed: amount + fee_change, spendable: available });
                 }
@@ -3456,6 +3458,68 @@ mod tests {
             Err(WalletError::Refused(_))
         ));
         crate::params::set_regtest_nu1_height(None);
+    }
+
+    /// A remainder below the dust limit is neither change nor fee: the fee is exactly ZIP-317,
+    /// another note is spent so the change clears the limit (to Orchard, with NU2 ahead), and
+    /// with no note left the send is refused. Fails if dust is paid as fee.
+    #[test]
+    fn change_below_dust_spends_another_note_or_is_refused() {
+        use crate::shield::{PlannedPayment, Pool, Recipient};
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let net = Network::Regtest;
+        let (mut w, _) =
+            Wallet::create(&dir.path().join("d.wallet"), "pw", net, offline(net)).unwrap();
+        crate::params::set_regtest_nu1_height(Some(2));
+        crate::params::set_regtest_nu2_height(Some(160));
+        scanned_with(&mut w, 120, vec![]);
+        let to = Recipient::Orchard {
+            address: w.unified_address().unwrap().address,
+            memo_hex: String::new(),
+        };
+        let pay = |amount| {
+            vec![PlannedPayment {
+                recipient: to.clone(),
+                amount,
+            }]
+        };
+        let zip317 = |p: &crate::shield::ShieldedPlan| {
+            crate::shield::zip317_fee(net, 121, &p.shape()).unwrap()
+        };
+        let big = sapling_note(1, 10_000_000, 10);
+        let small = sapling_note(2, 1_000_000, 10);
+        let fee = w
+            .select_shielded_payments(&[], std::slice::from_ref(&big), &[], pay(5_000_000))
+            .unwrap()
+            .fee;
+        // 20 zats over the fee: with a second note, it is spent and the change is kept.
+        let amount = big.value - fee - 20;
+        let plan = w
+            .select_shielded_payments(&[], &[big.clone(), small.clone()], &[], pay(amount))
+            .unwrap();
+        assert_eq!(plan.notes.len(), 2);
+        assert_eq!(plan.fee, zip317(&plan));
+        assert_eq!(plan.change, big.value + small.value - amount - plan.fee);
+        assert!(plan.change >= tx::DUST);
+        assert_eq!(plan.own_pool, Pool::Orchard);
+        // With one note: refused, saying what to pay instead.
+        let e = w
+            .select_shielded_payments(&[], std::slice::from_ref(&big), &[], pay(amount))
+            .unwrap_err();
+        assert!(
+            matches!(&e, WalletError::Refused(m) if m.contains("pay 20 zats more")),
+            "{e}"
+        );
+        // Paying the 20 zats as well: no change, and the fee is still ZIP-317.
+        let plan = w
+            .select_shielded_payments(&[], std::slice::from_ref(&big), &[], pay(amount + 20))
+            .unwrap();
+        assert_eq!((plan.change, plan.fee), (0, zip317(&plan)));
+        crate::params::set_regtest_nu1_height(None);
+        crate::params::set_regtest_nu2_height(None);
     }
 
     #[test]

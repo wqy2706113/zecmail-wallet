@@ -103,12 +103,12 @@ pub struct SendPreview {
     pub id: String,               // opaque; pass back to confirm_send
     pub to: String,
     pub amount: Zatoshis,
-    pub fee: Zatoshis,            // ZIP-317 conventional fee (+ any dust folded in, flagged below)
+    pub fee: Zatoshis,            // ZIP-317 conventional fee, never more
     pub change: Zatoshis,         // 0 if no change output
     pub change_address: Option<String>, // always an address of this wallet
     pub inputs: u32,
     pub total_in: Zatoshis,
-    pub dust_added_to_fee: Zatoshis,
+    pub dust_added_to_fee: Zatoshis, // always 0 since v4.4
     pub is_sweep: bool,
     pub expiry_height: u32,
 }
@@ -292,8 +292,9 @@ Otherwise `WalletError::NotSynced(reason)`.
   derived and persisted to disk **before** the transaction is broadcast.
 - Fee is ZIP-317 (`5000 * max(2, max(inputs, outputs))` zats for P2PKH) and is
   hard-capped at 0.01 ZMR (`FEE_CAP`); a preview above the cap is refused.
-- Outputs below the node's dust threshold are refused; dust change is folded into
-  the fee and reported in `dust_added_to_fee`.
+- Outputs below the node's dust threshold are refused. Change below it is neither
+  made nor added to the fee: the wallet spends another note or coin, or refuses the
+  payment when none is left (v4.4).
 - Transactions are v5 with the consensus branch ID for the block they target,
   `params::branch_id_for(network, tip + 1)`: 0x03524D5A (NU2) on Mainnet from height 1;
   on the Testnet 0x01524D5A below `TESTNET_NU1_HEIGHT`, 0x02524D5A from it and 0x03524D5A
@@ -704,6 +705,10 @@ Otherwise `WalletError::NotSynced(reason)`.
     `preview_send_many_shielded(&[Payment])` pay a unified address through its Orchard
     receiver (memo included); from NU2 a Sapling address, or a unified address without an
     Orchard receiver, is refused with `OrchardOnly`.
+  - Change below the dust limit (54 zats) is neither made nor added to the fee: a wallet send
+    spends another note or coin, and with none left is refused with `Refused`, saying how much
+    more or less to pay. Wallet sends pay exactly the ZIP-317 fee; `dust_added_to_fee` is
+    always 0.
   - Multisig: `multisig_expiry` caps below the next branch change after the target (NU1 or
     NU2); new `Pst` field `regtest_nu2_height` (serde default, omitted when unset);
     `multisig::check_orchard_only`: `create` and `review` refuse a Sapling output that could be
