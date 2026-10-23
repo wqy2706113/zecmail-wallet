@@ -358,4 +358,4 @@ Report vulnerabilities to **security@zecnero.org**, not in a public issue. You c
 
 ## License
 
-`Cargo.toml` declares the license as `MIT OR Apache-2.0`, at your option, the same as zecnerod. This repository does not contain the `LICENSE-MIT` and `LICENSE-APACHE` files yet.
+`Cargo.toml` declares the license as `MIT OR Apache-2.0`, at your option, the same as zecnerod. The texts are in [`LICENSE-APACHE`](LICENSE-APACHE) and [`LICENSE-MIT`](LICENSE-MIT).
