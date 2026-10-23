@@ -508,6 +508,12 @@ Otherwise `WalletError::NotSynced(reason)`.
   {Dice, OsRng} (as_str "dice"/"os-rng", describe), key_record(key, source) (the public
   record keygen --out writes, ending "entropy: <source>"), MAINNET_OS_RNG_CONFIRMATION,
   MAINNET_OS_RNG_SUPPORTED, mainnet_os_rng_confirmed}`. The GUI does not use them.
+- v3.2, also (zecnero-multisig, 2026-10-23), additive: `multisig::Review.{branch_id,
+  branch_height}`, the consensus branch id the spend is signed for (checked as before) and the
+  block it is the network's id for; `Review::summary` shows them on a `Branch id:` line.
+  `ceremony::recovery_kit` gives the spending steps under the network's rules (change to a
+  shielded address with `--change` and `--expect-change` where a spend has no transparent
+  outputs), and its Mainnet text names no branch id.
 - v4.0 (2026-09-27): **Orchard and unified addresses.** Additive for callers, but the wallet
   file format changes (version 2) and a v0.2.x wallet cannot open a version 2 file.
   - Orchard keys from the seed: `m_Orchard/32'/coin_type'/0'` (coin type 1 on Testnet/Regtest,

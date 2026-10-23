@@ -995,6 +995,12 @@ pub struct Review {
     pub coinbase_inputs: usize,
     pub total_in: u64,
     pub expiry_height: u32,
+    /// The consensus branch id the transaction is signed for, which every ZIP-244 sighash
+    /// commits to: checked to be the network's id for block `branch_height` and for the
+    /// expiry block.
+    pub branch_id: u32,
+    /// The block `branch_id` is for: the creation tip plus one.
+    pub branch_height: u32,
     /// Recomputed ZIP-244 sighash of every input.
     pub sighashes: Vec<[u8; 32]>,
     /// Valid signatures per input, by index into the redeem script's pubkeys.
@@ -1056,6 +1062,8 @@ impl Review {
             "  Expiry:    {}\n",
             if self.expiry_height == 0 { "none".to_string() } else { format!("block {}", self.expiry_height) }
         );
+        let upgrade = crate::params::upgrade_name(self.branch_id).map(|n| format!(" ({n})")).unwrap_or_default();
+        s += &format!("  Branch id: 0x{:08X}{upgrade}, the {} id for block {}\n", self.branch_id, self.network, self.branch_height);
         s += &format!("  Txid:      {}\n", self.txid);
         s
     }
@@ -1354,6 +1362,8 @@ pub fn review(p: &Pst) -> Result<Review> {
         coinbase_inputs,
         total_in,
         expiry_height: p.expiry_height,
+        branch_id: want,
+        branch_height: target,
         sighashes: hashes,
         signed_by,
         pubkeys: pks,
