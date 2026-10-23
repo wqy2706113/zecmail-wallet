@@ -53,6 +53,11 @@ struct Cli {
     /// own rule (Testnet: from its network upgrade).
     #[arg(long, global = true)]
     regtest_shielded_only: bool,
+    /// Regtest only: behave as on Mainnet, which is Orchard only, for a node run with
+    /// `orchard_only = true`: no Sapling payments, shields or change, and unified addresses with
+    /// an Orchard receiver only.
+    #[arg(long, global = true)]
+    regtest_orchard_only: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -85,18 +90,21 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Show a transparent (nm...) receive address (first unused). --new always derives a fresh
-    /// one. On Mainnet, and on the Testnet from its network upgrade (NU1), only mining rewards
-    /// can be paid to it: give payers your Sapling address (z-address).
+    /// Show the transparent mining address (first unused; N1... on Mainnet, nm... on the
+    /// Testnet). COINBASE ONLY: miners and pools pay block rewards to it, nothing else can (on
+    /// Mainnet, and on the Testnet from its network upgrade NU1). Give payers your unified
+    /// address (unified-address). Shield mined coins into Orchard with `shield`. --new always
+    /// derives a fresh one. The address alone goes to standard output.
+    #[command(alias = "mining-address")]
     Receive {
         #[arg(long)]
         new: bool,
     },
-    /// Send AMOUNT ZMR to ADDRESS: a Sapling or unified address (a unified address is paid to
-    /// its Orchard receiver). Payments are shielded-only on Mainnet, and on the Testnet from its
-    /// network upgrade: transparent addresses then only receive mined coins. Spends transparent
-    /// funds, with shielded change, or shielded funds (Sapling and Orchard notes) with
-    /// --from-shielded.
+    /// Send AMOUNT ZMR to ADDRESS: a unified address (paid to its Orchard receiver) or, on the
+    /// Testnet, a Sapling address. Mainnet is Orchard only. Payments are shielded-only on
+    /// Mainnet, and on the Testnet from its network upgrade: transparent addresses then only
+    /// receive mined coins. Spends transparent funds, with shielded change, or shielded funds
+    /// (Orchard, and Sapling on the Testnet) with --from-shielded.
     Send {
         address: String,
         /// Amount in ZMR, e.g. 1.5
@@ -111,8 +119,8 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
-    /// Send all spendable transparent funds to ADDRESS (no change). ADDRESS must be a Sapling
-    /// address where payments are shielded-only.
+    /// Send all spendable transparent funds to ADDRESS (no change). ADDRESS must be a unified
+    /// (or, on the Testnet, Sapling) address where payments are shielded-only.
     Sweep {
         address: String,
         /// Only sweep the coins of this wallet address (e.g. an imported key).
@@ -126,26 +134,27 @@ enum Cmd {
     /// Sync with the node now (normally every command that needs it does this).
     Sync,
     /// Show the Sapling (shielded) receive address. --new derives a fresh diversified one.
+    /// Testnet and Regtest only: Mainnet is Orchard only, use unified-address.
     ZAddress {
         #[arg(long)]
         new: bool,
     },
-    /// Show the unified address (Orchard, Sapling and transparent receivers). --new moves
-    /// to fresh shielded receivers.
+    /// Show the unified address, the one to give payers: an Orchard receiver, plus a Sapling
+    /// one on the Testnet; never a transparent one. --new moves to fresh receivers.
     #[command(alias = "ua")]
     UnifiedAddress {
         #[arg(long)]
         new: bool,
     },
-    /// Shield mined (mature coinbase) and other transparent coins into this wallet's
-    /// Sapling address, or its Orchard address (the unified address's pool) with
-    /// --pool orchard. Needed before mined coins can be spent (Mainnet rule).
+    /// Shield mined (mature coinbase) and other transparent coins into this wallet's Orchard
+    /// address, in one step. Needed before mined coins can be spent (Mainnet rule). Coinbase
+    /// matures 100 blocks after it was mined; immature coins wait for the next shield.
     Shield {
         /// Only shield the coins of this wallet address (e.g. an imported key).
         #[arg(long)]
         from: Option<String>,
-        /// sapling (default) or orchard.
-        #[arg(long, default_value = "sapling")]
+        /// orchard (default) or, on the Testnet, sapling.
+        #[arg(long, default_value = "orchard")]
         pool: String,
         #[arg(long)]
         yes: bool,
@@ -154,6 +163,85 @@ enum Cmd {
     Rescan {
         #[arg(long)]
         birthday: Option<u32>,
+    },
+    /// Print this wallet's viewing keys, after a warning about what they reveal. Default: the
+    /// unified full viewing key (nuview1...), which shows every incoming and outgoing payment
+    /// and the balance. --incoming: the unified incoming viewing key (nuivk1...), which shows
+    /// incoming payments only. --sapling: the Sapling-only forms (extended full viewing key
+    /// nxviews1..., or with --incoming the bare incoming viewing key nivks1...). --json: every
+    /// form at once, with the Sapling-only nuivk1... a watch-only wallet can import.
+    /// The passphrase is asked again. Viewing keys cannot spend.
+    ViewingKey {
+        #[arg(long)]
+        incoming: bool,
+        #[arg(long)]
+        sapling: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a WATCH-ONLY wallet from a viewing key (read from ZWALLET_VIEWING_KEY, the
+    /// terminal or stdin): it scans from --birthday, shows deposits and balances, and never
+    /// spends. A full viewing key (nuview1..., nxview...) also sees spends and outgoing
+    /// payments; an incoming one (nuivk1...) sees incoming payments only.
+    ImportViewingKey {
+        /// Height to start scanning from: the account's first transaction or earlier.
+        #[arg(long)]
+        birthday: u32,
+    },
+    /// Exchange: hand out a fresh deposit address (unified by default when the wallet has an
+    /// Orchard key, else Sapling), recorded in the address book with --label.
+    DepositAddress {
+        /// sapling or unified.
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Exchange: the deposit address book.
+    DepositAddresses {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Exchange: deposits after --cursor with at least --minconf confirmations (default 21,
+    /// final), oldest first, and the next cursor. Syncs first.
+    Deposits {
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long, default_value_t = 21)]
+        minconf: u32,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Exchange: what one deposit address (or "#<index>") received.
+    Received {
+        address: String,
+        #[arg(long, default_value_t = 21)]
+        minconf: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Exchange: run the local JSON-RPC server (see docs/exchange-integration.md). It keeps
+    /// the wallet open and synced. Clients send "Authorization: Bearer <token>", the token
+    /// from --token-file (default <wallet>.rpc-token, created with a fresh token if missing).
+    Serve {
+        /// Default 127.0.0.1:8735 (Mainnet) or 127.0.0.1:18735 (Testnet, Regtest).
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Seconds between sync rounds once caught up.
+        #[arg(long, default_value_t = 15)]
+        sync_interval: u64,
+        /// minconf when a request gives none.
+        #[arg(long, default_value_t = 21)]
+        minconf: u32,
+        /// Listen on a non-loopback address (put TLS and access control in front of it).
+        #[arg(long)]
+        allow_non_loopback: bool,
     },
 }
 
@@ -188,6 +276,7 @@ fn confirm(p: &SendPreview) -> Result<bool, WalletError> {
     let what = match (p.kind.as_str(), p.own_pool.as_str()) {
         ("shield", "orchard") => "Shield mined/transparent coins into this wallet's Orchard address",
         ("shield", _) => "Shield mined/transparent coins into this wallet's Sapling address",
+        ("shielded", _) if p.orchard_notes > 0 && p.orchard_notes == p.notes => "Send from shielded (Orchard) funds",
         ("shielded", _) if p.orchard_notes > 0 => "Send from shielded (Sapling and Orchard) funds",
         ("shielded", _) => "Send from shielded (Sapling) funds",
         _ => "Send from transparent funds",
@@ -296,13 +385,50 @@ fn run(cli: Cli) -> Result<(), WalletError> {
                     println!();
                 }
             }
-            println!("\nFirst transparent address (mining rewards): {}", w.addresses()[0].address);
-            if let Ok(z) = w.sapling_address() {
-                println!("Sapling address (for payments): {}", z.address);
+            if let Ok(u) = w.unified_address() {
+                println!("\nUnified address (give it to payers): {}", u.address);
             }
+            if let Ok(z) = w.sapling_address() {
+                println!(
+                    "Sapling address (Testnet payers without unified support): {}",
+                    z.address
+                );
+            }
+            println!(
+                "Transparent mining address (coinbase only): {}",
+                w.addresses()[0].address
+            );
             println!("Node: {}", w.rpc_config().describe());
             if w.rpc_config().mode != NodeMode::OwnNode {
                 println!("\n{PRIVACY}");
+            }
+            return Ok(());
+        }
+        Cmd::ImportViewingKey { birthday } => {
+            let key = read_secret(
+                "Viewing key (nuview1..., nuivk1... or nxview...): ",
+                "ZWALLET_VIEWING_KEY",
+            )?;
+            let pw = passphrase(true)?;
+            let mut w = Wallet::import_viewing_key(&path, &pw, network, rpc, &key, birthday)?;
+            drop(key);
+            let scope = match w.view_scope() {
+                zecnero_wallet::ViewScope::Full => {
+                    "full viewing key: incoming, outgoing and spends"
+                }
+                zecnero_wallet::ViewScope::Incoming => {
+                    "incoming viewing key: incoming payments only"
+                }
+            };
+            println!(
+                "Created a WATCH-ONLY {} wallet at {} ({scope}).",
+                network,
+                w.path().display()
+            );
+            println!("It never holds a spending key and refuses every send.");
+            match w.sync() {
+                Ok(r) => println!("Synced to height {}.", r.tip_height),
+                Err(e) => println!("Not synced yet ({e}); run `sync` when the node is up."),
             }
             return Ok(());
         }
@@ -338,9 +464,207 @@ fn run(cli: Cli) -> Result<(), WalletError> {
         }
         w.set_shielded_only(true)?;
     }
+    if cli.regtest_orchard_only {
+        if network != Network::Regtest {
+            return Err(WalletError::Internal("--regtest-orchard-only is for Regtest; Mainnet and the Testnet follow their own rule".into()));
+        }
+        w.set_orchard_only(true)?;
+    }
+
+    if w.is_watch_only() {
+        eprintln!("(watch-only wallet: it cannot spend)");
+    }
 
     match cli.cmd {
-        Cmd::New | Cmd::Restore { .. } | Cmd::SignMessage => unreachable!(),
+        Cmd::New | Cmd::Restore { .. } | Cmd::SignMessage | Cmd::ImportViewingKey { .. } => {
+            unreachable!()
+        }
+        Cmd::ViewingKey {
+            incoming,
+            sapling,
+            json,
+        } => {
+            let pw = read_secret("Wallet passphrase again: ", "ZWALLET_PASSPHRASE")?;
+            let e = w.export_viewing_keys(&pw)?;
+            if json {
+                eprintln!(
+                    "WARNING: {}\n\nWARNING: {}\n",
+                    zecnero_wallet::viewkey::FULL_KEY_WARNING,
+                    zecnero_wallet::viewkey::INCOMING_KEY_WARNING
+                );
+                println!("{}", serde_json::to_string_pretty(&e).unwrap_or_default());
+                return Ok(());
+            }
+            let pools = if network.sapling_allowed_at(1) {
+                "Sapling + Orchard"
+            } else {
+                "Orchard"
+            };
+            if sapling && !network.sapling_allowed_at(1) {
+                return Err(WalletError::OrchardOnly(format!("Zecnero {network} is Orchard only: there is no Sapling viewing key, use `viewing-key`")));
+            }
+            let (key, warning, what) = match (incoming, sapling) {
+                (false, false) => (e.ufvk.clone(), zecnero_wallet::viewkey::FULL_KEY_WARNING, format!("Unified full viewing key ({pools})")),
+                (false, true) => (e.sapling_extfvk.clone(), zecnero_wallet::viewkey::FULL_KEY_WARNING, "Sapling extended full viewing key".to_string()),
+                (true, false) => (Some(e.uivk.clone()), zecnero_wallet::viewkey::INCOMING_KEY_WARNING, format!("Unified incoming viewing key ({pools})")),
+                (true, true) => (e.sapling_ivk.clone(), zecnero_wallet::viewkey::INCOMING_KEY_WARNING,
+                    "Sapling incoming viewing key (bare ivk: it cannot make addresses; for a watch-only zecnero-wallet use `viewing-key --incoming`, or `sapling_uivk` from --json)".to_string()),
+            };
+            let key = key.ok_or_else(|| WalletError::WatchOnly("this wallet cannot export that key (a watch-only wallet exports at most what it imported)".into()))?;
+            eprintln!("WARNING: {warning}\n");
+            eprintln!(
+                "{what}, {network}, account 0. The transparent (mining) key is not included."
+            );
+            println!("{key}");
+        }
+        Cmd::DepositAddress { kind, label, json } => {
+            let kind = match kind {
+                Some(k) => k.parse()?,
+                None if w.unified_address().is_ok() => {
+                    zecnero_wallet::exchange::DepositAddressKind::Unified
+                }
+                None => zecnero_wallet::exchange::DepositAddressKind::Sapling,
+            };
+            let e = w.new_deposit_address(kind, label)?;
+            if json {
+                println!("{}", serde_json::to_string(&e).unwrap_or_default());
+            } else {
+                println!("{}", e.address);
+            }
+        }
+        Cmd::DepositAddresses { json } => {
+            let book = w.deposit_addresses();
+            if json {
+                println!("{}", serde_json::to_string_pretty(book).unwrap_or_default());
+            } else {
+                for e in book {
+                    println!(
+                        "{:>6} {:<8} {}{}",
+                        e.index,
+                        format!("{:?}", e.kind),
+                        e.address,
+                        e.label
+                            .as_ref()
+                            .map(|l| format!("  [{l}]"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
+        }
+        Cmd::Deposits {
+            cursor,
+            minconf,
+            limit,
+            json,
+        } => {
+            w.sync()?;
+            let page = w.list_deposits(cursor.as_deref(), minconf, limit)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&page).unwrap_or_default()
+                );
+            } else {
+                if let Some(r) = &page.reorg {
+                    println!(
+                        "REORG below the cursor (height {}): list again from {}",
+                        r.cursor_height, r.rewind_cursor
+                    );
+                }
+                for d in &page.deposits {
+                    println!(
+                        "{} {:>8} {:>4} conf {} ZMR {} {}{}{}",
+                        d.id,
+                        d.height,
+                        d.confirmations,
+                        format_zmr(d.value),
+                        d.pool,
+                        d.address,
+                        d.label
+                            .as_ref()
+                            .map(|l| format!(" [{l}]"))
+                            .unwrap_or_default(),
+                        d.memo
+                            .as_ref()
+                            .map(|m| format!(" memo: {m}"))
+                            .unwrap_or_default()
+                    );
+                }
+                println!("next cursor: {}", page.next_cursor.unwrap_or_default());
+                if page.more {
+                    println!("(more: ask again with the next cursor)");
+                }
+            }
+        }
+        Cmd::Received {
+            address,
+            minconf,
+            json,
+        } => {
+            w.sync()?;
+            let r = w.received_by_address(&address, minconf)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+            } else {
+                println!(
+                    "{} (index {}{}): {} ZMR with {}+ confirmations, {} ZMR pending, {} deposits",
+                    r.address,
+                    r.diversifier_index,
+                    r.label
+                        .as_ref()
+                        .map(|l| format!(", {l}"))
+                        .unwrap_or_default(),
+                    format_zmr(r.received),
+                    r.minconf,
+                    format_zmr(r.pending),
+                    r.deposits.len()
+                );
+            }
+        }
+        Cmd::Serve {
+            listen,
+            token_file,
+            sync_interval,
+            minconf,
+            allow_non_loopback,
+        } => {
+            let listen = listen.unwrap_or_else(|| {
+                let port = if network == Network::Mainnet {
+                    8735
+                } else {
+                    18735
+                };
+                std::net::SocketAddr::from(([127, 0, 0, 1], port))
+            });
+            let token_path = token_file.unwrap_or_else(|| {
+                let mut n = w
+                    .path()
+                    .file_name()
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_default();
+                n.push(".rpc-token");
+                w.path().with_file_name(n)
+            });
+            let token = zecnero_wallet::exchange::server::load_or_create_token(&token_path)?;
+            let opts = zecnero_wallet::exchange::server::ServeOptions {
+                listen,
+                token,
+                sync_interval: std::time::Duration::from_secs(sync_interval.max(1)),
+                default_minconf: minconf,
+                allow_non_loopback,
+            };
+            let listener = zecnero_wallet::exchange::server::bind(&opts)?;
+            eprintln!(
+                "Serving {} {}wallet {} on http://{} (token in {}); default minconf {minconf}.",
+                network,
+                if w.is_watch_only() { "watch-only " } else { "" },
+                w.path().display(),
+                listener.local_addr()?,
+                token_path.display()
+            );
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            zecnero_wallet::exchange::server::serve_on(listener, w, opts, stop)?;
+        }
         Cmd::Import { label } => {
             let wif = read_secret("WIF private key: ", "ZWALLET_WIF")?;
             let a = w.import_wif(&wif, label)?;
@@ -350,6 +674,9 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             }
         }
         Cmd::Addresses => {
+            if w.is_watch_only() {
+                println!("A watch-only wallet has no transparent addresses. Its shielded addresses: z-address, unified-address, deposit-addresses.");
+            }
             for a in w.addresses() {
                 println!("{}  {:<8} {}{}", a.address, format!("{:?}", a.kind), a.path.unwrap_or_default(),
                     a.label.map(|l| format!("  [{l}]")).unwrap_or_default());
@@ -357,9 +684,24 @@ fn run(cli: Cli) -> Result<(), WalletError> {
         }
         Cmd::Balance => {
             let b = w.balance()?;
+            if w.is_watch_only() {
+                match w.view_scope() {
+                    zecnero_wallet::ViewScope::Full => println!("Watch-only (full viewing key): balances are exact; this wallet cannot spend."),
+                    zecnero_wallet::ViewScope::Incoming => println!(
+                        "Watch-only (incoming viewing key): amounts are everything RECEIVED since the birthday; spends are not visible. This wallet cannot spend."
+                    ),
+                }
+            }
             println!("Height:            {}", b.tip_height);
             println!("Spendable:         {} ZMR", format_zmr(b.spendable));
-            println!("Immature coinbase: {} ZMR (needs {} confirmations)", format_zmr(b.immature), zecnero_wallet::COINBASE_MATURITY);
+            match w.immature_coinbase() {
+                Some((_, h)) => println!(
+                    "Immature coinbase: {} ZMR (needs {} confirmations; the first can be shielded in block {h})",
+                    format_zmr(b.immature),
+                    zecnero_wallet::COINBASE_MATURITY
+                ),
+                None => println!("Immature coinbase: {} ZMR (needs {} confirmations)", format_zmr(b.immature), zecnero_wallet::COINBASE_MATURITY),
+            }
             if b.coinbase_shield_only > 0 {
                 // The Testnet exception ends at its network upgrade (NU1): the same binary runs
                 // on both sides of it, so the note follows the height of the next block.
@@ -395,6 +737,10 @@ fn run(cli: Cli) -> Result<(), WalletError> {
         }
         Cmd::Receive { new } => {
             let a = if new { w.new_receive_address()? } else { w.receive_address()? };
+            eprintln!(
+                "Transparent mining address, COINBASE ONLY: for block rewards from your miner or a pool. Nothing else can \
+                 pay it. Payers use your unified address (unified-address). Shield mined coins into Orchard with `shield`."
+            );
             println!("{}", a.address);
         }
         Cmd::Send { address, amount, memo, from_shielded, yes } => {
@@ -438,11 +784,30 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             let pool = match pool.to_ascii_lowercase().as_str() {
                 "sapling" => zecnero_wallet::Pool::Sapling,
                 "orchard" | "unified" => zecnero_wallet::Pool::Orchard,
-                other => return Err(WalletError::Internal(format!("unknown pool {other}: use sapling or orchard"))),
+                other => {
+                    return Err(WalletError::Internal(format!(
+                        "unknown pool {other}: use orchard or sapling"
+                    )))
+                }
             };
-            let p = match from {
-                Some(f) => w.preview_shield_from_to(&f, pool)?,
-                None => w.preview_shield_to(pool)?,
+            let preview = match &from {
+                Some(f) => w.preview_shield_from_to(f, pool),
+                None => w.preview_shield_to(pool),
+            };
+            let p = match preview {
+                Ok(p) => p,
+                Err(WalletError::InsufficientFunds { spendable: 0, .. })
+                    if w.immature_coinbase().is_some() =>
+                {
+                    let (z, h) = w.immature_coinbase().expect("checked");
+                    return Err(WalletError::Refused(format!(
+                        "nothing to shield yet: {} ZMR of mined coins is immature (coinbase needs {} confirmations); the first \
+                         can be shielded in block {h}",
+                        format_zmr(z),
+                        zecnero_wallet::COINBASE_MATURITY
+                    )));
+                }
+                Err(e) => return Err(e),
             };
             if pool == zecnero_wallet::Pool::Orchard && p.own_pool != "orchard" {
                 eprintln!("Before the network upgrade NU1 coins are shielded into Sapling, not Orchard.");
@@ -453,6 +818,12 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             }
             let s = w.confirm_send(&p)?;
             println!("Shielding sent. txid {}", s.txid);
+            if let Some((z, h)) = w.immature_coinbase() {
+                println!(
+                    "Still immature: {} ZMR of mined coins; shield again from block {h}.",
+                    format_zmr(z)
+                );
+            }
         }
         Cmd::Rescan { birthday } => {
             let r = w.rescan(birthday)?;
@@ -463,6 +834,9 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             println!("Node: {}", w.rpc_config().describe());
             println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
             let st = w.sync_state();
+            if w.is_watch_only() {
+                println!("Wallet: WATCH-ONLY ({:?} viewing key)", w.view_scope());
+            }
             println!(
                 "Wallet: scanned to {}, transparent as of {} (birthday {})",
                 st.scanned_height.map(|h| h.to_string()).unwrap_or_else(|| "nothing yet".into()),

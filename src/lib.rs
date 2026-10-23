@@ -2,6 +2,7 @@
 //! See API.md for the stable public API.
 
 pub mod error;
+pub mod exchange;
 pub mod keys;
 pub mod multisig;
 pub mod orchard_pool;
@@ -13,6 +14,7 @@ pub mod signmessage;
 pub mod storage;
 pub mod sync;
 pub mod tx;
+pub mod viewkey;
 pub mod wallet;
 
 pub use error::{Result, WalletError};
@@ -22,6 +24,7 @@ pub use rpc::{Health, NodeMode, RpcConfig, PUBLIC_NODE_URL};
 pub use shield::Pool;
 pub use sync::{send_gate, NodeView, SyncJob, SyncOutcome, WalletSyncState};
 pub use tx::FEE_CAP;
+pub use viewkey::{ViewScope, ViewingKeyExport};
 pub use wallet::{
     default_wallet_path, is_synced, is_synced_mode, node_status, AddressInfo, AddressKind, Balance, HistoryEntry, NodeStatus, Payment,
     SendPreview, SentTransaction, SignedTransaction, SyncReport, Wallet, Zatoshis, MAX_RECIPIENTS,

@@ -14,6 +14,9 @@
 //!   P2SH `0x1959` ("n2"); WIF secret-key prefix `0x80` / `0xEF`.
 //! - Coin type: Testnet/Regtest 1 (`constants/testnet.rs`); Mainnet 8733, Zecnero's SLIP-44 coin
 //!   type (`constants/mainnet.rs`, zecnerod 9f2d000a6; test `mainnet_sapling_uses_coin_type_8733`).
+//! - Orchard only on Mainnet (docs/plans/shielded-only.md, decided 2026-10-14): from height 1 no
+//!   Mainnet transaction, coinbase included, has a Sapling Spend or Output. The Testnet keeps
+//!   Sapling. Regtest follows the node's `orchard_only` setting.
 
 use serde::{Deserialize, Serialize};
 use zcash_protocol::consensus::{
@@ -112,10 +115,9 @@ impl Network {
     }
 
     /// BIP-44 / ZIP-32 coin type. Mainnet: 8733, decided on 2026-09-24 and checked
-    /// as unassigned in SLIP-44. The wallet sets it here instead of reading zecnerod's vendored
-    /// `constants/mainnet.rs` `COIN_TYPE`, which still holds Zcash's 133 as a node-side
-    /// placeholder that the node never uses. Testnet and Regtest: 1, read from the vendored
-    /// constants and checked in `check_linked_constants`.
+    /// as unassigned in SLIP-44. zecnerod's vendored `constants/mainnet.rs` `COIN_TYPE` holds the
+    /// same value, and `check_linked_constants` refuses a build where the two differ. Testnet
+    /// and Regtest: 1, read from the vendored constants.
     pub fn coin_type(&self) -> u32 {
         match self {
             Network::Mainnet => MAINNET_COIN_TYPE,
@@ -138,6 +140,17 @@ impl Network {
     /// Whether a transaction mined at `height` may not have transparent outputs.
     pub fn shielded_only_at(&self, height: u32) -> bool {
         self.shielded_only_height().is_some_and(|a| height >= a)
+    }
+
+    /// Whether a transaction mined at `height` may have Sapling Spends or Outputs: never on
+    /// Mainnet after its genesis block (Orchard only), always on the Testnet. Regtest follows
+    /// the node's `orchard_only` setting, which the wallet cannot see: true here, see
+    /// `Wallet::set_orchard_only`. API v4.3.
+    pub fn sapling_allowed_at(&self, height: u32) -> bool {
+        match self {
+            Network::Mainnet => height == 0,
+            Network::Testnet | Network::Regtest => true,
+        }
     }
 
     /// NU1's activation height: Mainnet 1, the Testnet `TESTNET_NU1_HEIGHT`, Regtest the
@@ -223,6 +236,7 @@ pub fn check_linked_constants() -> Result<(), WalletError> {
         || t.b58_pubkey_address_prefix() != [0x19, 0xC4]
         || t.b58_script_address_prefix() != [0x19, 0x59]
         || t.coin_type() != 1
+        || ZecneroParams(Network::Mainnet).coin_type() != MAINNET_COIN_TYPE
         || ZecneroParams(Network::Mainnet).b58_pubkey_address_prefix() != [0x0B, 0xD3]
         || ZecneroParams(Network::Mainnet).b58_script_address_prefix() != [0x0B, 0xD8]
         || u32::from(BranchId::Nu6_2) != ZECNERO_NU1_BRANCH_ID
@@ -351,6 +365,22 @@ mod tests {
         assert!(!Network::Regtest.orchard_at(129));
         assert!(Network::Regtest.orchard_at(130));
         set_regtest_nu1_height(None);
+    }
+
+    #[test]
+    fn sapling_only_off_mainnet() {
+        for h in [1, 2, 1_000_000] {
+            assert!(!Network::Mainnet.sapling_allowed_at(h), "Mainnet {h}");
+            assert!(Network::Testnet.sapling_allowed_at(h), "Testnet {h}");
+            assert!(Network::Regtest.sapling_allowed_at(h), "Regtest {h}");
+        }
+        assert!(Network::Testnet.sapling_allowed_at(TESTNET_NU1_HEIGHT));
+        // The vendored constant and the wallet's agree on Mainnet's coin type.
+        assert_eq!(
+            ZecneroParams(Network::Mainnet).coin_type(),
+            MAINNET_COIN_TYPE
+        );
+        assert_eq!(Network::Mainnet.coin_type(), 8733);
     }
 
     #[test]
