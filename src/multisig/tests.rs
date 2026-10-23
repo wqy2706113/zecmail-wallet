@@ -469,18 +469,78 @@ fn branch_ids_and_expiry_across_nu1() {
     assert_eq!(multisig_expiry(tnet, h - 100, 2880), h - 1);
     assert_eq!(multisig_expiry(tnet, h - 100, 0), h - 1, "no 'never' while NU1 is ahead");
     assert_eq!(multisig_expiry(tnet, h, 2880), h + 2880);
-    assert_eq!(multisig_expiry(tnet, h, 0), 0);
+    let nu2 = crate::params::TESTNET_NU2_HEIGHT;
+    assert_eq!(multisig_expiry(tnet, h, 0), nu2 - 1, "no 'never' while NU2 is ahead");
+    assert_eq!(multisig_expiry(tnet, nu2, 0), 0);
     assert_eq!(multisig_expiry(Network::Mainnet, 5, 2880), 2885);
-    assert_eq!(u32::from(crate::params::branch_id_for(Network::Mainnet, 1)), 0x0252_4D5A);
+    assert_eq!(multisig_expiry(Network::Mainnet, 5, 0), 0);
+    let mainnet = u32::from(crate::params::branch_id_for(Network::Mainnet, 1));
+    assert!(mainnet == 0x0252_4D5A || mainnet == 0x0352_4D5A, "{mainnet:#010x}");
 }
 
-/// Mainnet is NU1 from block 1: a spend created at any tip is signed for 0x02524D5A (never
-/// the Genesis branch 0x01524D5A), and a file claiming the Genesis branch is refused.
+/// Testnet NU2: a spend created before NU2 is signed for NU1's branch, expires before NU2
+/// and is v5. From NU2 the Testnet is Orchard only, and this tool pays Sapling and
+/// transparent addresses only: a Sapling spend for NU2's first block is refused by `create`,
+/// and a file whose Sapling output could be mined from NU2 is refused by `review`.
 #[test]
-fn mainnet_spends_sign_for_nu1_from_block_1() {
+fn branch_ids_and_expiry_across_nu2() {
+    let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let tnet = Network::Testnet;
+    let h = crate::params::TESTNET_NU2_HEIGHT;
+    // Expiry arithmetic: never across NU2's branch change.
+    assert_eq!(multisig_expiry(tnet, h - 100, 2880), h - 1);
+    assert_eq!(multisig_expiry(tnet, h - 100, 50), h - 50);
+    assert_eq!(multisig_expiry(tnet, h, 2880), h + 2880);
+    // The Orchard-only check on its own.
+    assert!(check_orchard_only(tnet, h - 10, Some(h - 1), true).is_ok());
+    assert!(check_orchard_only(tnet, h - 10, Some(h), true).is_err());
+    assert!(check_orchard_only(tnet, h - 10, None, true).is_err());
+    assert!(check_orchard_only(tnet, h, Some(h + 10), true).is_err());
+    assert!(check_orchard_only(tnet, h, Some(h + 10), false).is_ok());
+    assert!(check_orchard_only(Network::Mainnet, 1, Some(41), true).is_err());
+    let Ok(prover) = crate::sapling::load_prover() else {
+        eprintln!("Sapling parameters missing: Testnet NU2 create not exercised");
+        return;
+    };
+    let ms = ms_123();
+    let keys = crate::sapling::SaplingKeys::from_seed(tnet, &[3; 64]);
+    let z = Dest::parse(tnet, &crate::sapling::encode_address(tnet, &keys.address_from(0).unwrap().1)).unwrap();
+    let utxos = vec![coin(1, 18_750_000, 150, false)];
+    let tip = h - 12;
+    let p = plan_with(tnet, tip + 1, &ms, &utxos, z.clone(), Amount::Exact(1_000_000), z.clone(), false, None).unwrap();
+    let mut pst = create(tnet, tip, DEFAULT_EXPIRY_BLOCKS, &ms, &p, Some(&prover)).unwrap();
+    assert_eq!((pst.branch_id.as_str(), pst.expiry_height), ("02524d5a", h - 1));
+    assert!(pst.shielded_only && review(&pst).is_ok());
+    // A file claiming another Zecnero branch id is refused.
+    for other in ["01524d5a", "03524d5a"] {
+        let mut f = pst.clone();
+        f.branch_id = other.into();
+        assert!(review(&f).is_err(), "{other} accepted");
+    }
+    // A file whose expiry was moved to NU2 is refused (it would also be a different
+    // transaction).
+    let mut late = pst.clone();
+    late.expiry_height = h;
+    assert!(review(&late).is_err());
+    sign(&mut pst, &sk(1)).unwrap();
+    sign(&mut pst, &sk(3)).unwrap();
+    let tx = Transaction::read(&hex::decode(&pst.tx).unwrap()[..], BranchId::Nu6).unwrap();
+    assert_eq!(u32::from(tx.consensus_branch_id()), 0x0252_4D5A);
+    assert_eq!(tx.version(), zcash_primitives::transaction::TxVersion::V5);
+    // For NU2's first block: Orchard only, so a Sapling destination is refused.
+    let p = plan_with(tnet, h, &ms, &utxos, z.clone(), Amount::Exact(1_000_000), z.clone(), false, None).unwrap();
+    let e = create(tnet, h - 1, DEFAULT_EXPIRY_BLOCKS, &ms, &p, Some(&prover)).unwrap_err();
+    assert!(matches!(e, WalletError::Refused(ref m) if m.contains("Orchard only")), "{e}");
+}
+
+/// Mainnet is Orchard only from block 1 and signs under the vendored schedule's branch id
+/// (NU1 or NU2 from block 1, never the Genesis branch). This tool pays Sapling and
+/// transparent addresses only, so `create` refuses a Mainnet spend to Sapling at any tip.
+#[test]
+fn mainnet_spends_to_sapling_are_refused() {
     let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let net = Network::Mainnet;
-    assert_eq!(u32::from(crate::params::branch_id_for(net, 1)), 0x0252_4D5A);
+    assert_ne!(u32::from(crate::params::branch_id_for(net, 1)), 0x0152_4D5A);
     let Ok(prover) = crate::sapling::load_prover() else {
         eprintln!("Sapling parameters missing: Mainnet create not exercised");
         return;
@@ -491,14 +551,7 @@ fn mainnet_spends_sign_for_nu1_from_block_1() {
     let utxos = vec![coin(1, 18_750_000, 150, false)];
     for tip in [0, 1000] {
         let p = plan_with(net, tip + 1, &ms, &utxos, z.clone(), Amount::Exact(1_000_000), z.clone(), false, None).unwrap();
-        let mut pst = create(net, tip, DEFAULT_EXPIRY_BLOCKS, &ms, &p, Some(&prover)).unwrap();
-        assert_eq!(pst.branch_id, "02524d5a", "tip {tip}");
-        let mut genesis = pst.clone();
-        genesis.branch_id = "01524d5a".into();
-        assert!(review(&genesis).is_err());
-        sign(&mut pst, &sk(1)).unwrap();
-        sign(&mut pst, &sk(3)).unwrap();
-        let tx = Transaction::read(&hex::decode(&pst.tx).unwrap()[..], BranchId::Nu6).unwrap();
-        assert_eq!(u32::from(tx.consensus_branch_id()), 0x0252_4D5A, "tip {tip}");
+        let e = create(net, tip, DEFAULT_EXPIRY_BLOCKS, &ms, &p, Some(&prover)).unwrap_err();
+        assert!(matches!(e, WalletError::Refused(ref m) if m.contains("Orchard only")), "tip {tip}: {e}");
     }
 }

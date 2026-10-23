@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use zcash_primitives::transaction::{
     sighash::{signature_hash, SignableInput},
     txid::TxIdDigester,
-    Authorization, Authorized, Transaction, TransactionData, TxVersion,
+    Authorization, Authorized, Transaction, TransactionData,
 };
 use zcash_protocol::consensus::{BlockHeight, BranchId};
 use zcash_protocol::value::Zatoshis as Zats;
@@ -229,7 +229,7 @@ pub fn build_and_sign(
     let expiry = BlockHeight::from_u32(expiry_height);
 
     let unsigned = TransactionData::<Unsigned>::from_parts(
-        TxVersion::V5, branch, 0, expiry, Some(bundle), None, None, None,
+        crate::params::TX_VERSION, branch, 0, expiry, Some(bundle), None, None, None,
     );
     let txid_parts = unsigned.digest(TxIdDigester);
     let tbundle = unsigned.transparent_bundle().expect("set above").clone();
@@ -240,7 +240,7 @@ pub fn build_and_sign(
         )
         .map_err(|e| WalletError::Internal(format!("signing: {e:?}")))?;
     let authed = TransactionData::<Authorized>::from_parts(
-        TxVersion::V5, branch, 0, expiry, Some(signed_bundle), None, None, None,
+        crate::params::TX_VERSION, branch, 0, expiry, Some(signed_bundle), None, None, None,
     );
     let tx = authed.freeze().map_err(|e| WalletError::Internal(e.to_string()))?;
     let mut raw = Vec::new();
@@ -254,7 +254,7 @@ pub fn build_and_sign(
 /// Re-parses the serialized transaction and checks it pays exactly what the plan says.
 fn verify_serialized(raw: &[u8], plan: &Plan, dest: &Destination, change: Option<[u8; 20]>) -> Result<()> {
     let tx = Transaction::read(raw, BranchId::Nu6).map_err(|e| WalletError::Internal(format!("reparse: {e}")))?;
-    if !crate::params::is_zecnero_branch(u32::from(tx.consensus_branch_id())) || tx.version() != TxVersion::V5 {
+    if !crate::params::is_zecnero_branch(u32::from(tx.consensus_branch_id())) || tx.version() != crate::params::TX_VERSION {
         return Err(WalletError::Internal("reparsed tx has wrong version/branch".into()));
     }
     if tx.sapling_bundle().is_some() || tx.orchard_bundle().is_some() {
@@ -399,7 +399,7 @@ mod tests {
             authorization: VCtx(vec![value], vec![script_code.clone()]),
         };
         let vtx = TransactionData::<VAuth>::from_parts(
-            TxVersion::V5, tx.consensus_branch_id(), tx.lock_time(), tx.expiry_height(), Some(vb.clone()), None, None, None,
+            zcash_primitives::transaction::TxVersion::V5, tx.consensus_branch_id(), tx.lock_time(), tx.expiry_height(), Some(vb.clone()), None, None, None,
         );
         let parts = vtx.digest(TxIdDigester);
         let si = zcash_transparent::sighash::SignableInput::from_parts(

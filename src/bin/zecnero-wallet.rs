@@ -53,9 +53,10 @@ struct Cli {
     /// own rule (Testnet: from its network upgrade).
     #[arg(long, global = true)]
     regtest_shielded_only: bool,
-    /// Regtest only: behave as on Mainnet, which is Orchard only, for a node run with
-    /// `orchard_only = true`: no Sapling payments, shields or change, and unified addresses with
-    /// an Orchard receiver only.
+    /// Regtest only: behave as on Mainnet, which is Orchard only at every height: no Sapling
+    /// payments, shields or change, and unified addresses with an Orchard receiver only. A
+    /// Regtest node with NU2 is Orchard only from its NU2 height, which the wallet reads from
+    /// the node without this.
     #[arg(long, global = true)]
     regtest_orchard_only: bool,
     #[command(subcommand)]
@@ -101,10 +102,11 @@ enum Cmd {
         new: bool,
     },
     /// Send AMOUNT ZMR to ADDRESS: a unified address (paid to its Orchard receiver) or, on the
-    /// Testnet, a Sapling address. Mainnet is Orchard only. Payments are shielded-only on
-    /// Mainnet, and on the Testnet from its network upgrade: transparent addresses then only
-    /// receive mined coins. Spends transparent funds, with shielded change, or shielded funds
-    /// (Orchard, and Sapling on the Testnet) with --from-shielded.
+    /// Testnet before NU2, a Sapling address. Mainnet, and the Testnet from NU2, are Orchard
+    /// only. Payments are shielded-only on Mainnet, and on the Testnet from its network upgrade
+    /// NU1: transparent addresses then only receive mined coins. Spends transparent funds, with
+    /// shielded change, or shielded funds (Orchard, and Sapling on the Testnet before NU2) with
+    /// --from-shielded.
     Send {
         address: String,
         /// Amount in ZMR, e.g. 1.5
@@ -120,7 +122,7 @@ enum Cmd {
         yes: bool,
     },
     /// Send all spendable transparent funds to ADDRESS (no change). ADDRESS must be a unified
-    /// (or, on the Testnet, Sapling) address where payments are shielded-only.
+    /// (or, on the Testnet before NU2, Sapling) address where payments are shielded-only.
     Sweep {
         address: String,
         /// Only sweep the coins of this wallet address (e.g. an imported key).
@@ -134,13 +136,14 @@ enum Cmd {
     /// Sync with the node now (normally every command that needs it does this).
     Sync,
     /// Show the Sapling (shielded) receive address. --new derives a fresh diversified one.
-    /// Testnet and Regtest only: Mainnet is Orchard only, use unified-address.
+    /// The Testnet before NU2 and Regtest only: Mainnet, and the Testnet from NU2, are Orchard
+    /// only, use unified-address.
     ZAddress {
         #[arg(long)]
         new: bool,
     },
     /// Show the unified address, the one to give payers: an Orchard receiver, plus a Sapling
-    /// one on the Testnet; never a transparent one. --new moves to fresh receivers.
+    /// one on the Testnet before NU2; never a transparent one. --new moves to fresh receivers.
     #[command(alias = "ua")]
     UnifiedAddress {
         #[arg(long)]
@@ -153,9 +156,17 @@ enum Cmd {
         /// Only shield the coins of this wallet address (e.g. an imported key).
         #[arg(long)]
         from: Option<String>,
-        /// orchard (default) or, on the Testnet, sapling.
+        /// orchard (default) or, on the Testnet before NU2, sapling.
         #[arg(long, default_value = "orchard")]
         pool: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Move every Sapling note into this wallet's Orchard address. On the Testnet Sapling
+    /// notes can be spent only before NU2: from NU2 the network is Orchard only and a Sapling
+    /// balance not moved can never be spent. Up to 150 notes per transaction; repeats until
+    /// none is left. Mined (transparent) coins are moved with `shield`.
+    MoveToOrchard {
         #[arg(long)]
         yes: bool,
     },
@@ -276,6 +287,7 @@ fn confirm(p: &SendPreview) -> Result<bool, WalletError> {
     let what = match (p.kind.as_str(), p.own_pool.as_str()) {
         ("shield", "orchard") => "Shield mined/transparent coins into this wallet's Orchard address",
         ("shield", _) => "Shield mined/transparent coins into this wallet's Sapling address",
+        ("move", _) => "Move Sapling notes into this wallet's Orchard address",
         ("shielded", _) if p.orchard_notes > 0 && p.orchard_notes == p.notes => "Send from shielded (Orchard) funds",
         ("shielded", _) if p.orchard_notes > 0 => "Send from shielded (Sapling and Orchard) funds",
         ("shielded", _) => "Send from shielded (Sapling) funds",
@@ -718,6 +730,19 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             println!("Pending change:    {} ZMR", format_zmr(b.pending_incoming));
             println!("Shielded (Sapling): {} ZMR spendable, {} ZMR pending", format_zmr(b.shielded_spendable), format_zmr(b.shielded_pending));
             println!("Shielded (Orchard): {} ZMR spendable, {} ZMR pending", format_zmr(b.orchard_spendable), format_zmr(b.orchard_pending));
+            if b.sapling_frozen > 0 {
+                println!(
+                    "Sapling, frozen:   {} ZMR (cannot be spent: Zecnero {network} is Orchard only{})",
+                    format_zmr(b.sapling_frozen),
+                    network.orchard_only_height().filter(|h| *h > 1).map(|h| format!(" from block {h}")).unwrap_or_default()
+                );
+            }
+            if let Some(h) = w.orchard_only_ahead().filter(|_| b.shielded_spendable > 0) {
+                println!(
+                    "  Move the Sapling balance to Orchard before block {h} (NU2), after which Sapling notes can never be \
+                     spent: zecnero-wallet move-to-orchard"
+                );
+            }
             println!("Total:             {} ZMR", format_zmr(b.total));
         }
         Cmd::History { limit } => {
@@ -812,6 +837,9 @@ fn run(cli: Cli) -> Result<(), WalletError> {
             if pool == zecnero_wallet::Pool::Orchard && p.own_pool != "orchard" {
                 eprintln!("Before the network upgrade NU1 coins are shielded into Sapling, not Orchard.");
             }
+            if let Some(h) = w.orchard_only_ahead().filter(|_| p.own_pool == "sapling") {
+                eprintln!("Sapling notes can be spent only until block {} (NU2 is at block {h}): then use move-to-orchard.", h - 1);
+            }
             if !yes && !confirm(&p)? {
                 println!("Cancelled.");
                 return Ok(());
@@ -823,6 +851,44 @@ fn run(cli: Cli) -> Result<(), WalletError> {
                     "Still immature: {} ZMR of mined coins; shield again from block {h}.",
                     format_zmr(z)
                 );
+            }
+        }
+        Cmd::MoveToOrchard { yes } => {
+            let mut moved = 0u32;
+            loop {
+                let p = match w.preview_move_to_orchard() {
+                    Ok(p) => p,
+                    Err(WalletError::InsufficientFunds { spendable, .. }) => {
+                        if spendable > 0 {
+                            println!(
+                                "{} ZMR of Sapling notes is worth less than the fee to move it, and stays in Sapling.",
+                                format_zmr(spendable)
+                            );
+                        } else if moved == 0 {
+                            println!("No Sapling notes to move.");
+                        }
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
+                if let Some(h) = w.orchard_only_ahead() {
+                    eprintln!(
+                        "Sapling notes can be spent until block {}: from block {h} (NU2) the network is Orchard only. This \
+                         transaction expires at block {}.",
+                        h - 1,
+                        p.expiry_height
+                    );
+                }
+                if !yes && !confirm(&p)? {
+                    println!("Cancelled.");
+                    return Ok(());
+                }
+                let s = w.confirm_send(&p)?;
+                moved += 1;
+                println!("Move sent. txid {}", s.txid);
+            }
+            if moved > 0 {
+                println!("{moved} move transaction(s) sent: the amounts are Orchard once mined (see `balance`).");
             }
         }
         Cmd::Rescan { birthday } => {

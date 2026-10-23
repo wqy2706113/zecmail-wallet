@@ -363,7 +363,7 @@ fn branch_id_section(network: Network, tool_version: &str) -> String {
         s += &format!("    0x{id:08X}{name} from height {h}\n");
     }
     if network == Network::Regtest {
-        s += "    NU1: from the node's configured height\n";
+        s += "    NU1, NU2: from the node's configured heights\n";
     }
     s
 }
@@ -534,9 +534,14 @@ mod tests {
             assert!(!kit.contains(&pair.join(" ")), "seed words in the kit");
         }
         assert!(!kit.contains(&hex::encode(k.secret().secret_bytes())));
-        // Mainnet is NU1 from block 1: the Genesis branch id must not appear.
-        assert!(kit.contains("0x02524D5A (NU1) from height 1\n"), "{kit}");
-        assert!(!kit.to_ascii_lowercase().contains("01524d5a"), "{kit}");
+        // Mainnet has one branch id from block 1, the vendored schedule's (NU1 or NU2, as the
+        // gate sets it in zecnerod): only that one appears, never the Genesis branch.
+        let id = u32::from(crate::params::branch_id_for(Network::Mainnet, 1));
+        let name = crate::params::upgrade_name(id).expect("a Zecnero upgrade");
+        assert!(kit.contains(&format!("0x{id:08X} ({name}) from height 1\n")), "{kit}");
+        for other in ["01524d5a", "02524d5a", "03524d5a"].into_iter().filter(|o| *o != format!("{id:08x}")) {
+            assert!(!kit.to_ascii_lowercase().contains(other), "{other}: {kit}");
+        }
         assert!(kit.contains("\"nextblock\""));
     }
 
@@ -545,7 +550,9 @@ mod tests {
         let ms = Multisig::from_pubkeys(1, &[keys::pubkey_of(&SecretKey::from_slice(&[7; 32]).unwrap())]).unwrap();
         let kit = recovery_kit(Network::Testnet, &ms, "9.9.9", None);
         let nu1 = crate::params::TESTNET_NU1_HEIGHT;
+        let nu2 = crate::params::TESTNET_NU2_HEIGHT;
         assert!(kit.contains("0x01524D5A (Genesis) from height 1\n"), "{kit}");
         assert!(kit.contains(&format!("0x02524D5A (NU1) from height {nu1}\n")), "{kit}");
+        assert!(kit.contains(&format!("0x03524D5A (NU2) from height {nu2}\n")), "{kit}");
     }
 }

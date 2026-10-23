@@ -131,23 +131,29 @@ pub(crate) fn probe(rpc: &Rpc, network: Network, check_genesis: bool) -> Result<
         .and_then(Value::as_u64)
         .map(|b| b as u32)
         .ok_or_else(|| WalletError::Internal("getblockchaininfo without blocks".into()))?;
-    // NU1's activation height as the node has it ("upgrades" keyed by branch id). Regtest takes
-    // it from the node (it is node configuration); on Mainnet and the Testnet it must equal
-    // the wallet's own, or the two would sign under different rules.
-    let node_nu1 = info
-        .get("upgrades")
-        .and_then(Value::as_object)
-        .and_then(|u| u.iter().find(|(k, _)| k.eq_ignore_ascii_case("02524d5a")))
-        .and_then(|(_, v)| v.get("activationheight").and_then(Value::as_u64))
-        .map(|h| h as u32);
+    // NU1's and NU2's activation heights as the node has them ("upgrades" keyed by branch id).
+    // Regtest takes them from the node (they are node configuration); on Mainnet and the
+    // Testnet each must equal the wallet's own, or the two would sign under different rules.
+    let node_height = |branch: &str| {
+        info.get("upgrades")
+            .and_then(Value::as_object)
+            .and_then(|u| u.iter().find(|(k, _)| k.eq_ignore_ascii_case(branch)))
+            .and_then(|(_, v)| v.get("activationheight").and_then(Value::as_u64))
+            .map(|h| h as u32)
+    };
+    let node_nu1 = node_height("02524d5a");
+    let node_nu2 = node_height("03524d5a");
     if network == Network::Regtest {
         crate::params::set_regtest_nu1_height(node_nu1);
-    } else if let Some(h) = node_nu1 {
-        let ours = if network == Network::Mainnet { 1 } else { crate::params::TESTNET_NU1_HEIGHT };
-        if h != ours {
-            return Err(WalletError::Internal(format!(
-                "the node activates NU1 at block {h}, this wallet at block {ours}; update the wallet or the node"
-            )));
+        crate::params::set_regtest_nu2_height(node_nu2);
+    } else {
+        for (name, node, ours) in [("NU1", node_nu1, network.nu1_height()), ("NU2", node_nu2, network.nu2_height())] {
+            if let Some(h) = node.filter(|h| Some(*h) != ours) {
+                let ours = ours.map(|o| format!("at block {o}")).unwrap_or_else(|| "never".into());
+                return Err(WalletError::Internal(format!(
+                    "the node activates {name} at block {h}, this wallet {ours}; update the wallet or the node"
+                )));
+            }
         }
     }
     // The node must be signing-compatible with us: its next block's branch id is the one this

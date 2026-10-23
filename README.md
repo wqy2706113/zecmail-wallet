@@ -2,7 +2,7 @@
 
 Command-line wallet and Rust library for Zecnero (ZMR). It holds your keys, scans for your coins and signs on your computer, and reaches the network through the public node, your own zecnerod, or a node URL you choose.
 
-Every Zecnero payment is shielded. Transparent outputs exist only in mining rewards, which must be shielded before they can be spent. Mainnet enforces this from block 1. The testnet enforces it from its network upgrade (NU1). Mainnet is also Orchard only: no Mainnet transaction can pay a Sapling address, so payments go to unified addresses (`nu1…`) with an Orchard receiver. The testnet keeps Sapling.
+Every Zecnero payment is shielded. Transparent outputs exist only in mining rewards, which must be shielded before they can be spent. Mainnet enforces this from block 1. The testnet enforces it from its network upgrade (NU1). Mainnet is also Orchard only: no Mainnet transaction can pay a Sapling address, so payments go to unified addresses (`nu1…`) with an Orchard receiver. The testnet becomes Orchard only at its network upgrade NU2: from then no transaction can spend or pay Sapling, so move any Sapling balance to Orchard before NU2 with `move-to-orchard`.
 
 [![License: MIT OR Apache-2.0](docs/badges/license.svg)](#license)
 [![Release 0.3.2](docs/badges/release.svg)](https://zecnero.org/wallets)
@@ -116,13 +116,13 @@ Wallet passphrase:
 42639de81d64e19a5d43c83ad8606eb47a53d1d462d459292e05cb03bf6cdf05      112 +6.25000000 ZMR coinbase
 ```
 
-These were recorded with 0.3.2 on a local Regtest node with NU1 from block 1 (a Regtest node has no peers, so `peers` is 0), which is why the addresses start with `nm` and `nuregtest`. The `status` output is from 0.2.1 as rebuilt on 2026-09-26, on a different Regtest node from the other commands. On Testnet the unified address starts with `nutest` and also has a Sapling receiver; on Mainnet with `nu`, Orchard only. The send pays another wallet's unified address. A block was mined between the shield and the next command, and again after the send. The passphrase was given on standard input, so the prompt and the typed `yes` are shown as a terminal shows them, and two addresses are shortened with `…`; nothing else was changed.
+These were recorded with 0.3.2 on a local Regtest node with NU1 from block 1 (a Regtest node has no peers, so `peers` is 0), which is why the addresses start with `nm` and `nuregtest`. The `status` output is from 0.2.1 as rebuilt on 2026-09-26, on a different Regtest node from the other commands. On Testnet the unified address starts with `nutest` and, before NU2, also has a Sapling receiver; on Mainnet with `nu`, Orchard only. The send pays another wallet's unified address. A block was mined between the shield and the next command, and again after the send. The passphrase was given on standard input, so the prompt and the typed `yes` are shown as a terminal shows them, and two addresses are shortened with `…`; nothing else was changed.
 
 ## Status
 
 | | |
 |---|---|
-| **Works today** | Transparent, Sapling and Orchard from one 24-word seed, and a unified address (`nutest1…`) with Orchard and Sapling receivers and no transparent one. Balances, history, shielding mined coins into Orchard in one step (`shield`), sends to unified and Sapling addresses, memos (up to 512 bytes, shielded recipients only), importing a `zecnero-keygen` key, restore with a birthday height, rescan, and the exchange tooling (viewing keys, watch-only wallets, deposits, withdrawals, `serve`). Mainnet's rules are in: Orchard only (no Sapling addresses, sends or change; unified addresses with an Orchard receiver only; viewing keys with the Orchard part only), coin type 8733. New wallets use the public node at node.zecnero.org by default; your own zecnerod or another node URL work too. There is no light server: the wallet downloads whole blocks and finds its notes itself. |
+| **Works today** | Transparent, Sapling and Orchard from one 24-word seed, and a unified address (`nutest1…`) with Orchard and Sapling receivers and no transparent one. Balances, history, shielding mined coins into Orchard in one step (`shield`), sends to unified and Sapling addresses, memos (up to 512 bytes, shielded recipients only), importing a `zecnero-keygen` key, restore with a birthday height, rescan, and the exchange tooling (viewing keys, watch-only wallets, deposits, withdrawals, `serve`). Mainnet's rules are in: Orchard only (no Sapling addresses, sends or change; unified addresses with an Orchard receiver only; viewing keys with the Orchard part only), coin type 8733. The Testnet's NU2 is in: branch id `0x03524D5A` and the same Orchard-only rules from NU2, with `move-to-orchard` to move a Sapling balance to Orchard before it. New wallets use the public node at node.zecnero.org by default; your own zecnerod or another node URL work too. There is no light server: the wallet downloads whole blocks and finds its notes itself. |
 | **Not yet** | Mainnet: not launched. |
 | **Network** | Testnet only. Testnet coins have no value. |
 
@@ -246,13 +246,14 @@ Replace `Ubuntu-22.04` with your distro name (`wsl -l`) and `you` with your WSL 
 | `import [--label L]` | Import a WIF key printed by `zecnero-keygen` |
 | `addresses` | List transparent addresses with their derivation paths |
 | `receive [--new]` (`mining-address`) | Transparent mining address, coinbase only: for block rewards from your miner or a pool |
-| `z-address [--new]` | Sapling receive address; `--new` gives a fresh diversified one. Testnet only |
-| `unified-address [--new]` (`ua`) | Unified address, the one to give payers: Orchard (and Sapling on the Testnet) receivers, no transparent one |
+| `z-address [--new]` | Sapling receive address; `--new` gives a fresh diversified one. Testnet before NU2 only |
+| `unified-address [--new]` (`ua`) | Unified address, the one to give payers: Orchard (and Sapling on the Testnet before NU2) receivers, no transparent one |
 | `balance` | Spendable, immature, must-be-shielded, pending and shielded amounts |
 | `history [--limit N]` | Recent transactions and memos (default 20) |
 | `send ADDRESS AMOUNT [--memo M] [--from-shielded] [--yes]` | Send; shows a preview and asks for `yes` unless `--yes` |
 | `sweep ADDRESS [--from A] [--yes]` | Send all spendable transparent funds |
-| `shield [--from A] [--pool orchard\|sapling] [--yes]` | Move mature mined coins and other transparent coins into your Orchard address in one step (`--pool sapling` on the Testnet only). Coins still immature are named with the block they can be shielded in |
+| `shield [--from A] [--pool orchard\|sapling] [--yes]` | Move mature mined coins and other transparent coins into your Orchard address in one step (`--pool sapling` on the Testnet before NU2 only). Coins still immature are named with the block they can be shielded in |
+| `move-to-orchard [--yes]` | Move every Sapling note into your Orchard address (up to 150 notes per transaction, repeated until none is left). On the Testnet Sapling notes can be spent only before NU2: a Sapling balance not moved by then can never be spent |
 | `rescan [--birthday H]` | Drop the shielded scan state and scan again |
 | `status` | Node status as JSON, and how far the wallet has scanned |
 | `sync` | Bring the wallet up to date now (other commands do this when they need it) |
@@ -262,7 +263,7 @@ Replace `Ubuntu-22.04` with your distro name (`wsl -l`) and `you` with your WSL 
 | `deposits [--cursor C] [--minconf N]`, `received ADDRESS` | Exchanges: deposits after a cursor, per-address receive history (`--json` everywhere) |
 | `serve [--listen A] [--token-file F]` | Exchanges and pools: a local JSON-RPC server (bearer token) for deposits, balances, withdrawals and shielding mined coins |
 
-Mined coins must be shielded before they can be spent. That is the Mainnet rule, and the Testnet's since its network upgrade (NU1). Before NU1, `--testnet-allow-unshielded-coinbase` lifted it for one command on the Testnet. On Regtest, `--regtest-orchard-only` gives a wallet Mainnet's Orchard-only rule, for a node run with `orchard_only = true`.
+Mined coins must be shielded before they can be spent. That is the Mainnet rule, and the Testnet's since its network upgrade (NU1). Before NU1, `--testnet-allow-unshielded-coinbase` lifted it for one command on the Testnet. On Regtest, `--regtest-orchard-only` gives a wallet Mainnet's Orchard-only rule at every height; a Regtest node with NU2 is Orchard only from its NU2 height, which the wallet reads from the node.
 
 Exchanges and custodians: see [docs/exchange-integration.md](docs/exchange-integration.md) (watch-only deposit service, attribution, reorg-safe polling, withdrawals, confirmations).
 
@@ -326,7 +327,7 @@ Keys come from one BIP-39 seed of 24 words:
 - Orchard: ZIP-32 `m_Orchard/32'/coin'/0'`.
 - `coin` is 1 on Testnet and Regtest, and 8733 (the SLIP-44 coin type) on Mainnet.
 
-Transactions are v5, signed for the consensus branch id of the block they will be mined in (`0x02524D5A`, NU1, on Mainnet from height 1 and on the Testnet from NU1; `0x01524D5A` on the Testnet before NU1), with ZIP-317 fees. Shielded sends need the Sapling parameters (about 51 MB). The wallet looks for them in `~/.zcash-params` (Linux) or `%APPDATA%\ZcashParams` (Windows), then in `<data dir>/zecnero-wallet/params`, then beside the executable. If they are missing it downloads `sapling-spend.params` and `sapling-output.params` from <https://downloads.zecnero.org/> into `<data dir>/zecnero-wallet/params`, and uses them only if their BLAKE2b-512 hashes match the ones pinned in `zcash_proofs` 0.30.
+Transactions are v5, signed for the consensus branch id of the block they will be mined in (it changes at network upgrades: on the Testnet `0x01524D5A` before NU1, `0x02524D5A` from NU1 and `0x03524D5A` from NU2; on Mainnet one id from height 1, `0x02524D5A` (NU1) or `0x03524D5A` (NU2), as the node release sets it), with ZIP-317 fees. Shielded sends need the Sapling parameters (about 51 MB). The wallet looks for them in `~/.zcash-params` (Linux) or `%APPDATA%\ZcashParams` (Windows), then in `<data dir>/zecnero-wallet/params`, then beside the executable. If they are missing it downloads `sapling-spend.params` and `sapling-output.params` from <https://downloads.zecnero.org/> into `<data dir>/zecnero-wallet/params`, and uses them only if their BLAKE2b-512 hashes match the ones pinned in `zcash_proofs` 0.30.
 
 Wallet files live in the data directory, one per network (`testnet.wallet`, `regtest.wallet`, `mainnet.wallet`), with a `.lock` file next to each:
 

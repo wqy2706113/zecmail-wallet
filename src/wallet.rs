@@ -177,7 +177,11 @@ pub struct Balance {
     /// Orchard change (and shielded amounts) of our own unconfirmed sends (v4).
     #[serde(default)]
     pub orchard_pending: Zatoshis,
-    /// Everything: transparent parts plus shielded parts.
+    /// Sapling notes that can never be spent: the network is Orchard only from the next block
+    /// (the Testnet from NU2). Not in `shielded_spendable` or `total` (v4.4).
+    #[serde(default)]
+    pub sapling_frozen: Zatoshis,
+    /// Everything that can still be spent: transparent parts plus shielded parts.
     pub total: Zatoshis,
 }
 
@@ -215,8 +219,9 @@ pub struct SendPreview {
     pub dust_added_to_fee: Zatoshis,
     pub is_sweep: bool,
     pub expiry_height: u32,
-    /// "transparent", "shield" (mined/transparent coins into a shielded pool) or
-    /// "shielded" (spends shielded notes). v2.1.
+    /// "transparent", "shield" (mined/transparent coins into a shielded pool), "shielded"
+    /// (spends shielded notes) or "move" (Sapling notes into the wallet's own Orchard address,
+    /// `preview_move_to_orchard`, v4.4). v2.1.
     #[serde(default)]
     pub kind: String,
     /// Memo text for a Sapling recipient. v2.1.
@@ -890,14 +895,42 @@ impl Wallet {
         Ok(())
     }
 
-    /// Whether a payment built now may use Sapling (API v4.3): never on Mainnet, which is
-    /// Orchard only from height 1; always on the Testnet; on Regtest unless
-    /// `set_orchard_only(true)`. Where it may not, a Sapling address and a unified address
-    /// without an Orchard receiver are refused with `OrchardOnly`, shields and change go to
-    /// Orchard, Sapling notes are not spent, unified addresses carry only an Orchard receiver
-    /// and `sapling_address` is refused.
+    /// Whether a payment built now may use Sapling (API v4.3; a height gate since v4.4): never
+    /// on Mainnet, which is Orchard only from height 1; on the Testnet while the next block is
+    /// below NU2 (`params::TESTNET_NU2_HEIGHT`); on Regtest below the node's NU2 height, and
+    /// not at all with `set_orchard_only(true)`. Where it may not, a Sapling address and a
+    /// unified address without an Orchard receiver are refused with `OrchardOnly`, shields and
+    /// change go to Orchard, Sapling notes are not spent (the balance shows them as
+    /// `sapling_frozen`), unified addresses carry only an Orchard receiver and
+    /// `sapling_address` is refused.
     pub fn sapling_allowed(&self) -> bool {
         !self.force_orchard_only && self.data.network.sapling_allowed_at(self.chain_tip() + 1)
+    }
+
+    /// The first block from which this wallet's network is Orchard only, when it is still
+    /// ahead (the Testnet before NU2, a Regtest node with NU2): until then Sapling notes can
+    /// be spent, and `preview_move_to_orchard` moves them. `None` once it is reached, where
+    /// there is none, and on Mainnet. API v4.4.
+    pub fn orchard_only_ahead(&self) -> Option<u32> {
+        if !self.sapling_allowed() {
+            return None;
+        }
+        self.data.network.orchard_only_height().filter(|h| *h > self.chain_tip() + 1)
+    }
+
+    /// " from block H (NU2)" where the network became Orchard only at an upgrade, for messages.
+    fn orchard_only_since(&self) -> String {
+        match self.data.network.orchard_only_height() {
+            Some(h) if h > 1 && !self.force_orchard_only => format!(" from block {h} (NU2)"),
+            _ => String::new(),
+        }
+    }
+
+    /// Where change goes when the payment does not decide it: Sapling only while the network
+    /// allows Sapling and has no Orchard-only height ahead, so that no new Sapling note is
+    /// made that would be frozen at NU2. Before NU1 change cannot go to Orchard.
+    fn sapling_change(&self) -> bool {
+        self.sapling_allowed() && (!self.orchard_active() || self.data.network.orchard_only_height().is_none())
     }
 
     /// The unified address prefix of this wallet's network, for messages.
@@ -911,10 +944,19 @@ impl Wallet {
 
     fn refuse_sapling_recipient(&self, to: &str) -> WalletError {
         WalletError::OrchardOnly(format!(
-            "{to} has no Orchard receiver. Zecnero {} is Orchard only: no transaction can pay a Sapling address. Ask \
+            "{to} has no Orchard receiver. Zecnero {} is Orchard only{}: no transaction can pay a Sapling address. Ask \
              for a unified address ({}) instead.",
             self.data.network,
+            self.orchard_only_since(),
             self.unified_hint()
+        ))
+    }
+
+    fn refuse_sapling_shield(&self) -> WalletError {
+        WalletError::OrchardOnly(format!(
+            "Zecnero {} is Orchard only{}: mined coins are shielded into Orchard (shield without --pool)",
+            self.data.network,
+            self.orchard_only_since()
         ))
     }
 
@@ -999,6 +1041,22 @@ impl Wallet {
         }
         crate::params::expiry_for(self.data.network, target, transparent_outputs)
             .ok_or_else(|| self.refuse_transparent_recipient("this payment"))
+    }
+
+    /// `expiry_for` for a shielded plan, capped below the Orchard-only height when it spends or
+    /// creates a Sapling note (`params::sapling_expiry`), or refused from that height.
+    fn shielded_expiry_for(&self, target: u32, plan: &crate::shield::ShieldedPlan) -> Result<u32> {
+        let expiry = self.expiry_for(target, plan_has_t_out(plan))?;
+        if !plan_uses_sapling(plan) {
+            return Ok(expiry);
+        }
+        crate::params::sapling_expiry(self.data.network, target, expiry).ok_or_else(|| {
+            WalletError::OrchardOnly(format!(
+                "this payment spends or creates a Sapling note, and Zecnero {} is Orchard only{}; preview it again",
+                self.data.network,
+                self.orchard_only_since()
+            ))
+        })
     }
 
     fn refuse_transparent_recipient(&self, to: &str) -> WalletError {
@@ -1451,8 +1509,9 @@ impl Wallet {
 
     fn no_sapling_address(&self) -> WalletError {
         WalletError::OrchardOnly(format!(
-            "Zecnero {} is Orchard only and has no Sapling addresses: give payers the unified address ({}) instead",
+            "Zecnero {} is Orchard only{} and has no Sapling addresses: give payers the unified address ({}) instead",
             self.data.network,
+            self.orchard_only_since(),
             self.unified_hint()
         ))
     }
@@ -1659,7 +1718,12 @@ impl Wallet {
             }
         }
         b.pending_incoming = self.data.pending.iter().map(|p| p.change).sum();
-        b.shielded_spendable = self.spendable_notes().iter().map(|n| n.value).sum();
+        let sapling: Zatoshis = self.spendable_notes().iter().map(|n| n.value).sum();
+        if self.sapling_allowed() {
+            b.shielded_spendable = sapling;
+        } else {
+            b.sapling_frozen = sapling;
+        }
         b.shielded_pending = self.data.pending.iter().map(|p| p.shielded_change).sum();
         b.orchard_spendable = self.spendable_orchard_notes().iter().map(|n| n.value).sum();
         b.orchard_pending = self.data.pending.iter().map(|p| p.orchard_change).sum();
@@ -2052,6 +2116,66 @@ impl Wallet {
         self.shield_impl(Some(from.trim().to_string()), pool, tx::MAX_INPUTS)
     }
 
+    /// Moves Sapling notes into this wallet's own Orchard address (API v4.4): every spendable
+    /// Sapling note, largest first, at most `tx::MAX_INPUTS` in one transaction, with no
+    /// Sapling output of value and no change (`kind` "move", `own_pool` "orchard"). From the
+    /// Testnet's NU2 no transaction may spend a Sapling note, so a Sapling balance not moved
+    /// before it can never be spent; this is the way to move it. The transaction expires below
+    /// NU2 (`params::sapling_expiry`). Notes it spends are locked once it is signed, so calling
+    /// this again (without waiting for a block) moves the next ones;
+    /// `balance().shielded_spendable` is 0 once every note is on its way. Refused with
+    /// `InsufficientFunds` when there is nothing to move, with `OrchardOnly` from NU2, and
+    /// before NU1 (no Orchard yet). Confirm with `confirm_send`, or `sign_send` + `broadcast`.
+    pub fn preview_move_to_orchard(&mut self) -> Result<SendPreview> {
+        self.require_spend("moving notes needs a spending key")?;
+        self.sync_if_auto()?;
+        self.check_send_gate()?;
+        let plan = self.move_plan(self.spendable_notes())?;
+        let own = self.own_address(crate::shield::Pool::Orchard);
+        self.make_shielded_preview(&own, plan, "move", true)
+    }
+
+    /// The plan of `preview_move_to_orchard` for the next block, over `notes`: the largest
+    /// `tx::MAX_INPUTS` of them into one Orchard output, less the ZIP-317 fee.
+    fn move_plan(&self, mut notes: Vec<crate::sapling::NoteRec>) -> Result<crate::shield::ShieldedPlan> {
+        if !self.sapling_allowed() {
+            return Err(WalletError::OrchardOnly(format!(
+                "Zecnero {} is Orchard only{}: Sapling notes can no longer be spent, so they cannot be moved",
+                self.data.network,
+                self.orchard_only_since()
+            )));
+        }
+        if !self.orchard_active() {
+            return Err(self.refuse_orchard_before_nu1("moving to Orchard"));
+        }
+        notes.sort_by(|a, b| b.value.cmp(&a.value).then(a.nullifier.cmp(&b.nullifier)));
+        notes.truncate(tx::MAX_INPUTS);
+        if notes.is_empty() {
+            return Err(WalletError::InsufficientFunds { needed: 1, spendable: 0 });
+        }
+        let total: u64 = notes.iter().map(|n| n.value).sum();
+        let target = self.chain_tip() + 1;
+        let shape = crate::shield::Shape { sapling_spends: notes.len(), orchard_outputs: 1, ..Default::default() };
+        let fee = crate::shield::zip317_fee(self.data.network, target, &shape)?;
+        if total < fee + tx::DUST {
+            return Err(WalletError::InsufficientFunds { needed: fee + tx::DUST, spendable: total });
+        }
+        if fee > tx::FEE_CAP {
+            return Err(WalletError::FeeCapExceeded { fee, cap: tx::FEE_CAP });
+        }
+        Ok(crate::shield::ShieldedPlan {
+            t_inputs: vec![],
+            notes: notes.iter().map(|n| crate::shield::NoteRecKey { nullifier: n.nullifier.clone(), value: n.value }).collect(),
+            orchard_notes: vec![],
+            recipient: None,
+            amount: total - fee,
+            more: vec![],
+            change: 0,
+            fee,
+            own_pool: crate::shield::Pool::Orchard,
+        })
+    }
+
     pub(crate) fn shield_impl(
         &mut self,
         from: Option<String>,
@@ -2060,13 +2184,14 @@ impl Wallet {
     ) -> Result<SendPreview> {
         self.require_spend("shielding needs a spending key")?;
         if pool == crate::shield::Pool::Sapling && !self.sapling_allowed() {
-            return Err(WalletError::OrchardOnly(format!(
-                "Zecnero {} is Orchard only: mined coins are shielded into Orchard (shield without --pool)",
-                self.data.network
-            )));
+            return Err(self.refuse_sapling_shield());
         }
         self.sync_if_auto()?;
         self.check_send_gate()?;
+        // Again for the tip the sync found, which may be past the Orchard-only height.
+        if pool == crate::shield::Pool::Sapling && !self.sapling_allowed() {
+            return Err(self.refuse_sapling_shield());
+        }
         // Before NU1 a shield to Orchard goes to Sapling (the preview's `own_pool` says which),
         // except where there is no Sapling to go to.
         let pool = if pool == crate::shield::Pool::Orchard && !self.orchard_active() { crate::shield::Pool::Sapling } else { pool };
@@ -2282,8 +2407,8 @@ impl Wallet {
         loop {
             // Change goes where the spent shielded value came from: Orchard if any Orchard
             // note is spent, or if no Sapling note is spent and Orchard is paid. Always
-            // Orchard where the network has no Sapling.
-            plan.own_pool = if !self.sapling_allowed()
+            // Orchard where the network has no Sapling, or will have none from NU2.
+            plan.own_pool = if !self.sapling_change()
                 || !plan.orchard_notes.is_empty()
                 || (plan.notes.is_empty() && pays_orchard)
             {
@@ -2376,7 +2501,7 @@ impl Wallet {
                 + plan.orchard_notes.iter().map(|n| n.value).sum::<u64>(),
             dust_added_to_fee: 0,
             is_sweep,
-            expiry_height: self.expiry_for(target_height, plan_has_t_out(&plan))?,
+            expiry_height: self.shielded_expiry_for(target_height, &plan)?,
             kind: kind.to_string(),
             memo,
             notes: (plan.notes.len() + plan.orchard_notes.len()) as u32,
@@ -2544,11 +2669,12 @@ impl Wallet {
                 let sapling_allowed = self.sapling_allowed();
                 if plan_uses_sapling(&plan) && !sapling_allowed {
                     return Err(WalletError::OrchardOnly(format!(
-                        "this payment spends or creates a Sapling note, and Zecnero {} is Orchard only; preview it again",
-                        self.data.network
+                        "this payment spends or creates a Sapling note, and Zecnero {} is Orchard only{}; preview it again",
+                        self.data.network,
+                        self.orchard_only_since()
                     )));
                 }
-                let expiry = self.expiry_for(target, plan_has_t_out(&plan))?;
+                let expiry = self.shielded_expiry_for(target, &plan)?;
                 let state = self.data.sapling.as_ref().expect("set");
                 let anchor = state.anchor()?;
                 let orchard_anchor = state.orchard_anchor()?;
@@ -3027,6 +3153,171 @@ mod tests {
         assert!(!r.validate_address(&z).can_withdraw_to);
         r.set_orchard_only(false).unwrap();
         assert!(r.sapling_allowed() && r.sapling_address().is_ok());
+    }
+
+    /// A Sapling note record for unit tests that never build a transaction.
+    fn sapling_note(i: u8, value: u64, height: u32) -> crate::sapling::NoteRec {
+        crate::sapling::NoteRec {
+            txid: format!("{i:02x}").repeat(32),
+            output_index: 0,
+            height,
+            value,
+            internal: false,
+            recipient: String::new(),
+            rseed: String::new(),
+            nullifier: hex::encode([i; 32]),
+            memo: String::new(),
+            witness: String::new(),
+            spent_in: None,
+            spent_height: None,
+        }
+    }
+
+    /// Scan state at `height` holding `notes`.
+    fn scanned_with(w: &mut Wallet, height: u32, notes: Vec<crate::sapling::NoteRec>) {
+        w.data.transparent.height = height;
+        w.data.sapling.as_mut().unwrap().tip = Some(crate::sapling::ScanPoint {
+            height,
+            block_hash: String::new(),
+            tree: String::new(),
+            notes,
+            orchard_tree: String::new(),
+            orchard_notes: vec![],
+        });
+    }
+
+    /// The Testnet is Orchard only from NU2 (API v4.4). With the next block at NU2: Sapling
+    /// recipients (a Sapling address, a unified address without Orchard), Sapling shields,
+    /// Sapling and Sapling-only deposit addresses are refused, saying from which block; the
+    /// unified address loses its Sapling receiver; Sapling notes are frozen, not spendable.
+    /// One block earlier all of it is still allowed. Fails if Sapling is allowed from NU2.
+    #[test]
+    fn testnet_is_orchard_only_from_nu2() {
+        let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let net = Network::Testnet;
+        let nu2 = crate::params::TESTNET_NU2_HEIGHT;
+        let (mut w, _) = Wallet::create(&dir.path().join("t.wallet"), "pw", net, offline(net)).unwrap();
+        let z = sapling_address_of(net);
+        let zu = sapling_only_unified(net);
+        let orchard_only = |r: &Result<SendPreview>| matches!(r, Err(WalletError::OrchardOnly(_)));
+
+        // Next block NU2 - 1: Sapling as before, and NU2 is ahead.
+        scanned_with(&mut w, nu2 - 2, vec![sapling_note(1, 300_000_000, 10)]);
+        assert!(w.sapling_allowed());
+        assert_eq!(w.orchard_only_ahead(), Some(nu2));
+        assert_eq!(receivers(&w, &w.unified_address().unwrap().address), (true, true, false));
+        assert!(w.sapling_address().is_ok());
+        for to in [&z, &zu] {
+            assert!(!orchard_only(&w.preview_send_shielded(to, 100_000_000, None)), "{to}");
+        }
+        let b = w.local_balance();
+        assert_eq!((b.shielded_spendable, b.sapling_frozen, b.total), (300_000_000, 0, 300_000_000));
+
+        // Next block NU2: Orchard only.
+        scanned_with(&mut w, nu2 - 1, vec![sapling_note(1, 300_000_000, 10)]);
+        assert!(!w.sapling_allowed());
+        assert_eq!(w.orchard_only_ahead(), None);
+        for to in [&z, &zu] {
+            assert!(orchard_only(&w.preview_send(to, 100_000_000)), "{to}");
+            assert!(orchard_only(&w.preview_send_shielded(to, 100_000_000, None)), "{to}");
+            assert!(orchard_only(&w.preview_sweep(to)), "{to}");
+            assert!(
+                orchard_only(&w.preview_send_many_shielded(&[Payment { to: to.clone(), amount: 100_000_000, memo: None }])),
+                "{to}"
+            );
+            assert!(!w.validate_address(to).can_withdraw_to, "{to}");
+        }
+        let e = w.preview_send_shielded(&z, 100_000_000, None).unwrap_err().to_string();
+        assert!(e.contains(&format!("Orchard only from block {nu2} (NU2)")) && e.contains("nutest1"), "{e}");
+        assert!(orchard_only(&w.preview_shield_to(crate::shield::Pool::Sapling)));
+        assert!(matches!(w.move_plan(w.spendable_notes()), Err(WalletError::OrchardOnly(_))));
+        assert!(matches!(w.sapling_address(), Err(WalletError::OrchardOnly(_))));
+        assert!(matches!(w.new_sapling_address(), Err(WalletError::OrchardOnly(_))));
+        assert_eq!(receivers(&w, &w.unified_address().unwrap().address), (true, false, false));
+        assert!(matches!(
+            w.new_deposit_address(crate::exchange::DepositAddressKind::Sapling, None),
+            Err(WalletError::OrchardOnly(_))
+        ));
+        // The Sapling note is frozen: neither spendable nor counted.
+        let b = w.local_balance();
+        assert_eq!((b.shielded_spendable, b.sapling_frozen, b.total), (0, 300_000_000, 0));
+        assert!(w.sapling_notes_now().is_empty());
+        // The Sapling viewing keys stay, for the history before NU2.
+        assert!(w.export_viewing_keys("pw").unwrap().sapling_extfvk.is_some());
+    }
+
+    /// Change and the move to Orchard before Regtest NU2 (NU1 at 2, NU2 at 160). Change goes
+    /// to Orchard once an Orchard-only height is known, so no new Sapling note is made that
+    /// NU2 would freeze; `move_plan` takes every Sapling note into one Orchard output with no
+    /// Sapling output of value, and its preview expires below NU2. From NU2 nothing moves.
+    #[test]
+    fn move_to_orchard_before_nu2() {
+        use crate::shield::{PlannedPayment, Pool, Recipient};
+        let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let net = Network::Regtest;
+        let (mut w, _) = Wallet::create(&dir.path().join("r.wallet"), "pw", net, offline(net)).unwrap();
+        crate::params::set_regtest_nu1_height(Some(2));
+        crate::params::set_regtest_nu2_height(None);
+        let notes: Vec<_> = (1..=5u8).map(|i| sapling_note(i, u64::from(i) * 10_000_000, 10)).collect();
+        scanned_with(&mut w, 120, notes.clone());
+        let ua = w.unified_address().unwrap().address;
+        let z = sapling_address_of(net);
+        let pay = |to: Recipient| vec![PlannedPayment { recipient: to, amount: 5_000_000 }];
+        let to_z = Recipient::Sapling { address: z.clone(), memo_hex: String::new() };
+        let to_o = Recipient::Orchard { address: ua.clone(), memo_hex: String::new() };
+
+        // No NU2 on the node: a Sapling-to-Sapling payment keeps Sapling change.
+        let plan = w.select_shielded_payments(&[], &notes, &[], pay(to_z.clone())).unwrap();
+        assert_eq!(plan.own_pool, Pool::Sapling);
+        // NU2 at 160: change goes to Orchard, even paying Sapling from Sapling.
+        crate::params::set_regtest_nu2_height(Some(160));
+        assert_eq!(w.orchard_only_ahead(), Some(160));
+        for to in [to_z, to_o] {
+            let plan = w.select_shielded_payments(&[], &notes, &[], pay(to.clone())).unwrap();
+            assert!(plan.change > 0);
+            assert_eq!(plan.own_pool, Pool::Orchard, "{to:?}");
+        }
+
+        // The move: every note, one Orchard output, the ZIP-317 fee of 5 Sapling spends and 2
+        // Orchard actions (25,000 + 10,000), nothing to Sapling.
+        let plan = w.move_plan(notes.clone()).unwrap();
+        let total: u64 = notes.iter().map(|n| n.value).sum();
+        assert_eq!(plan.notes.len(), notes.len());
+        assert!(notes.iter().all(|n| plan.notes.iter().any(|k| k.nullifier == n.nullifier)));
+        let shape = plan.shape();
+        assert_eq!((shape.sapling_spends, shape.sapling_outputs, shape.orchard_outputs, shape.t_outputs), (5, 0, 1, 0));
+        assert_eq!((plan.own_pool, plan.recipient.clone(), plan.change), (Pool::Orchard, None, 0));
+        assert_eq!((plan.fee, plan.amount), (35_000, total - 35_000));
+        let own = w.own_address(Pool::Orchard);
+        let p = w.make_shielded_preview(&own, plan, "move", true).unwrap();
+        assert_eq!((p.kind.as_str(), p.own_pool.as_str(), p.notes, p.orchard_notes), ("move", "orchard", 5, 0));
+        assert_eq!(p.expiry_height, 159, "a move built for block 121 expires below NU2");
+        // Close to NU2 the expiry is capped below it.
+        scanned_with(&mut w, 150, notes.clone());
+        let plan = w.move_plan(notes.clone()).unwrap();
+        assert_eq!(w.make_shielded_preview(&own, plan, "move", true).unwrap().expiry_height, 159);
+        // More notes than one transaction takes: the largest MAX_INPUTS.
+        let many: Vec<_> = (1..=(tx::MAX_INPUTS as u32 + 3)).map(|i| {
+            let mut n = sapling_note(0, 100_000 + u64::from(i), 10);
+            n.nullifier = format!("{i:064x}");
+            n
+        }).collect();
+        let plan = w.move_plan(many).unwrap();
+        assert_eq!(plan.notes.len(), tx::MAX_INPUTS);
+        assert!(plan.notes.iter().all(|k| k.value > 100_003));
+        // Nothing to move, or worth less than the fee.
+        assert!(matches!(w.move_plan(vec![]), Err(WalletError::InsufficientFunds { spendable: 0, .. })));
+        assert!(matches!(w.move_plan(vec![sapling_note(9, 9_000, 10)]), Err(WalletError::InsufficientFunds { spendable: 9_000, .. })));
+        // From NU2 (next block 160) Sapling notes can no longer be spent.
+        scanned_with(&mut w, 159, notes.clone());
+        assert!(matches!(w.move_plan(notes), Err(WalletError::OrchardOnly(_))));
+        // Before NU1 there is no Orchard to move to.
+        crate::params::set_regtest_nu2_height(None);
+        crate::params::set_regtest_nu1_height(Some(500));
+        assert!(matches!(w.move_plan(vec![sapling_note(1, 300_000_000, 10)]), Err(WalletError::Refused(_))));
+        crate::params::set_regtest_nu1_height(None);
     }
 
     #[test]
