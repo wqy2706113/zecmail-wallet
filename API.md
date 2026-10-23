@@ -292,9 +292,11 @@ Otherwise `WalletError::NotSynced(reason)`.
   derived and persisted to disk **before** the transaction is broadcast.
 - Fee is ZIP-317 (`5000 * max(2, max(inputs, outputs))` zats for P2PKH) and is
   hard-capped at 0.01 ZMR (`FEE_CAP`); a preview above the cap is refused.
-- Outputs below the node's dust threshold are refused. Change below it is neither
-  made nor added to the fee: the wallet spends another note or coin, or refuses the
-  payment when none is left (v4.4).
+- Outputs below the node's dust threshold are refused. No remainder is ever added to
+  the fee (v4.4): shielded change is kept as a note however small (notes have no dust
+  rule); transparent change below the threshold, or a remainder that does not pay for
+  a change output, makes the wallet spend another note or coin, or refuse the payment
+  when none is left.
 - Transactions are v5 with the consensus branch ID for the block they target,
   `params::branch_id_for(network, tip + 1)`: 0x03524D5A (NU2) on Mainnet from height 1;
   on the Testnet 0x01524D5A below `TESTNET_NU1_HEIGHT`, 0x02524D5A from it and 0x03524D5A
@@ -705,10 +707,12 @@ Otherwise `WalletError::NotSynced(reason)`.
     `preview_send_many_shielded(&[Payment])` pay a unified address through its Orchard
     receiver (memo included); from NU2 a Sapling address, or a unified address without an
     Orchard receiver, is refused with `OrchardOnly`.
-  - Change below the dust limit (54 zats) is neither made nor added to the fee: a wallet send
-    spends another note or coin, and with none left is refused with `Refused`, saying how much
-    more or less to pay. Wallet sends pay exactly the ZIP-317 fee; `dust_added_to_fee` is
-    always 0.
+  - No remainder is added to the fee: wallet sends pay exactly the ZIP-317 fee, and
+    `dust_added_to_fee` is always 0. Shielded change is kept as a note however small, below
+    the transparent dust limit (54 zats) too. A remainder that is more than the fee without
+    change but does not pay for the change output's action, and transparent change below the
+    dust limit, make the send spend another note or coin; with none left it is refused with
+    `Refused`, saying how much more or less to pay.
   - Multisig: `multisig_expiry` caps below the next branch change after the target (NU1 or
     NU2); new `Pst` field `regtest_nu2_height` (serde default, omitted when unset);
     `multisig::check_orchard_only`: `create` and `review` refuse a Sapling output that could be

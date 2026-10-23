@@ -132,6 +132,15 @@ pub(crate) fn change_below_dust(more: u64, less: u64) -> WalletError {
     ))
 }
 
+/// As [`change_below_dust`], for a shielded payment whose remainder is more than the fee without
+/// change but less than the fee with a change output. `less` leaves change of at least 1 zat.
+pub(crate) fn change_unaffordable(more: u64, less: u64) -> WalletError {
+    WalletError::Refused(format!(
+        "the remainder does not pay the fee of a change output and no other input can be added; \
+         pay {more} zats more (no change) or at least {less} zats less"
+    ))
+}
+
 fn finish(p: Plan) -> Result<Plan> {
     check_plan(&p)?;
     Ok(p)
