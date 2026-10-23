@@ -555,3 +555,92 @@ fn mainnet_spends_to_sapling_are_refused() {
         assert!(matches!(e, WalletError::Refused(ref m) if m.contains("Orchard only")), "tip {tip}: {e}");
     }
 }
+
+/// Every screen that shows a spend (`create`, `sign` before the seed or key is typed,
+/// `combine`, `inspect`, `broadcast`) names the consensus branch id the spend is signed for,
+/// its upgrade and the block it is the network's id for: ZIP 244 commits every sighash to it,
+/// so the offline signer checks it like the amounts.
+#[test]
+fn review_shows_the_branch_id() {
+    let _g = crate::params::REGTEST_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    crate::params::set_regtest_nu1_height(None);
+    let (_, pst) = fixture(t_dest(NET, 9), 1_000_000);
+    let r = review(&pst).unwrap();
+    assert_eq!((r.branch_id, r.branch_height), (0x0152_4D5A, 1001));
+    assert!(
+        r.summary()
+            .contains("  Branch id: 0x01524D5A (Genesis), the Regtest id for block 1001\n"),
+        "{}",
+        r.summary()
+    );
+    assert_eq!(pst.summary, r.summary(), "the file's summary shows it too");
+
+    // The Testnet before NU1: the Genesis id; a file claiming NU1's is refused.
+    let tnet = Network::Testnet;
+    let h = crate::params::TESTNET_NU1_HEIGHT;
+    let ms = ms_123();
+    let from = Dest::parse(tnet, &ms.address(tnet)).unwrap();
+    let utxos = vec![coin(1, 18_750_000, 150, false)];
+    let p = plan_with(
+        tnet,
+        h - 10,
+        &ms,
+        &utxos,
+        t_dest(tnet, 9),
+        Amount::Exact(1_000_000),
+        from,
+        false,
+        Some(h - 1),
+    )
+    .unwrap();
+    let pst = create(tnet, h - 11, DEFAULT_EXPIRY_BLOCKS, &ms, &p, None).unwrap();
+    let want = format!(
+        "  Branch id: 0x01524D5A (Genesis), the Testnet id for block {}\n",
+        h - 10
+    );
+    assert!(
+        review(&pst).unwrap().summary().contains(&want),
+        "{}",
+        pst.summary
+    );
+    let mut other = pst.clone();
+    other.branch_id = "02524d5a".into();
+    assert!(review(&other).is_err());
+
+    // From NU1 (Sapling outputs, so with the Sapling parameters): NU1's id on the Testnet,
+    // before NU2. Mainnet and the Testnet from NU2 are Orchard only, which this tool cannot
+    // pay (mainnet_spends_to_sapling_are_refused, branch_ids_and_expiry_across_nu2).
+    let Ok(prover) = crate::sapling::load_prover() else {
+        eprintln!("Sapling parameters missing: NU1 screens not exercised");
+        return;
+    };
+    let (net, tip) = (tnet, h + 100);
+    let keys = crate::sapling::SaplingKeys::from_seed(net, &[3; 64]);
+    let z = Dest::parse(
+        net,
+        &crate::sapling::encode_address(net, &keys.address_from(0).unwrap().1),
+    )
+    .unwrap();
+    let p = plan_with(
+        net,
+        tip + 1,
+        &ms,
+        &utxos,
+        z.clone(),
+        Amount::Exact(1_000_000),
+        z,
+        false,
+        None,
+    )
+    .unwrap();
+    let mut pst = create(net, tip, DEFAULT_EXPIRY_BLOCKS, &ms, &p, Some(&prover)).unwrap();
+    sign(&mut pst, &sk(2)).unwrap();
+    let r = review(&pst).unwrap();
+    let want = format!(
+        "  Branch id: 0x02524D5A (NU1), the {net} id for block {}\n",
+        tip + 1
+    );
+    assert!(r.summary().contains(&want), "{net}: {}", r.summary());
+}
