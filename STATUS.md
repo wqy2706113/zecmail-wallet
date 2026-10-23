@@ -1,5 +1,105 @@
 # zecnero-wallet status
 
+## 0.3.2 (Mainnet line: Orchard only; replaces 0.2.2 as the recommended Testnet release)
+
+Branch mainnet/orchard-only, API v4.3. Built on 0.3.0-beta (main 0cf1fa4) with the exchange
+tooling merged in (exch/exchange-tooling e87f4fe, its NU2 Regtest switch removed). Nothing from
+the NU2 wallet line: Mainnet runs NU1 (0x02524D5A) from height 1.
+
+- Mainnet is Orchard only (decided 2026-10-14): no Sapling payments, change, shields or
+  addresses; Sapling addresses and unified addresses without an Orchard receiver are refused
+  (OrchardOnly); unified addresses carry the Orchard receiver only; viewing keys carry the
+  Orchard part only. The Testnet keeps Sapling. On Regtest, `--regtest-orchard-only`
+  (`Wallet::set_orchard_only`) gives a wallet Mainnet's rule, for a node run with
+  `orchard_only = true` (the name zecnerod's Regtest key is to take).
+- Unified addresses never carry a transparent receiver. The transparent address is the mining
+  address: `receive` (alias `mining-address`) labels it coinbase only on standard error and
+  prints the address alone on standard output.
+- `shield` goes to Orchard by default, in one step; with only immature coinbase it says from
+  which block it can be shielded, and after a shield it says what is still immature.
+- Exchange tooling: Mainnet deposit addresses are unified (Orchard) only, Sapling withdrawal
+  targets are refused there, and `serve` has a `shield` method (repeat-safe by request id).
+- Mainnet coin type 8733, now also checked against zecnerod's vendored constant at startup.
+- Release: when 0.3.2 is uploaded it becomes the recommended Testnet release in place of 0.2.2;
+  the README badge and download links name 0.3.2 already, so push this branch with the upload.
+
+Tests (2026-10-15; worktree ~/zecnero/agent-wt/r15/wallet with `../zecnerod` linked to
+~/zecnero/zecnerod, whose vendored zcash_protocol equals origin/main's but for one comment;
+node = testnet-v0.2.0's shipped zecnerod 0.2.0; builds through heavy.sh):
+`cargo test --release --lib` 79 pass, 1 ignored (the params download: passes with --ignored);
+clippy --all-targets: only the 2 known warnings in tests/regtest_multisig_ceremony.rs;
+exchange.rs and viewkey.rs rustfmt-clean, other changed files no less clean than their base.
+Regtest (`--tests -- --ignored --test-threads=1`): 15 pass, among them the new
+regtest_orchard_only (with the switch: coinbase to the mining address, the CLI's coinbase-only
+label, shield refused while immature and then into Orchard, Orchard send with Orchard change,
+exchange_shield repeat-safe, Sapling address / unified without Orchard / Sapling shield /
+Sapling deposit address / z-address refused; without the switch the default shield is Orchard
+too; every built transaction has no Sapling bundle; exact balances). The node has no
+Orchard-only rule of its own, so this shows the wallet's refusals; run it again on the
+Orchard-only zecnerod. Not run: regtest_multisig (needs zecnero-keygen beside zecnerod) and
+regtest_migration_021 (needs the 0.2.1 binary).
+
+## Exchange tooling (branch exch/exchange-tooling, API v4.2; proposed release 0.3.2)
+
+Mainnet blocker (tracker 3.8): what an exchange needs to take shielded deposits and pay
+shielded withdrawals. Guide: docs/exchange-integration.md.
+
+- Viewing keys: `viewing-key` prints the unified full (`nuview1…`) or incoming (`nuivk1…`)
+  viewing key, the Sapling extended full viewing key (`nxviews1…`) or the bare Sapling IVK
+  (`nivks1…`, spec "Sapling Encodings"), each after a warning about what it reveals; `--json`
+  gives every form. Account 0, coin type 8733 on Mainnet; no transparent key is exported.
+- Watch-only wallets: `import-viewing-key --birthday H` (UFVK, UIVK or Sapling extfvk). File
+  format 2 with the viewing key and no seed (older wallets refuse the file). Scans, history,
+  balances; every send, shield, sign and seed reveal refused (`WatchOnly`); says "watch-only"
+  on every command. An incoming key sees incoming payments only (no spends, no change).
+- Deposit addresses and attribution: an address book of diversified Sapling and unified
+  (Orchard + Sapling, no transparent receiver) addresses with labels; every deposit is
+  attributed by its diversifier index, so a unified address is credited whichever receiver
+  was paid. Deposits report txid, output index, height, block hash, confirmations, value,
+  memo, pool and the address/label.
+- Polling: `list_deposits(cursor, minconf, limit)` with cursors that name a chain position and
+  its block hash; from 21 confirmations (the node's 20-block reorg limit + 1) a listed deposit
+  is final and nothing can appear before the cursor, so no miss and no double count across
+  restarts, rescans and reorgs; below 21 a reorg under the cursor is reported with a rewind
+  cursor. `pending_deposits`, `received_by_address`, balances by confirmations.
+- Withdrawals: `exchange_send(request_id, payments)`, idempotent by request id (signed and
+  recorded before broadcast; a retry re-broadcasts the same transaction), Sapling/unified
+  recipients only under the wallet's shielded-only rule; `tx_status` (pending, mined, final,
+  rejected, expired once the expiry height is final).
+- Interface: `zecnero-wallet serve`, a JSON-RPC 2.0 server on 127.0.0.1 (8735 Mainnet, 18735
+  Testnet/Regtest) with a bearer token (file `<wallet>.rpc-token`, mode 0600) and a
+  background sync; plus CLI commands with `--json`. A server, because the wallet must stay open
+  and synced between polls (one process holds the wallet lock; opening costs an Argon2 run
+  and a sync), and exchanges expect a bitcoind-style JSON-RPC.
+
+Tests (2026-10-01; own target ~/zecnero/away-build/3.8/target, -j4, through heavy.sh; node =
+the testnet-v0.2.0 recipe zecnerod 47002c3c7 the Orchard 0.3.0 runs used,
+~/zecnero/orchard-build/bin; no zecnerod built): `cargo test --release --lib` 74 pass, 1 ignored
+(params download; passes in the --ignored run); clippy --all-targets: only the 2 known warnings in
+tests/regtest_multisig_ceremony.rs; new code rustfmt-clean, modified files no less clean than
+the base. Regtest, whole suite (`--tests -- --ignored --test-threads=1`): 15/15 pass, the 13
+before plus regtest_exchange (export -> import -> export; full and incoming watch-only views see
+the 5 deposits with the same diversifier indices as the hot wallet; Sapling, Sapling, unified via
+Orchard, unified via its Sapling receiver, all attributed to their book entries and labels;
+neither view can spend; transparent withdrawal refused (ShieldedOnly) and not recorded;
+withdrawal idempotent by request id, one transaction in the mempool; the full view follows the
+spend, the incoming view does not; final listing in pages of 2 gives the 5 deposits once, in
+chain order) and regtest_exchange_rpc (CLI `viewing-key --incoming` -> `import-viewing-key`;
+`serve` with token (401 without); a final poller (minconf 21) and a fast one (minconf 1) across a
+reorg under a deposit the fast one had credited (reorg notice, rewind, listed again, no double
+credit), a `rescan`, and finality: both end with exactly the wallet's deposits, each once, the
+final one never saw a reorg; withdrawals over JSON-RPC: transparent refused, `send` idempotent,
+`tx_status` pending -> mined). In both runs with a full log zecnerod returned the reorged
+transaction to its mempool, so the "reversed" branch of the poller was not taken (the test
+accepts both outcomes). Trial merge with nu2/wallet: see ready-to-sign.
+
+Left / known limits: no mempool (0-conf) deposits; no offline signing of shielded
+withdrawals (cold reserve moves need its seed online); one account per seed; only one wallet
+may issue deposit addresses for an account; a wallet before v4.2 that rewrites a hot wallet
+file drops its address book and withdrawal records (attribution by index is unaffected); the
+reversal branch of the reorg test depends on whether zecnerod returns the reorged transaction
+to its mempool (both outcomes are asserted; see the run notes).
+
 ## 0.3.0-beta (Orchard, testnet beta; 0.2.2 stays the recommended release)
 
 Orchard keys, unified addresses (nu/nutest/nuregtest), Orchard scan, spends, shield to Orchard,
@@ -24,6 +124,64 @@ The shielded-only / NU1 wallet is 0.2.2. The released 0.2.1 fails at NU1 (it exp
 01524d5a), so the upgrade needs its own number; Orchard stays 0.3.0 (branch ws-b/orchard-lib).
 Only the crate version changed here. Files: https://downloads.zecnero.org/wallet-v0.2.2/ (the
 README badge and download links name 0.2.2).
+
+## zecnero-multisig: keygen --random on Mainnet, behind a typed confirmation (2026-09-29)
+
+```sh
+zecnero-multisig --network mainnet keygen --random [--out key-1.txt]   # asks for MAINNET first
+zecnero-multisig --network mainnet keygen --dice   [--out key-1.txt]   # unchanged
+```
+Mainnet keys can now be made from the operating system's random number generator as well as
+from dice. Design (the key holder chooses per key; the choice is public):
+- Same safeguards as the Testnet `--random`: keygen runs only when standard input and output
+  are a terminal (so `> file`, `| tee` and pipes are refused before anything is made); the 24
+  words are shown on the terminal only, then the screen and scrollback are cleared; checking
+  is by `verify-seed` (hidden word-by-word prompt); only public data is ever written (`--out`).
+- Mainnet only, before any entropy is read: the screen names the entropy source, says the key
+  is only as good as this computer and program, names the dice alternative, discards anything
+  already typed or pasted but not yet read (tcflush of the terminal input), and asks the key
+  holder to type `MAINNET` (capitals). Anything else ends with "not confirmed ... no key was
+  made". There is no flag, environment variable or build option that skips the question, in
+  any build; the tests answer it through a pseudo-terminal like a person. `--random` must be
+  given explicitly (keygen has no default source), so a Mainnet OS-RNG key takes the flag, a
+  terminal, and MAINNET typed after the question appears.
+- Entropy: 32 bytes from `getrandom(2)` with flags 0, called directly (libc), on every network:
+  it waits until the kernel generator is seeded; any error (including ENOSYS on a kernel
+  without getrandom) or all-zero output fails with no key made; no fallback to /dev/urandom.
+  Mainnet `--random` is refused on non-Linux builds (the Windows build of the crate keeps
+  `OsRng` for Testnet/Regtest rehearsals only).
+- The source is on screen (`Entropy source: ...` before, `Entropy: os-rng|dice` with the public
+  key) and in the public key record as a last line, `entropy: os-rng` or `entropy: dice`, so the
+  ceremony log shows how each key was made. Existing readers (`sed -n 's/^pubkey: //p'`) are
+  unaffected.
+- `--dice` is unchanged on all networks apart from the two entropy lines.
+
+Tests: `cargo test --release --lib` 58 (new: os_entropy_is_fresh, mainnet_confirmation_is_exact,
+key_record_names_the_entropy_source); `cargo test --release --test regtest_multisig_ceremony
+keygen_random` (no node): keygen_random_mainnet_needs_typed_confirmation (no terminal refused;
+stdin a terminal but stdout redirected to a file refused with MAINNET typed ahead, file empty,
+for Mainnet/Testnet --random and Mainnet --dice; "", yes, mainnet, Mainnet, "MAINNET please"
+refused with no words and no record; MAINNET typed before the program started is discarded;
+MAINNET at the question makes an N1... key at m/44'/8733'/0'/0/0 with record `entropy: os-rng`
+and no words, verify-seed MATCH; Mainnet --dice of vector 1 gives the vector key, record
+`entropy: dice`, no question). Positive control: without the tcflush the type-ahead case fails.
+
+## zecnero-multisig: keygen --random for Testnet rehearsals (2026-09-29)
+
+```sh
+zecnero-multisig --network testnet keygen --random [--out key-1.txt]   # 256 bits from getrandom, no dice
+```
+- `--random` takes the 32 bytes of BIP-39 entropy from the operating system's random number
+  generator (`rand::rngs::OsRng`, the `getrandom` system call on Linux) instead of 99 dice
+  rolls. Testnet and Regtest only: refused on Mainnet, whose keys are made with `--dice`
+  (superseded above: Mainnet allows it after a typed confirmation).
+  Same key path, output, screen clearing and optional public `--out` record as `--dice`.
+- keygen (both modes) now refuses to run unless standard input and output are a terminal, so
+  the 24 words never go into a file or a pipe (`keygen > f`, `keygen | tee f`).
+- `create` names `sign --seed-prompt` (or `--key-prompt`) as the next step.
+- Test: `cargo test --release --test regtest_multisig_ceremony keygen_random` (no node):
+  words on the terminal, `--out` record without words, verify-seed MATCH from 4-letter words,
+  two runs differ, Mainnet refused, no terminal refused, `--random` with `--dice` refused.
 
 ## zecnero-multisig offline ceremony (2026-09-27): dice keys, seed signing, static binary
 

@@ -6,12 +6,17 @@
 //!   `zecnerod/zebra-chain/src/parameters/network_upgrade.rs` (`CONSENSUS_BRANCH_IDS`).
 //! - Activation: Overwinter..NU6 all at height 1 on Mainnet and Testnet
 //!   (`zebra-chain/src/parameters/network_upgrade.rs`, `TESTNET_ACTIVATION_HEIGHTS`), so
-//!   every non-genesis transaction is v5 under `0x01524D5A`.
+//!   every non-genesis transaction is v5. NU1 (`0x02524D5A`, `BranchId::Nu6_2`) is active on
+//!   Mainnet from height 1 and on the Testnet from `TESTNET_NU1_HEIGHT`: the branch id is
+//!   always `branch_id_for(network, height)`, never a fixed number.
 //! - Transparent prefixes: `zecnerod/vendor/zcash_protocol/src/constants/{mainnet,testnet,regtest}.rs`:
 //!   Mainnet P2PKH `0x0BD3` ("N1"), P2SH `0x0BD8` ("N3"); Testnet/Regtest P2PKH `0x19C4` ("nm"),
 //!   P2SH `0x1959` ("n2"); WIF secret-key prefix `0x80` / `0xEF`.
 //! - Coin type: Testnet/Regtest 1 (`constants/testnet.rs`); Mainnet 8733, Zecnero's SLIP-44 coin
 //!   type (`constants/mainnet.rs`, zecnerod 9f2d000a6; test `mainnet_sapling_uses_coin_type_8733`).
+//! - Orchard only on Mainnet (docs/plans/shielded-only.md, decided 2026-10-14): from height 1 no
+//!   Mainnet transaction, coinbase included, has a Sapling Spend or Output. The Testnet keeps
+//!   Sapling. Regtest follows the node's `orchard_only` setting.
 
 use serde::{Deserialize, Serialize};
 use zcash_protocol::consensus::{
@@ -110,10 +115,9 @@ impl Network {
     }
 
     /// BIP-44 / ZIP-32 coin type. Mainnet: 8733, decided on 2026-09-24 and checked
-    /// as unassigned in SLIP-44. The wallet sets it here instead of reading zecnerod's vendored
-    /// `constants/mainnet.rs` `COIN_TYPE`, which still holds Zcash's 133 as a node-side
-    /// placeholder that the node never uses. Testnet and Regtest: 1, read from the vendored
-    /// constants and checked in `check_linked_constants`.
+    /// as unassigned in SLIP-44. zecnerod's vendored `constants/mainnet.rs` `COIN_TYPE` holds the
+    /// same value, and `check_linked_constants` refuses a build where the two differ. Testnet
+    /// and Regtest: 1, read from the vendored constants.
     pub fn coin_type(&self) -> u32 {
         match self {
             Network::Mainnet => MAINNET_COIN_TYPE,
@@ -136,6 +140,17 @@ impl Network {
     /// Whether a transaction mined at `height` may not have transparent outputs.
     pub fn shielded_only_at(&self, height: u32) -> bool {
         self.shielded_only_height().is_some_and(|a| height >= a)
+    }
+
+    /// Whether a transaction mined at `height` may have Sapling Spends or Outputs: never on
+    /// Mainnet after its genesis block (Orchard only), always on the Testnet. Regtest follows
+    /// the node's `orchard_only` setting, which the wallet cannot see: true here, see
+    /// `Wallet::set_orchard_only`. API v4.3.
+    pub fn sapling_allowed_at(&self, height: u32) -> bool {
+        match self {
+            Network::Mainnet => height == 0,
+            Network::Testnet | Network::Regtest => true,
+        }
     }
 
     /// NU1's activation height: Mainnet 1, the Testnet `TESTNET_NU1_HEIGHT`, Regtest the
@@ -221,6 +236,7 @@ pub fn check_linked_constants() -> Result<(), WalletError> {
         || t.b58_pubkey_address_prefix() != [0x19, 0xC4]
         || t.b58_script_address_prefix() != [0x19, 0x59]
         || t.coin_type() != 1
+        || ZecneroParams(Network::Mainnet).coin_type() != MAINNET_COIN_TYPE
         || ZecneroParams(Network::Mainnet).b58_pubkey_address_prefix() != [0x0B, 0xD3]
         || ZecneroParams(Network::Mainnet).b58_script_address_prefix() != [0x0B, 0xD8]
         || u32::from(BranchId::Nu6_2) != ZECNERO_NU1_BRANCH_ID
@@ -279,6 +295,47 @@ pub fn branch_id_for(network: Network, height: u32) -> BranchId {
     BranchId::for_height(&network.params(), BlockHeight::from_u32(height))
 }
 
+/// Every upgrade `ZecneroParams::activation_height` gives a height for (add new ones here).
+const KNOWN_UPGRADES: &[NetworkUpgrade] = &[
+    NetworkUpgrade::Overwinter,
+    NetworkUpgrade::Sapling,
+    NetworkUpgrade::Blossom,
+    NetworkUpgrade::Heartwood,
+    NetworkUpgrade::Canopy,
+    NetworkUpgrade::Nu5,
+    NetworkUpgrade::Nu6,
+    NetworkUpgrade::Nu6_1,
+    NetworkUpgrade::Nu6_2,
+];
+
+/// The consensus branch ids this build signs with on `network`: each with the first height
+/// it applies from, in height order. Regtest's NU1 is listed only once the node's height is
+/// known.
+pub fn branch_schedule(network: Network) -> Vec<(u32, BranchId)> {
+    let p = network.params();
+    let mut heights: Vec<u32> =
+        std::iter::once(1).chain(KNOWN_UPGRADES.iter().filter_map(|nu| p.activation_height(*nu)).map(u32::from)).collect();
+    heights.sort_unstable();
+    heights.dedup();
+    let mut out: Vec<(u32, BranchId)> = vec![];
+    for h in heights {
+        let b = branch_id_for(network, h);
+        if out.last().map(|(_, last)| *last) != Some(b) {
+            out.push((h, b));
+        }
+    }
+    out
+}
+
+/// Zecnero's name for the upgrade that introduced consensus branch `id`.
+pub fn upgrade_name(id: u32) -> Option<&'static str> {
+    match id {
+        ZECNERO_BRANCH_ID => Some("Genesis"),
+        ZECNERO_NU1_BRANCH_ID => Some("NU1"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +368,22 @@ mod tests {
     }
 
     #[test]
+    fn sapling_only_off_mainnet() {
+        for h in [1, 2, 1_000_000] {
+            assert!(!Network::Mainnet.sapling_allowed_at(h), "Mainnet {h}");
+            assert!(Network::Testnet.sapling_allowed_at(h), "Testnet {h}");
+            assert!(Network::Regtest.sapling_allowed_at(h), "Regtest {h}");
+        }
+        assert!(Network::Testnet.sapling_allowed_at(TESTNET_NU1_HEIGHT));
+        // The vendored constant and the wallet's agree on Mainnet's coin type.
+        assert_eq!(
+            ZecneroParams(Network::Mainnet).coin_type(),
+            MAINNET_COIN_TYPE
+        );
+        assert_eq!(Network::Mainnet.coin_type(), 8733);
+    }
+
+    #[test]
     fn branch_id_per_height() {
         let _g = REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let b = |n: Network, h: u32| u32::from(branch_id_for(n, h));
@@ -331,7 +404,16 @@ mod tests {
         // No expiry crosses the switch.
         assert_eq!(expiry_for(Network::Regtest, 140, false), Some(149));
         assert_eq!(expiry_for(Network::Regtest, 150, false), Some(150 + EXPIRY_DELTA));
+        assert_eq!(branch_schedule(Network::Regtest), [(1, BranchId::Nu6), (150, BranchId::Nu6_2)]);
         set_regtest_nu1_height(None);
+        assert_eq!(branch_schedule(Network::Regtest), [(1, BranchId::Nu6)]);
+        // What the recovery kit prints: Mainnet NU1 from block 1, never the Genesis branch.
+        assert_eq!(branch_schedule(Network::Mainnet), [(1, BranchId::Nu6_2)]);
+        assert_eq!(
+            branch_schedule(Network::Testnet),
+            [(1, BranchId::Nu6), (TESTNET_NU1_HEIGHT, BranchId::Nu6_2)]
+        );
+        assert_eq!((upgrade_name(ZECNERO_BRANCH_ID), upgrade_name(ZECNERO_NU1_BRANCH_ID)), (Some("Genesis"), Some("NU1")));
         assert!(is_zecnero_branch(0x0152_4D5A) && is_zecnero_branch(0x0252_4D5A) && !is_zecnero_branch(0xc8e7_1055));
     }
 
