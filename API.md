@@ -1,6 +1,6 @@
 # zecnero-wallet library API (for the Tauri command layer)
 
-Status: **v4.4** (wallet 0.4.0, NU2 on the Testnet). The body below describes v1.3; every change since then is in the
+Status: **v4.5** (wallet 0.4.0, NU2 on the Testnet; multisig Orchard). The body below describes v1.3; every change since then is in the
 changelog at the bottom, and v3.0 there is the current contract for node modes, syncing and the
 send gate. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
 
@@ -712,3 +712,30 @@ Otherwise `WalletError::NotSynced(reason)`.
     Orchard. A zecnero-multisig that refuses to use the node reports the node's reason.
   - Older wallets (0.3.2 and earlier) cannot sign on the Testnet from NU2 ("node reports
     next-block branch id 03524d5a ...; update the wallet or the node").
+- v4.5 (zecnero-multisig, on v4.4): **multisig spends pay Orchard.** A founder spend (P2SH
+  inputs) can pay an Orchard unified address, with Orchard change, wherever the network has
+  Orchard (from NU1): Mainnet, and the Testnet before and after NU2. The wallet API is unchanged.
+  - `multisig::Dest::Orchard { address, recv }`: `Dest::parse` takes a unified address and pays
+    its Orchard receiver; `Dest::{is_orchard, is_shielded}`. `multisig::check_orchard_allowed`
+    refuses Orchard before NU1. `multisig::zip317_fee` takes the number of Orchard outputs
+    (padded as the Orchard builder pads them).
+  - `create` builds the Orchard bundle online: one output per Orchard destination under a random
+    outgoing viewing key, padded to two actions, anchored at the empty tree's root (every spend
+    is a dummy); it makes the Halo2 proof (no parameter files) and the binding and dummy-spend
+    signatures over the ZIP-244 shielded sighash, as it does for Sapling. Offline signers sign
+    the transparent inputs only; each input's SIGHASH_ALL digest covers the Orchard actions.
+  - File format **version 2** (`multisig::PST_VERSION_ORCHARD`): written only when the spend
+    has an Orchard output; adds `pool: "orchard"` outputs and `orchard_ovk` (hex). Every other
+    spend is still written as version 1, byte for byte as 0.4.0 writes it. Releases up to 0.4.0
+    refuse a version 2 file when loading it ("unsupported format zecnero-multisig-pst version
+    2"); this release reads 1 and 2 and refuses other versions.
+  - `review` checks the Orchard bundle against the file: version and flags of the branch,
+    the empty-tree anchor, the action count the outputs need, every action that decrypts with
+    `orchard_ovk` to a nonzero value is a file output (receiver, value, empty memo), the value
+    balance is minus their sum, and the proof, binding and spend-authorization signatures
+    verify. `Review::orchard_receivers` (the receivers decrypted from the transaction),
+    `Review::pays(role, address)`, and `multisig::grouped(s, indent)` (groups of 8 characters).
+  - CLI: `sign --expect-to <address>` (required on Mainnet): the payment must go to that
+    address (its Orchard receiver, decrypted from the transaction); `--expect-change` compares
+    Orchard receivers the same way. `sign` and `inspect` show an Orchard destination and change
+    as the unified address and the decrypted receiver, in groups of 8 characters.

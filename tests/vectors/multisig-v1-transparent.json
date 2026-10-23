@@ -1,0 +1,62 @@
+{
+  "format": "zecnero-multisig-pst",
+  "version": 1,
+  "network": "Regtest",
+  "branch_id": "01524d5a",
+  "txid": "11cc29802e3745c8e8d0ee36d2b0af12bc4ce6332eb9da36f598cb7a2da6dee1",
+  "tx": "050000800a27a7265a4d520100000000290f000002c1ab0000000000000000000000000000000000000000000000000000000000000100000000ffffffffc2ab0000000000000000000000000000000000000000000000000000000000000200000000ffffffff02002d3101000000001976a914010101010101010101010101010101010101010188ac40b90a010000000017a914ae79902ae33900b679c76ced8576362e4abb15e887000000",
+  "expiry_height": 3881,
+  "created_at_height": 1000,
+  "multisig": {
+    "address": "n2K6bUMnV4Lw1sRW9TgqKoDdKna43TNreA6",
+    "redeem_script": "5221031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f21024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d07662102531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe33753ae",
+    "m": 2,
+    "n": 3,
+    "pubkeys": [
+      "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+      "02531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337"
+    ]
+  },
+  "inputs": [
+    {
+      "txid": "000000000000000000000000000000000000000000000000000000000000abc1",
+      "vout": 1,
+      "value": 18750000,
+      "script_pubkey": "a914ae79902ae33900b679c76ced8576362e4abb15e887",
+      "redeem_script": "5221031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f21024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d07662102531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe33753ae",
+      "coinbase": true,
+      "height": 851,
+      "sighash": "3c82dedc30ee46f87f228de6f6232c7ab4ccddeb6d3c2470122f8e3e04ebf6e0",
+      "signatures": {}
+    },
+    {
+      "txid": "000000000000000000000000000000000000000000000000000000000000abc2",
+      "vout": 2,
+      "value": 18750000,
+      "script_pubkey": "a914ae79902ae33900b679c76ced8576362e4abb15e887",
+      "redeem_script": "5221031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f21024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d07662102531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe33753ae",
+      "coinbase": true,
+      "height": 881,
+      "sighash": "cc2703c05453d37fff48dd77f3c2c4fc7fdb2e7a90b8b4590126525452bb0891",
+      "signatures": {}
+    }
+  ],
+  "outputs": [
+    {
+      "role": "payment",
+      "pool": "transparent",
+      "address": "nm6SuWBv5G4LMiSGNds8JtNq7RzLEgyztxv",
+      "value": 20000000
+    },
+    {
+      "role": "change",
+      "pool": "transparent",
+      "address": "n2K6bUMnV4Lw1sRW9TgqKoDdKna43TNreA6",
+      "value": 17480000
+    }
+  ],
+  "sapling_ovk": null,
+  "fee": 20000,
+  "summary": "Zecnero multisig spend (Regtest)\n  From:      n2K6bUMnV4Lw1sRW9TgqKoDdKna43TNreA6 (2-of-3 P2SH)\n  To:        nm6SuWBv5G4LMiSGNds8JtNq7RzLEgyztxv (transparent)\n  Amount:    0.20000000 ZMR\n  Fee:       0.00020000 ZMR (ZIP-317 minimum 0.00020000 ZMR)\n  Change:    0.17480000 ZMR -> n2K6bUMnV4Lw1sRW9TgqKoDdKna43TNreA6 (transparent) (back to the multisig)\n  Inputs:    2 (2 coinbase), total 0.37500000 ZMR\n  Expiry:    block 3881\n  Txid:      11cc29802e3745c8e8d0ee36d2b0af12bc4ce6332eb9da36f598cb7a2da6dee1\n"
+}
