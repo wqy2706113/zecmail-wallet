@@ -172,6 +172,25 @@ The shielded-only / NU1 wallet is 0.2.2. The released 0.2.1 fails at NU1 (it exp
 Only the crate version changed here. Files: https://downloads.zecnero.org/wallet-v0.2.2/ (the
 README badge and download links name 0.2.2).
 
+## zecnero-multisig: keygen, verify-seed and redeem-script need --network (2026-10-23)
+
+```sh
+zecnero-multisig keygen --dice                     # refused: keygen needs --network mainnet, testnet or regtest
+zecnero-multisig --network mainnet keygen --dice   # as before
+```
+keygen, verify-seed and redeem-script make keys and addresses for one network (the key path is
+m/44'/8733'/0'/0/0 on Mainnet and m/44'/1'/0'/0/0 on the Testnet and Regtest, and the addresses
+differ), so they no longer default to the Testnet: without `--network` each is refused before it
+asks for anything, shows a key or an address, or writes a file. Commands that read a spend file
+use the file's network as before (a `--network` given must agree); balance, create and pubkey
+still default to the Testnet.
+
+Tests: `cargo test --release --test regtest_multisig_ceremony` (no node): new
+ceremony_commands_need_the_network (keygen --dice, keygen --random, verify-seed and
+redeem-script --out without --network: refused with the message, nothing shown, no file; with
+--network mainnet, redeem-script gives the vectors' Mainnet 2-of-3), with the two keygen_random
+tests: 3 pass, 2 ignored (the two Regtest ceremonies, which pass --network everywhere).
+
 ## zecnero-multisig: the branch id on the signing screen; the recovery kit's spending steps per network (2026-10-23)
 
 ```
