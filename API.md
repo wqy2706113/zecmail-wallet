@@ -514,6 +514,10 @@ Otherwise `WalletError::NotSynced(reason)`.
   `ceremony::recovery_kit` gives the spending steps under the network's rules (change to a
   shielded address with `--change` and `--expect-change` where a spend has no transparent
   outputs), and its Mainnet text names no branch id.
+- v3.2, also (zecnero-multisig, 2026-10-23), behaviour change: `multisig::plan_with` never adds
+  change below the dust limit to the fee: it takes another coin, or refuses (`Refused`, saying
+  how much more or less to pay) when none is left. Sapling change has no dust limit.
+  `Plan.dust_to_fee` is always 0, and `review` refuses a fee above ZIP-317.
 - v4.0 (2026-09-27): **Orchard and unified addresses.** Additive for callers, but the wallet
   file format changes (version 2) and a v0.2.x wallet cannot open a version 2 file.
   - Orchard keys from the seed: `m_Orchard/32'/coin_type'/0'` (coin type 1 on Testnet/Regtest,
