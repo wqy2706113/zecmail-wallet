@@ -151,7 +151,9 @@ pub fn new_builder(
 ) -> Result<Builder<crate::params::ZecneroParams, ()>> {
     let mut b = Builder::new(network.params(), BlockHeight::from_u32(target), config);
     b.propose_version::<std::convert::Infallible>(crate::params::TX_VERSION)
-        .map_err(|e| WalletError::Internal(format!("transaction version for block {target}: {e:?}")))?;
+        .map_err(|e| {
+            WalletError::Internal(format!("transaction version for block {target}: {e:?}"))
+        })?;
     Ok(b)
 }
 
@@ -401,7 +403,9 @@ fn verify(
         ));
     }
     let expiry = u32::from(tx.expiry_height());
-    if tx.sapling_bundle().is_some() && crate::params::sapling_expiry(network, target, expiry) != Some(expiry) {
+    if tx.sapling_bundle().is_some()
+        && crate::params::sapling_expiry(network, target, expiry) != Some(expiry)
+    {
         return Err(WalletError::OrchardOnly(
             "the built transaction has a Sapling bundle that could be mined where the network is Orchard only".into(),
         ));
@@ -554,7 +558,9 @@ fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::params::{branch_id_for, expiry_for, TESTNET_NU2_HEIGHT, ZECNERO_NU1_BRANCH_ID, ZECNERO_NU2_BRANCH_ID};
+    use crate::params::{
+        branch_id_for, expiry_for, TESTNET_NU2_HEIGHT, ZECNERO_NU1_BRANCH_ID, ZECNERO_NU2_BRANCH_ID,
+    };
 
     /// A shield of one transparent coin into `pool`, with the fee of its shape.
     fn shield_plan(net: Network, target: u32, pool: Pool, coin: &Coin) -> ShieldedPlan {
@@ -594,9 +600,24 @@ mod tests {
         let mainnet = u32::from(branch_id_for(Network::Mainnet, 1));
         let cases = [
             (Network::Testnet, nu2 - 1, ZECNERO_NU1_BRANCH_ID, nu2 - 1),
-            (Network::Testnet, nu2, ZECNERO_NU2_BRANCH_ID, nu2 + crate::params::EXPIRY_DELTA),
-            (Network::Mainnet, 1, mainnet, 1 + crate::params::EXPIRY_DELTA),
-            (Network::Mainnet, 100_000, mainnet, 100_000 + crate::params::EXPIRY_DELTA),
+            (
+                Network::Testnet,
+                nu2,
+                ZECNERO_NU2_BRANCH_ID,
+                nu2 + crate::params::EXPIRY_DELTA,
+            ),
+            (
+                Network::Mainnet,
+                1,
+                mainnet,
+                1 + crate::params::EXPIRY_DELTA,
+            ),
+            (
+                Network::Mainnet,
+                100_000,
+                mainnet,
+                100_000 + crate::params::EXPIRY_DELTA,
+            ),
         ];
         for (net, target, branch, want_expiry) in cases {
             for pool in [Pool::Sapling, Pool::Orchard] {
@@ -631,16 +652,35 @@ mod tests {
                     &prover,
                 );
                 if pool == Pool::Sapling && !sapling_allowed {
-                    assert!(matches!(built, Err(WalletError::OrchardOnly(_))), "{net} {target}");
+                    assert!(
+                        matches!(built, Err(WalletError::OrchardOnly(_))),
+                        "{net} {target}"
+                    );
                     continue;
                 }
                 let built = built.unwrap();
                 let tx = Transaction::read(&built.raw[..], BranchId::Nu6).unwrap();
-                assert_eq!(tx.version(), zcash_primitives::transaction::TxVersion::V5, "{net} {target}");
-                assert_eq!(u32::from(tx.consensus_branch_id()), branch, "{net} {target}");
+                assert_eq!(
+                    tx.version(),
+                    zcash_primitives::transaction::TxVersion::V5,
+                    "{net} {target}"
+                );
+                assert_eq!(
+                    u32::from(tx.consensus_branch_id()),
+                    branch,
+                    "{net} {target}"
+                );
                 assert_eq!(tx.consensus_branch_id(), branch_id_for(net, target));
-                assert_eq!(tx.orchard_bundle().is_some(), pool == Pool::Orchard, "{net} {target} {pool:?}");
-                assert_eq!(tx.sapling_bundle().is_some(), pool == Pool::Sapling, "{net} {target} {pool:?}");
+                assert_eq!(
+                    tx.orchard_bundle().is_some(),
+                    pool == Pool::Orchard,
+                    "{net} {target} {pool:?}"
+                );
+                assert_eq!(
+                    tx.sapling_bundle().is_some(),
+                    pool == Pool::Sapling,
+                    "{net} {target} {pool:?}"
+                );
                 assert_eq!(built.expiry_height, want_expiry);
             }
         }
@@ -648,7 +688,13 @@ mod tests {
         // network allows Sapling at its target.
         let net = Network::Testnet;
         let sk = SecretKey::from_slice(&[9; 32]).unwrap();
-        let coin = Coin { txid: "11".repeat(32), vout: 0, value: 100_000_000, address: crate::keys::address_of(net, &sk), height: 1 };
+        let coin = Coin {
+            txid: "11".repeat(32),
+            vout: 0,
+            value: 100_000_000,
+            address: crate::keys::address_of(net, &sk),
+            height: 1,
+        };
         let target = nu2 - 10;
         let key_for = |a: &str| (a == coin.address).then_some(sk);
         let built = build(
@@ -666,6 +712,10 @@ mod tests {
             &key_for,
             &prover,
         );
-        assert!(matches!(built, Err(WalletError::OrchardOnly(_))), "{:?}", built.err());
+        assert!(
+            matches!(built, Err(WalletError::OrchardOnly(_))),
+            "{:?}",
+            built.err()
+        );
     }
 }

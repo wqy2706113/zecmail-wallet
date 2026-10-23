@@ -541,16 +541,40 @@ fn founder_spends_across_nu2() {
     const NU2: u32 = 140;
     let v: Value = serde_json::from_str(VECTORS).unwrap();
     let cases: Vec<&Value> = v["cases"].as_array().unwrap().iter().take(3).collect();
-    let redeem = v["multisig_2_of_3"]["regtest"]["redeem_script"].as_str().unwrap().to_string();
-    let founder = v["multisig_2_of_3"]["regtest"]["address"].as_str().unwrap().to_string();
+    let redeem = v["multisig_2_of_3"]["regtest"]["redeem_script"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let founder = v["multisig_2_of_3"]["regtest"]["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let dir = tempfile::tempdir().unwrap();
 
     // The Regtest kit names both configurable upgrades.
-    let pubs: Vec<&str> = cases.iter().map(|c| c["regtest"]["pubkey"].as_str().unwrap()).collect();
+    let pubs: Vec<&str> = cases
+        .iter()
+        .map(|c| c["regtest"]["pubkey"].as_str().unwrap())
+        .collect();
     let kit = dir.path().join("kit.txt");
-    let (ok, text) = run(true, &["--network", "regtest", "redeem-script", "--m", "2", "--pubkeys", &pubs.join(","), "--out", kit.to_str().unwrap()]);
+    let (ok, text) = run(
+        true,
+        &[
+            "--network",
+            "regtest",
+            "redeem-script",
+            "--m",
+            "2",
+            "--pubkeys",
+            &pubs.join(","),
+            "--out",
+            kit.to_str().unwrap(),
+        ],
+    );
     assert!(ok && field(&text, "address:") == founder, "{text}");
-    assert!(std::fs::read_to_string(&kit).unwrap().contains("NU1, NU2: from the node's configured heights"));
+    assert!(std::fs::read_to_string(&kit)
+        .unwrap()
+        .contains("NU1, NU2: from the node's configured heights"));
 
     let extra = format!(
         "founder_address = \"{founder}\"\n[network.testnet_parameters.activation_heights]\nNU6 = 1\n\"NU6.2\" = {NU1}\n\"NU6.3\" = {NU2}\n"
@@ -558,36 +582,97 @@ fn founder_spends_across_nu2() {
     let node = start_node_with(true, &extra, Some(42000..43000));
     let rpc = Rpc::new(node.rpc.clone()).unwrap();
     let elsewhere = "nmFjRjhupgdgVhG9GW8USBQyWhoJ84tLMND";
-    let (mut wa, _) = Wallet::create(&dir.path().join("a.wallet"), "pa", Network::Regtest, node.rpc.clone()).unwrap();
-    let (mut wc, _) = Wallet::create(&dir.path().join("c.wallet"), "pc", Network::Regtest, node.rpc.clone()).unwrap();
+    let (mut wa, _) = Wallet::create(
+        &dir.path().join("a.wallet"),
+        "pa",
+        Network::Regtest,
+        node.rpc.clone(),
+    )
+    .unwrap();
+    let (mut wc, _) = Wallet::create(
+        &dir.path().join("c.wallet"),
+        "pc",
+        Network::Regtest,
+        node.rpc.clone(),
+    )
+    .unwrap();
     let a_z = wa.sapling_address().unwrap().address;
     let c_z = wc.sapling_address().unwrap().address;
     mine(&rpc, 101, elsewhere);
 
     let url = node.rpc.url.clone();
-    let cookie = node.rpc.cookie_path.as_ref().unwrap().to_str().unwrap().to_string();
+    let cookie = node
+        .rpc
+        .cookie_path
+        .as_ref()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
     let online = |extra: &[&str]| {
-        let mut a: Vec<&str> = vec!["--network", "regtest", "--rpc-url", &url, "--cookie", &cookie];
+        let mut a: Vec<&str> = vec![
+            "--network",
+            "regtest",
+            "--rpc-url",
+            &url,
+            "--cookie",
+            &cookie,
+        ];
         a.extend_from_slice(extra);
         run(false, &a)
     };
     let pre_nu2 = std::env::var_os("ZECNERO_MULTISIG_PRE_NU2_BIN");
     let run_pre_nu2 = |args: &[&str]| -> Option<(bool, String)> {
-        let o = Command::new(pre_nu2.as_ref()?).args(args).stdin(Stdio::null()).output().unwrap();
-        let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        let o = Command::new(pre_nu2.as_ref()?)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
         println!("$ pre-NU2 zecnero-multisig {}\n{text}", args.join(" "));
         Some((o.status.success(), text))
     };
     let chain_tx = |txid: &str| {
         let raw = rpc.call("getrawtransaction", json!([txid, 0])).unwrap();
-        let tx = Transaction::read(&hex::decode(raw.as_str().unwrap()).unwrap()[..], BranchId::Nu6).unwrap();
-        (u32::from(tx.consensus_branch_id()), u32::from(tx.expiry_height()), tx.version())
+        let tx = Transaction::read(
+            &hex::decode(raw.as_str().unwrap()).unwrap()[..],
+            BranchId::Nu6,
+        )
+        .unwrap();
+        (
+            u32::from(tx.consensus_branch_id()),
+            u32::from(tx.expiry_height()),
+            tx.version(),
+        )
     };
-    let words_of = |i: usize| -> Vec<String> { cases[i]["mnemonic"].as_str().unwrap().split(' ').map(String::from).collect() };
+    let words_of = |i: usize| -> Vec<String> {
+        cases[i]["mnemonic"]
+            .as_str()
+            .unwrap()
+            .split(' ')
+            .map(String::from)
+            .collect()
+    };
     let sign_with = |i: usize, file: &str, short: bool| {
         let mut ans = seed_answers(&words_of(i), short);
         ans.push((CONFIRM.into(), "yes".into()));
-        let (ok, text) = run_tty(true, &["--network", "regtest", "sign", file, "--seed-prompt", "--expect-change", &c_z], &refs(&ans));
+        let (ok, text) = run_tty(
+            true,
+            &[
+                "--network",
+                "regtest",
+                "sign",
+                file,
+                "--seed-prompt",
+                "--expect-change",
+                &c_z,
+            ],
+            &refs(&ans),
+        );
         assert!(ok, "{text}");
         assert!(text.contains(&format!("This key is key {} of 3", i + 1)));
         text
@@ -595,7 +680,21 @@ fn founder_spends_across_nu2() {
     let create = |name: &str, amount: &str| {
         let file = dir.path().join(name);
         let f = file.to_str().unwrap().to_string();
-        let (ok, text) = online(&["create", "--from", &founder, "--redeem-script", &redeem, "--to", &a_z, "--amount", amount, "--change", &c_z, "--out", &f]);
+        let (ok, text) = online(&[
+            "create",
+            "--from",
+            &founder,
+            "--redeem-script",
+            &redeem,
+            "--to",
+            &a_z,
+            "--amount",
+            amount,
+            "--change",
+            &c_z,
+            "--out",
+            &f,
+        ]);
         assert!(ok, "{text}");
         (f, Pst::load(&file).unwrap())
     };
@@ -604,33 +703,75 @@ fn founder_spends_across_nu2() {
     // ------------------------------------------------------------------ spend 1, before NU2
     let (f1, pst1) = create("before.psbt", "0.3");
     assert_eq!(
-        (pst1.branch_id.as_str(), pst1.expiry_height, pst1.shielded_only, pst1.regtest_nu1_height, pst1.regtest_nu2_height),
+        (
+            pst1.branch_id.as_str(),
+            pst1.expiry_height,
+            pst1.shielded_only,
+            pst1.regtest_nu1_height,
+            pst1.regtest_nu2_height
+        ),
         ("02524d5a", NU2 - 1, true, Some(NU1), Some(NU2)),
         "NU1's branch, expiry capped below NU2"
     );
     let change1 = pst1.inputs.iter().map(|i| i.value).sum::<u64>() - amount - pst1.fee;
     sign_with(0, &f1, false);
     let text = sign_with(1, &f1, true);
-    assert!(text.contains(&format!("Expiry:    block {}", NU2 - 1)), "{text}");
+    assert!(
+        text.contains(&format!("Expiry:    block {}", NU2 - 1)),
+        "{text}"
+    );
     let (ok, text) = online(&["broadcast", &f1]);
     assert!(ok, "{text}");
     mine(&rpc, 1, elsewhere);
-    assert_eq!(chain_tx(&pst1.txid), (0x0252_4D5A, NU2 - 1, TxVersion::V5), "on chain: NU1 branch, v5");
-    assert_eq!((wa.balance().unwrap().shielded_spendable, wc.balance().unwrap().total), (amount, change1));
+    assert_eq!(
+        chain_tx(&pst1.txid),
+        (0x0252_4D5A, NU2 - 1, TxVersion::V5),
+        "on chain: NU1 branch, v5"
+    );
+    assert_eq!(
+        (
+            wa.balance().unwrap().shielded_spendable,
+            wc.balance().unwrap().total
+        ),
+        (amount, change1)
+    );
 
     // A spend signed before NU2, broadcast after its expiry (NU2 - 1): the node refuses it.
     let (fs, psts) = create("stale.psbt", "0.1");
-    assert_eq!((psts.branch_id.as_str(), psts.expiry_height), ("02524d5a", NU2 - 1));
+    assert_eq!(
+        (psts.branch_id.as_str(), psts.expiry_height),
+        ("02524d5a", NU2 - 1)
+    );
     sign_with(0, &fs, true);
     sign_with(2, &fs, true);
 
     // ------------------------------------------------------------------ next block is NU2's
     mine(&rpc, NU2 - 1 - rpc.block_count().unwrap(), elsewhere);
     let (ok, text) = online(&["broadcast", &fs]);
-    assert!(!ok && text.contains(&format!("expires at block {}", NU2 - 1)), "a spend signed for NU1 cannot be mined from NU2: {text}");
+    assert!(
+        !ok && text.contains(&format!("expires at block {}", NU2 - 1)),
+        "a spend signed for NU1 cannot be mined from NU2: {text}"
+    );
     if let Some((ok, text)) = run_pre_nu2(&[
-        "--network", "regtest", "--rpc-url", &url, "--cookie", &cookie, "create", "--from", &founder, "--redeem-script", &redeem, "--to",
-        &a_z, "--amount", "0.3", "--change", &c_z, "--out", dir.path().join("old.psbt").to_str().unwrap(),
+        "--network",
+        "regtest",
+        "--rpc-url",
+        &url,
+        "--cookie",
+        &cookie,
+        "create",
+        "--from",
+        &founder,
+        "--redeem-script",
+        &redeem,
+        "--to",
+        &a_z,
+        "--amount",
+        "0.3",
+        "--change",
+        &c_z,
+        "--out",
+        dir.path().join("old.psbt").to_str().unwrap(),
     ]) {
         // 0.2.2 refuses, with a misleading message ("node is on chain ''") that hides the
         // branch-id refusal; this build reports the refusal itself.
@@ -640,13 +781,35 @@ fn founder_spends_across_nu2() {
     // ------------------------------------------------------------------ from NU2: Orchard only
     let file = dir.path().join("after.psbt");
     let (ok, text) = online(&[
-        "create", "--from", &founder, "--redeem-script", &redeem, "--to", &a_z, "--amount", "0.3", "--change", &c_z, "--out",
+        "create",
+        "--from",
+        &founder,
+        "--redeem-script",
+        &redeem,
+        "--to",
+        &a_z,
+        "--amount",
+        "0.3",
+        "--change",
+        &c_z,
+        "--out",
         file.to_str().unwrap(),
     ]);
-    assert!(!ok && text.contains("Orchard only") && !file.exists(), "a Sapling spend from NU2: {text}");
+    assert!(
+        !ok && text.contains("Orchard only") && !file.exists(),
+        "a Sapling spend from NU2: {text}"
+    );
     let ba = wa.balance().unwrap();
     let bc = wc.balance().unwrap();
     println!("recipient after NU2: {ba:?}\nchange wallet: {bc:?}");
-    assert_eq!((ba.shielded_spendable, ba.sapling_frozen, ba.total), (0, amount, 0), "the Sapling payment is frozen");
-    assert_eq!((bc.sapling_frozen, bc.total), (change1, 0), "and so is the Sapling change");
+    assert_eq!(
+        (ba.shielded_spendable, ba.sapling_frozen, ba.total),
+        (0, amount, 0),
+        "the Sapling payment is frozen"
+    );
+    assert_eq!(
+        (bc.sapling_frozen, bc.total),
+        (change1, 0),
+        "and so is the Sapling change"
+    );
 }
