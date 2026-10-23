@@ -172,6 +172,23 @@ The shielded-only / NU1 wallet is 0.2.2. The released 0.2.1 fails at NU1 (it exp
 Only the crate version changed here. Files: https://downloads.zecnero.org/wallet-v0.2.2/ (the
 README badge and download links name 0.2.2).
 
+## zecnero-multisig: change below the dust limit is never added to the fee (2026-10-23)
+
+`create` pays exactly the ZIP-317 fee. A remainder too small for a change output is no longer
+added to the fee: another coin is taken, and with none left the spend is refused with the
+wallet's words ("the change would be below the dust limit of 54 zats and no other input can be
+added; pay N zats more (no change) or at least M zats less"). Sapling change has no dust limit,
+so any remainder can be Sapling change. `review`, and so `sign`, `combine`, `inspect` and
+`broadcast`, refuses a file whose fee is above ZIP-317 (one made by an older release with a
+remainder in the fee is made again). `Plan.dust_to_fee` is always 0.
+
+Tests: `cargo test --release --lib` 92 pass, 1 ignored: new
+change_below_dust_never_goes_to_the_fee (one coin 50 zats over: refused with "pay 50 zats more
+(no change) or at least 4 zats less", and both ways out work at the ZIP-317 fee; 20 zats left
+over with Sapling payment and change is Sapling change; a spend 50 zats over ZIP-317 is refused
+by `create`); selection_change_dust_and_cap now takes a second coin where it used to add 50
+zats to the fee.
+
 ## zecnero-multisig: keygen, verify-seed and redeem-script need --network (2026-10-23)
 
 ```sh

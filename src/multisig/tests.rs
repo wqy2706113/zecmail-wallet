@@ -170,9 +170,9 @@ fn selection_change_dust_and_cap() {
     // 5000 zatoshis left over is change, not dust.
     let p = plan(NET, 1001, &ms, &utxos, to.clone(), Amount::Exact(37_500_000 - 25_000), from.clone()).unwrap();
     assert_eq!((p.inputs.len(), p.change.as_ref().unwrap().1, p.fee), (2, 5_000, 20_000));
-    // Remainder under dust goes to the fee.
+    // A remainder under dust is not added to the fee: another coin is taken.
     let p = plan(NET, 1001, &ms, &utxos, to.clone(), Amount::Exact(18_750_000 - 10_000 - 50), from.clone()).unwrap();
-    assert_eq!((p.change.is_none(), p.fee, p.dust_to_fee), (true, 10_050, 50));
+    assert_eq!((p.inputs.len(), p.fee, p.change.as_ref().unwrap().1, p.dust_to_fee), (2, 20_000, 18_740_050, 0));
     // All.
     let p = plan(NET, 1001, &ms, &utxos, to.clone(), Amount::All, from.clone()).unwrap();
     assert_eq!((p.inputs.len(), p.amount, p.fee), (3, 37_505_000 - 30_000, 30_000));
@@ -643,4 +643,103 @@ fn review_shows_the_branch_id() {
         tip + 1
     );
     assert!(r.summary().contains(&want), "{net}: {}", r.summary());
+}
+
+/// Change below the dust limit is never added to the fee, which is the ZIP-317 fee and never
+/// more: another coin is taken, and with none left the spend is refused, saying how much more
+/// or less to pay (the wallet's words). Shielded change has no dust limit, so a small
+/// remainder becomes Sapling change. A spend whose fee is above ZIP-317 is refused by `create`
+/// and by every later command.
+#[test]
+fn change_below_dust_never_goes_to_the_fee() {
+    let _g = crate::params::REGTEST_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    crate::params::set_regtest_nu1_height(None);
+    let ms = ms_123();
+    let from = Dest::parse(NET, &ms.address(NET)).unwrap();
+    let to = t_dest(NET, 1);
+    let one = vec![coin(1, 18_750_000, 150, true)];
+    // 50 zats over the amount and the fee, and no other coin: refused.
+    let e = plan(
+        NET,
+        1001,
+        &ms,
+        &one,
+        to.clone(),
+        Amount::Exact(18_750_000 - 10_050),
+        from.clone(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&e, WalletError::Refused(m) if m.contains("pay 50 zats more (no change) or at least 4 zats less")),
+        "{e}"
+    );
+    // Either way out works, at the ZIP-317 fee.
+    let p = plan(
+        NET,
+        1001,
+        &ms,
+        &one,
+        to.clone(),
+        Amount::Exact(18_750_000 - 10_000),
+        from.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        (p.change.is_none(), p.fee, p.dust_to_fee),
+        (true, 10_000, 0)
+    );
+    let p = plan(
+        NET,
+        1001,
+        &ms,
+        &one,
+        to.clone(),
+        Amount::Exact(18_750_000 - 10_054),
+        from.clone(),
+    )
+    .unwrap();
+    assert_eq!((p.change.as_ref().unwrap().1, p.fee), (54, 10_000));
+
+    // Sapling payment and Sapling change: 20 zats left over is Sapling change, not fee.
+    let keys = crate::sapling::SaplingKeys::from_seed(NET, &[3; 64]);
+    let z = Dest::parse(
+        NET,
+        &crate::sapling::encode_address(NET, &keys.address_from(0).unwrap().1),
+    )
+    .unwrap();
+    let p = plan(
+        NET,
+        1001,
+        &ms,
+        &one,
+        z.clone(),
+        Amount::Exact(18_750_000 - 20_000 - 20),
+        z.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        (p.change.as_ref().unwrap().1, p.fee, p.dust_to_fee),
+        (20, 20_000, 0)
+    );
+
+    // A spend paying 50 zats more than the ZIP-317 fee (as older releases made one) is refused.
+    let mut over = plan(
+        NET,
+        1001,
+        &ms,
+        &one,
+        to,
+        Amount::Exact(18_750_000 - 10_000),
+        from,
+    )
+    .unwrap();
+    over.amount -= 50;
+    over.fee += 50;
+    let e = create(NET, 1000, DEFAULT_EXPIRY_BLOCKS, &ms, &over, None).unwrap_err();
+    assert!(
+        e.to_string().contains("is more than the ZIP-317 fee"),
+        "{e}"
+    );
 }
