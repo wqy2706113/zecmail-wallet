@@ -62,9 +62,36 @@ pub fn parse_zmr(s: &str) -> Result<u64> {
     Ok(z)
 }
 
+/// `s` without control characters (C0, DEL and C1), for text from the chain or a node (memos,
+/// node error messages) that is shown or stored for display: in a terminal they can move the
+/// cursor, clear the screen or start a line that looks like the wallet's own output. Tabs and
+/// line breaks become spaces.
+pub fn display_text(s: &str) -> String {
+    s.chars()
+        .filter_map(|c| match c {
+            c if !c.is_control() => Some(c),
+            c if c.is_whitespace() => Some(' '),
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn display_text_drops_control_characters() {
+        assert_eq!(
+            display_text("a\u{1b}[2Jb\u{7}\u{9b}31mc\0\u{7f}"),
+            "a[2Jb31mc"
+        );
+        assert_eq!(
+            display_text("line 1\r\nline 2\tend\u{85}"),
+            "line 1  line 2 end "
+        );
+        assert_eq!(display_text("Zecnero ✓ ünïcode"), "Zecnero ✓ ünïcode");
+    }
+
     #[test]
     fn amounts() {
         assert_eq!(parse_zmr("1").unwrap(), 100_000_000);

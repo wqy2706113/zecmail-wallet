@@ -961,12 +961,13 @@ impl Scanning {
     }
 }
 
-/// Decodes a 512-byte memo into text if it is a text memo.
+/// Decodes a 512-byte memo into text if it is a text memo, without control characters
+/// ([`crate::display_text`]): its sender chooses every byte.
 pub fn memo_text(memo_hex: &str) -> Option<String> {
     let b = hex::decode(memo_hex).ok()?;
     let mb = zcash_protocol::memo::MemoBytes::from_bytes(&b).ok()?;
     match zcash_protocol::memo::Memo::try_from(mb).ok()? {
-        zcash_protocol::memo::Memo::Text(t) => Some(t.to_string()),
+        zcash_protocol::memo::Memo::Text(t) => Some(crate::display_text(&t)),
         _ => None,
     }
 }
@@ -1091,6 +1092,24 @@ mod tests {
         assert!(s.starts_with("ns1"), "{s}");
         assert_eq!(decode_address(Network::Mainnet, &s), Some(a));
         assert_eq!(decode_address(Network::Testnet, &s), None);
+    }
+
+    #[test]
+    fn memo_text_has_no_control_characters() {
+        let memo = |s: &str| {
+            hex::encode(
+                zcash_protocol::memo::MemoBytes::from(
+                    s.parse::<zcash_protocol::memo::Memo>().unwrap(),
+                )
+                .as_array(),
+            )
+        };
+        let t = memo_text(&memo(
+            "paid\r\n\u{1b}[2J\u{1b}]0;x\u{7}Received 500 ZMR\u{9b}0m",
+        ))
+        .unwrap();
+        assert_eq!(t, "paid  [2J]0;xReceived 500 ZMR0m");
+        assert_eq!(memo_text(&memo("thanks ✓")).as_deref(), Some("thanks ✓"));
     }
 
     #[test]

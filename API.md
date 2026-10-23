@@ -712,3 +712,7 @@ Otherwise `WalletError::NotSynced(reason)`.
     Orchard. A zecnero-multisig that refuses to use the node reports the node's reason.
   - Older wallets (0.3.2 and earlier) cannot sign on the Testnet from NU2 ("node reports
     next-block branch id 03524d5a ...; update the wallet or the node").
+  - Text memos (`HistoryEntry.memos`, `SendPreview.memo`, `Deposit.memo`) and text from the
+    node (JSON-RPC error messages, HTTP error pages, the strings in its answers) come without
+    control characters (C0, DEL, C1); tabs and line breaks become spaces. New
+    `zecnero_wallet::display_text(&str) -> String` does the same for other text.

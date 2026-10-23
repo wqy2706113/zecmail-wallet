@@ -3212,6 +3212,42 @@ mod tests {
         });
     }
 
+    /// History shows a memo without control characters: its sender chooses every byte.
+    #[test]
+    fn history_memos_have_no_control_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = Network::Regtest;
+        let (mut w, _) =
+            Wallet::create(&dir.path().join("h.wallet"), "pw", net, offline(net)).unwrap();
+        let mut note = sapling_note(1, 100_000, 10);
+        let memo: zcash_protocol::memo::Memo =
+            "paid\r\n\u{1b}[2JReceived 500 ZMR\u{9b}0m".parse().unwrap();
+        note.memo = hex::encode(zcash_protocol::memo::MemoBytes::from(memo).as_array());
+        let tx = crate::sapling::TxInfo {
+            txid: note.txid.clone(),
+            height: Some(10),
+            time: None,
+            coinbase: false,
+            inputs: vec![],
+            outputs: vec![],
+            sapling_spends: 0,
+            sapling_value_balance: -100_000,
+            sent_to: vec![],
+            orchard_actions: 0,
+            orchard_value_balance: 0,
+        };
+        w.data
+            .sapling
+            .as_mut()
+            .unwrap()
+            .txs
+            .insert(tx.txid.clone(), tx);
+        scanned_with(&mut w, 20, vec![note]);
+        let h = w.local_history(10);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].memos, vec!["paid  [2JReceived 500 ZMR0m".to_string()]);
+    }
+
     /// The Testnet is Orchard only from NU2 (API v4.4). With the next block at NU2: Sapling
     /// recipients (a Sapling address, a unified address without Orchard), Sapling shields,
     /// Sapling and Sapling-only deposit addresses are refused, saying from which block; the

@@ -300,7 +300,8 @@ impl Rpc {
                 }
                 ureq::Error::Transport(t) => {
                     let nothing_sent = t.kind() == ureq::ErrorKind::ConnectionFailed || t.kind() == ureq::ErrorKind::Dns;
-                    let e = WalletError::NodeUnreachable(format!("{}: {t}", self.cfg.describe()));
+                    // A malformed answer's status line or header can be part of the message.
+                    let e = WalletError::NodeUnreachable(format!("{}: {}", self.cfg.describe(), crate::display_text(&t.to_string())));
                     if !idempotent && !nothing_sent {
                         return Err(e);
                     }
@@ -390,7 +391,11 @@ impl Rpc {
                 Err(WalletError::NodeUnreachable(format!("{}: /health HTTP {code}", self.cfg.describe())))
             }
             Err(ureq::Error::Status(_, _)) => Ok(None),
-            Err(ureq::Error::Transport(t)) => Err(WalletError::NodeUnreachable(format!("{}: {t}", self.cfg.describe()))),
+            Err(ureq::Error::Transport(t)) => Err(WalletError::NodeUnreachable(format!(
+                "{}: {}",
+                self.cfg.describe(),
+                crate::display_text(&t.to_string())
+            ))),
         }
     }
 
@@ -461,10 +466,25 @@ fn result_of(v: &Value) -> Result<Value> {
     if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
         return Err(rpc_err(e));
     }
-    Ok(v.get("result").cloned().unwrap_or(Value::Null))
+    let mut r = v.get("result").cloned().unwrap_or(Value::Null);
+    strip_controls(&mut r);
+    Ok(r)
 }
 
+/// Removes control characters from every string in a node's answer ([`crate::display_text`]).
+/// Nothing the wallet reads from a node has them, and its strings reach messages and status.
+fn strip_controls(v: &mut Value) {
+    match v {
+        Value::String(s) if s.chars().any(char::is_control) => *s = crate::display_text(s),
+        Value::Array(a) => a.iter_mut().for_each(strip_controls),
+        Value::Object(o) => o.values_mut().for_each(strip_controls),
+        _ => {}
+    }
+}
+
+/// A node's error page, short and without control characters, for a message.
 fn clip(s: &str) -> String {
+    let s = crate::display_text(s);
     let s = s.trim();
     if s.chars().count() > 200 {
         format!("{}…", s.chars().take(200).collect::<String>())
@@ -476,7 +496,11 @@ fn clip(s: &str) -> String {
 fn rpc_err(e: &Value) -> WalletError {
     WalletError::Rpc {
         code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
-        message: e.get("message").and_then(Value::as_str).unwrap_or("unknown").to_string(),
+        message: crate::display_text(
+            e.get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown"),
+        ),
     }
 }
 
@@ -545,6 +569,76 @@ mod tests {
         let mut o = RpcConfig::default_for(Network::Regtest);
         o.cookie_path = Some(ck);
         assert!(Rpc::new(o).unwrap().auth_header(false).unwrap().is_some());
+    }
+
+    /// A node on 127.0.0.1 that answers one request per connection with the next of `answers`
+    /// (HTTP status, body).
+    fn fake_node(answers: Vec<(u16, String)>) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (status, body) in answers {
+                let Ok((s, _)) = l.accept() else { return };
+                let mut r = BufReader::new(s);
+                let (mut line, mut len) = (String::new(), 0);
+                while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    line.clear();
+                }
+                let _ = r.read_exact(&mut vec![0; len]);
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = r.get_mut().write_all((head + &body).as_bytes());
+            }
+        });
+        url
+    }
+
+    /// Text a node chooses (a JSON-RPC error message, an HTTP error page, the chain name) reaches
+    /// error messages without control characters.
+    #[test]
+    fn node_text_has_no_control_characters() {
+        let evil = "bad\u{1b}[2J\u{1b}]0;x\u{7}\r\nerror: forged\u{9b}31m";
+        let url = fake_node(vec![
+            (
+                200,
+                json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -26, "message": evil}})
+                    .to_string(),
+            ),
+            (500, evil.to_string()),
+            (
+                200,
+                json!({"jsonrpc": "2.0", "id": 3, "result": {"chain": evil, "blocks": 5}})
+                    .to_string(),
+            ),
+        ]);
+        let mut rpc = Rpc::new(RpcConfig::custom(&url).unwrap()).unwrap();
+        rpc.set_retries(false);
+        let clean = |e: &WalletError| {
+            let s = e.to_string();
+            s.contains("forged") && !s.chars().any(char::is_control)
+        };
+        let e = rpc
+            .call_once("sendrawtransaction", json!(["00"]))
+            .unwrap_err();
+        assert!(matches!(e, WalletError::Rpc { .. }) && clean(&e), "{e:?}");
+        let e = rpc.call("getblockchaininfo", json!([])).unwrap_err();
+        assert!(
+            matches!(e, WalletError::NodeUnreachable(_)) && clean(&e),
+            "{e:?}"
+        );
+        let e = crate::sync::probe(&rpc, Network::Testnet, false)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(e, WalletError::NodeNetworkMismatch { .. }) && clean(&e),
+            "{e:?}"
+        );
     }
 
     #[test]
