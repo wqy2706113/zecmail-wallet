@@ -77,6 +77,15 @@ pub enum WalletError {
     /// coinbase, so this wallet pays only Sapling addresses. The message says what to do.
     #[error("{0}")]
     ShieldedOnly(String),
+    /// Orchard only (API v4.3): the network allows no Sapling Spends or Outputs (Mainnet from
+    /// height 1), so this wallet pays only unified addresses with an Orchard receiver and keeps
+    /// its own funds in Orchard. The message says what to do.
+    #[error("{0}")]
+    OrchardOnly(String),
+    /// A watch-only wallet (API v4.2) was asked to do something that needs a spending key
+    /// (send, shield, sign, reveal a seed) or a key it does not have.
+    #[error("watch-only wallet: {0}")]
+    WatchOnly(String),
 
     #[error("internal error: {0}")]
     Internal(String),
@@ -117,6 +126,8 @@ impl WalletError {
             Io(_) => "Io",
             Refused(_) => "Refused",
             ShieldedOnly(_) => "ShieldedOnly",
+            OrchardOnly(_) => "OrchardOnly",
+            WatchOnly(_) => "WatchOnly",
             Internal(_) => "Internal",
         }
     }

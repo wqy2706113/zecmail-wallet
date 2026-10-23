@@ -1,6 +1,6 @@
 # zecnero-wallet library API (for the Tauri command layer)
 
-Status: **v4.0** (2026-09-27). The body below describes v1.3; every change since then is in the
+Status: **v4.3** (2026-10-15, wallet 0.3.2). The body below describes v1.3; every change since then is in the
 changelog at the bottom, and v3.0 there is the current contract for node modes, syncing and the
 send gate. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
 
@@ -569,3 +569,95 @@ Otherwise `WalletError::NotSynced(reason)`.
     selected and change stays in Sapling. `sign_send` and the builder refuse any Orchard part
     below NU1 as well (a reorg back across NU1). A Regtest node without an NU1 height counts
     as before NU1. Nothing changes from NU1 on (Mainnet: from height 1).
+- v4.2 (2026-10-01; v4.1 is NU2 on nu2/wallet): **exchange tooling: viewing keys, watch-only wallets, deposits,
+  withdrawals.** Additive; the file format stays version 2. Guide: docs/exchange-integration.md.
+  - Module `viewkey`: `ViewingKeys` (Sapling and Orchard, each full or incoming),
+    `viewkey::decode(network, s)` (unified full `nuview…` / incoming `nuivk…` viewing keys,
+    ZIP-316, and the ZIP-32 Sapling extended full viewing key `nxviews…`; Zcash keys, other
+    networks' keys, spending keys and bare Sapling `nivks…`/`nviews…` keys are refused with
+    `InvalidKey` / `WrongNetwork`), `ViewScope { Full, Incoming }`, `ViewingKeyExport`, and
+    the CLI warnings `FULL_KEY_WARNING`, `INCOMING_KEY_WARNING`. Account 0; coin type 8733 on
+    Mainnet. No transparent key is ever exported.
+  - `Wallet::export_viewing_keys(&self, passphrase) -> Result<ViewingKeyExport>` (`ufvk`,
+    `uivk`, `sapling_extfvk`, `sapling_uivk` (Sapling-only UIVK), `sapling_ivk` (bare
+    `nivks…`, spec "Sapling Encodings"; not importable: no diversifier key)).
+  - Watch-only wallets: `Wallet::import_viewing_key(path, passphrase, network, rpc, key,
+    birthday)`, `is_watch_only()`, `view_scope()`. The file holds the viewing key (encrypted as
+    usual) and no `seed_phrase`, so a wallet before v4.2 refuses to open it. It scans like any
+    wallet (an incoming key: external scope only, no nullifiers, so spends, change and
+    outgoing payments are not seen and `Balance` counts everything received), shows history
+    and balances, and refuses every preview, `sign_send`, `confirm_send`, `reveal_seed`,
+    `import_wif` and transparent address with the new error `WalletError::WatchOnly` (kind
+    `"WatchOnly"`). It has no transparent addresses; `unified_address` gives its Orchard and
+    Sapling receivers only.
+  - `Wallet::shielded_unified_address(j)`: the unified address with Orchard and Sapling
+    receivers (no transparent one) at diversifier index `j`.
+  - Module `exchange` (methods on `Wallet`): `new_deposit_address(kind, label)` (address book
+    in the wallet file, field `exchange`), `deposit_addresses()`, `deposits()` (every
+    external-scope note as a `Deposit`: id `<txid>:<pool>:<index>`, height, block hash,
+    confirmations, value, attributed address / diversifier index / label, memo, spent),
+    `list_deposits(cursor, minconf, limit) -> DepositPage` (reorg-safe cursors, final from
+    `FINAL_CONFIRMATIONS` = 21; needs the node), `pending_deposits(minconf)`,
+    `received_by_address(address | "#<index>", minconf)`, `own_address_index(address)`,
+    `exchange_balance(minconf)`, `tx_status(txid)`, `validate_address(address)`,
+    `sync_status()`, `exchange_send(request_id, payments)` (idempotent by request id; signed
+    and recorded before broadcast; the wallet's shielded-only rule refuses transparent
+    recipients), `send_record(request_id)`.
+  - `exchange::server`: `serve`, `bind`, `serve_on`, `ServeOptions`, `load_or_create_token`:
+    a JSON-RPC 2.0 server over HTTP, 127.0.0.1 by default, bearer token, background sync.
+    CLI `serve`.
+  - Scan: `sapling::scan_view` and `sapling::tx_info_view` (any `ViewingKeys`;
+    `scan`/`tx_info` keep their signatures), `sync::tx_info_from_verbose_view`.
+    `SaplingState.note_blocks` (hash of each block that brought a note; serde default,
+    rewound with the scan). A watch-only sync round asks the node nothing about transparent
+    addresses.
+  - CLI: `viewing-key`, `import-viewing-key`, `deposit-address`, `deposit-addresses`,
+    `deposits`, `received`, `serve`; `ZWALLET_VIEWING_KEY`.
+  - Downgrade note: a wallet before v4.2 that opens and rewrites a hot wallet file drops the
+    `exchange` part (address book labels, withdrawal records); attribution by diversifier
+    index is unaffected.
+- v4.3 (2026-10-15, wallet 0.3.2): **Mainnet is Orchard only; shields go to Orchard.**
+  From height 1 no Mainnet transaction has a Sapling Spend or Output (docs/plans/shielded-only.md,
+  decided 2026-10-14). The Testnet keeps Sapling. Regtest follows the node's `orchard_only`
+  setting, which the wallet cannot see, through a session switch.
+  - `Network::sapling_allowed_at(height)` (Mainnet false after genesis; Testnet and Regtest
+    true). `Wallet::sapling_allowed()`: false on Mainnet, true on the Testnet, on Regtest false
+    after `Wallet::set_orchard_only(true)` (Regtest only, session only; CLI
+    `--regtest-orchard-only`). Where it is false:
+    - a Sapling address, and a unified address without an Orchard receiver, are refused as
+      recipients by every preview with the new error `WalletError::OrchardOnly` (kind
+      `"OrchardOnly"`); `preview_shield_to(Pool::Sapling)` too, before any node is asked;
+    - change always goes to Orchard, Sapling notes are never selected, `sign_send` refuses a
+      plan with a Sapling part, and `shield::build` (new `sapling_allowed` argument) refuses
+      such a plan and any built transaction that carries a Sapling bundle;
+    - `sapling_address()` and `new_sapling_address()` are refused (`OrchardOnly`);
+      `current_addresses()` returns the unified address as its second element;
+    - unified addresses carry the Orchard receiver only, and address indices step by one
+      (every Orchard index is valid), so a watch-only copy holding only the Orchard key hands
+      out the same indices;
+    - `exchange`: `new_deposit_address(Sapling, ..)` is refused; `validate_address` gives
+      `can_withdraw_to: false` with a `reason` for Sapling addresses and unified addresses
+      without an Orchard receiver.
+  - Mainnet keys: a seeded Mainnet wallet scans, exports and makes addresses with the Orchard
+    key only (`ViewingKeys::orchard_only`). `export_viewing_keys` on Mainnet gives `ufvk` and
+    `uivk` with the Orchard item only and no Sapling forms. `viewkey::decode` on Mainnet ignores
+    a key's Sapling item and refuses a key with no Orchard item (`InvalidKey`).
+  - Unified addresses never carry a transparent receiver, on every network (`unified_address`
+    is `shielded_unified_address` at the current index). The transparent address is for mined
+    coins only: `receive_address`.
+  - `preview_shield()` and `preview_shield_from(from)` shield into Orchard (Sapling before
+    NU1, where the network has Sapling). `Pool`'s serde default stays Sapling for old previews.
+  - `Wallet::immature_coinbase() -> Option<(Zatoshis, u32)>`: immature coinbase and the first
+    block in which some of it can be shielded. `preview_shield` still answers
+    `InsufficientFunds` when nothing is mature.
+  - `exchange_shield(request_id, max_inputs)`: mature transparent coins, coinbase included,
+    into the wallet's Orchard address, idempotent by request id like `exchange_send`.
+    `SendRecord.shield` (serde default false). JSON-RPC method `shield {request_id,
+    max_inputs?}`.
+  - `params::check_linked_constants` also refuses a build whose vendored Mainnet coin type is
+    not 8733.
+  - CLI: `--regtest-orchard-only`; `shield` defaults to `--pool orchard`; `receive` (alias
+    `mining-address`) prints a "coinbase only" label on standard error and the address alone
+    on standard output; `shield` with only immature coinbase says from which block it can be
+    shielded, and after a shield says what is still immature; `new` shows the unified address
+    first; `z-address` and `viewing-key --sapling` are refused on Mainnet.

@@ -44,6 +44,7 @@ use crate::error::{Result, WalletError};
 use crate::orchard_pool::{OrchardNoteRec, OrchardTree, OrchardWitness};
 use crate::params::Network;
 use crate::rpc::Rpc;
+use crate::viewkey::ViewingKeys;
 use orchard::tree::MerkleHashOrchard;
 
 pub const REORG_DEPTH: u32 = 20;
@@ -249,6 +250,10 @@ pub struct SaplingState {
     /// without asking the node about them).
     #[serde(default)]
     pub txs: BTreeMap<String, TxInfo>,
+    /// Hash of every block in which the scan found a note of this wallet, by height (API
+    /// v4.2): the exchange cursors name the block a deposit is in. Rewound with the scan.
+    #[serde(default)]
+    pub note_blocks: BTreeMap<u32, String>,
 }
 
 impl SaplingState {
@@ -260,6 +265,7 @@ impl SaplingState {
             tip: None,
             history: VecDeque::new(),
             txs: BTreeMap::new(),
+            note_blocks: BTreeMap::new(),
         }
     }
 
@@ -338,6 +344,24 @@ pub fn tx_info(
     dfvk: &DiversifiableFullViewingKey,
     ofvk: &orchard::keys::FullViewingKey,
 ) -> TxInfo {
+    tx_info_view(
+        network,
+        tx,
+        height,
+        time,
+        &ViewingKeys::full(dfvk.clone(), ofvk.clone()),
+    )
+}
+
+/// As [`tx_info`], with whatever viewing keys the wallet has (API v4.2): outgoing payments
+/// are recovered only with full viewing keys.
+pub fn tx_info_view(
+    network: Network,
+    tx: &Transaction,
+    height: Option<u32>,
+    time: Option<i64>,
+    keys: &ViewingKeys,
+) -> TxInfo {
     let (mut inputs, mut outputs, mut coinbase) = (vec![], vec![], false);
     if let Some(b) = tx.transparent_bundle() {
         coinbase = b.is_coinbase();
@@ -356,21 +380,22 @@ pub fn tx_info(
     if let Some(b) = tx.sapling_bundle() {
         sapling_spends = b.shielded_spends().len() as u32;
         sapling_value_balance = i64::from(*b.value_balance());
-        let ovk = dfvk.to_ovk(Scope::External);
-        for (addr, v, _) in recover_outputs(tx, &ovk).into_iter().flatten() {
-            if v == 0 || dfvk.decrypt_diversifier(&addr).is_some() {
-                continue;
+        if let Some(ovk) = keys.sapling_ovk(Scope::External) {
+            for (addr, v, _) in recover_outputs(tx, &ovk).into_iter().flatten() {
+                if v == 0 || keys.sapling_index_of(&addr).is_some() {
+                    continue;
+                }
+                sent_to.push((encode_address(network, &addr), v));
             }
-            sent_to.push((encode_address(network, &addr), v));
         }
     }
     let (mut orchard_actions, mut orchard_value_balance) = (0, 0);
     if let Some(b) = tx.orchard_bundle() {
         orchard_actions = b.actions().len() as u32;
         orchard_value_balance = i64::from(*b.value_balance());
-        let ovks = [ofvk.to_ovk(orchard::keys::Scope::External), ofvk.to_ovk(orchard::keys::Scope::Internal)];
+        let ovks = keys.orchard_ovks();
         for (addr, v, _) in crate::orchard_pool::recover_outputs(b, &ovks).into_iter().flatten() {
-            if v == 0 || ofvk.scope_for_address(&addr).is_some() {
+            if v == 0 || keys.orchard_index_of(&addr).is_some() {
                 continue;
             }
             sent_to.push((crate::orchard_pool::encode_orchard_only(network, &addr), v));
@@ -523,6 +548,30 @@ pub fn scan(
     progress: &ScanProgress,
     budget: Option<Duration>,
 ) -> Result<ScanReport> {
+    scan_view(
+        state,
+        network,
+        &ViewingKeys::full(dfvk.clone(), ofvk.clone()),
+        rpc,
+        tip,
+        progress,
+        budget,
+    )
+}
+
+/// As [`scan`], with whatever viewing keys the wallet has (API v4.2). With incoming viewing
+/// keys only the external scope is decrypted and no nullifier is known, so spends are not
+/// seen (the notes' `nullifier` is empty).
+#[allow(clippy::too_many_arguments)]
+pub fn scan_view(
+    state: &mut SaplingState,
+    network: Network,
+    keys: &ViewingKeys,
+    rpc: &Rpc,
+    tip: u32,
+    progress: &ScanProgress,
+    budget: Option<Duration>,
+) -> Result<ScanReport> {
     use std::sync::atomic::Ordering::Relaxed;
     let started = Instant::now();
     progress.target.store(tip, Relaxed);
@@ -554,6 +603,7 @@ pub fn scan(
                     report.rewound_from.get_or_insert(from);
                     let h = prev.height;
                     state.txs.retain(|_, t| t.height.is_none_or(|x| x <= h));
+                    state.note_blocks.retain(|x, _| *x <= h);
                     state.tip = Some(prev);
                 }
                 None => {
@@ -579,15 +629,15 @@ pub fn scan(
         report.done = true;
         return Ok(report);
     }
-    let ivks = [
-        (Scope::External, PreparedIncomingViewingKey::new(&dfvk.to_ivk(Scope::External))),
-        (Scope::Internal, PreparedIncomingViewingKey::new(&dfvk.to_ivk(Scope::Internal))),
+    let ivks = keys.sapling_ivks();
+    let nks = [
+        (Scope::External, keys.sapling_nk(Scope::External)),
+        (Scope::Internal, keys.sapling_nk(Scope::Internal)),
     ];
-    let nks = [(Scope::External, dfvk.to_nk(Scope::External)), (Scope::Internal, dfvk.to_nk(Scope::Internal))];
     // Blocks at or above this height may still be reorganized: keep a checkpoint for each.
     let checkpoint_from = tip.saturating_sub(REORG_DEPTH);
 
-    let oivks = crate::orchard_pool::ivks(ofvk);
+    let oivks = keys.orchard_ivks();
     let mut scan = Scanning {
         tree: tree_from_hex(&cur.tree)?,
         witnesses: cur.notes.iter().map(|n| if n.spent_in.is_none() { n.witness().ok() } else { None }).collect(),
@@ -600,6 +650,7 @@ pub fn scan(
             .collect::<Result<Vec<_>>>()?,
         onotes: cur.orchard_notes,
         new_txs: vec![],
+        new_blocks: vec![],
         last: (cur.height, cur.block_hash),
         committed: cur.height,
     };
@@ -640,7 +691,17 @@ pub fn scan(
                         // The node's chain changed under us; the next scan rewinds.
                         return Ok(());
                     }
-                    scan.block(network, dfvk, &ivks, &nks, ofvk, &oivks, h, &hdr, &txs, &mut report)?;
+                    scan.block(
+                        network,
+                        keys,
+                        &ivks,
+                        &nks,
+                        &oivks,
+                        h,
+                        &hdr,
+                        &txs,
+                        &mut report,
+                    )?;
                     progress.scanned.store(h, Relaxed);
                     if h >= checkpoint_from {
                         scan.commit(state);
@@ -673,6 +734,8 @@ struct Scanning {
     onotes: Vec<OrchardNoteRec>,
     owitnesses: Vec<Option<OrchardWitness>>,
     new_txs: Vec<TxInfo>,
+    /// (height, hash) of blocks that brought new notes since the last commit.
+    new_blocks: Vec<(u32, String)>,
     /// Height and hash of the last block processed.
     last: (u32, String),
     /// Height of the last block written into the state.
@@ -684,25 +747,31 @@ impl Scanning {
     fn block(
         &mut self,
         network: Network,
-        dfvk: &DiversifiableFullViewingKey,
-        ivks: &[(Scope, PreparedIncomingViewingKey); 2],
-        nks: &[(Scope, sapling::keys::NullifierDerivingKey); 2],
-        ofvk: &orchard::keys::FullViewingKey,
-        oivks: &[orchard::keys::IncomingViewingKey; 2],
+        keys: &ViewingKeys,
+        ivks: &[(Scope, PreparedIncomingViewingKey)],
+        nks: &[(Scope, Option<sapling::keys::NullifierDerivingKey>); 2],
+        oivks: &[(orchard::keys::Scope, orchard::keys::IncomingViewingKey)],
         h: u32,
         hdr: &BlockHeader,
         txs: &[Transaction],
         report: &mut ScanReport,
     ) -> Result<()> {
+        let notes_before = report.new_notes;
         for tx in txs {
             let mut ours = false;
             let mut txid = None;
             if let Some(bundle) = tx.orchard_bundle() {
-                ours |= self.orchard_bundle(tx, bundle, ofvk, oivks, h, &mut txid, report)?;
+                ours |= self.orchard_bundle(tx, bundle, keys, oivks, h, &mut txid, report)?;
             }
             let Some(bundle) = tx.sapling_bundle() else {
                 if ours {
-                    self.new_txs.push(tx_info(network, tx, Some(h), Some(i64::from(hdr.time)), dfvk, ofvk));
+                    self.new_txs.push(tx_info_view(
+                        network,
+                        tx,
+                        Some(h),
+                        Some(i64::from(hdr.time)),
+                        keys,
+                    ));
                 }
                 continue;
             };
@@ -728,7 +797,11 @@ impl Scanning {
                         let w = Witness::from_tree(self.tree.clone()).ok_or_else(|| WalletError::Internal("witness".into()))?;
                         let pos = u64::from(w.witnessed_position());
                         let nk = &nks.iter().find(|(s, _)| s == scope).expect("both scopes").1;
-                        let nf = note.nf(nk, pos);
+                        // Without a full viewing key the nullifier is unknown (and spends unseen).
+                        let nf = nk
+                            .as_ref()
+                            .map(|nk| hex::encode(note.nf(nk, pos).0))
+                            .unwrap_or_default();
                         self.notes.push(NoteRec {
                             txid: txid.get_or_insert_with(|| tx.txid().to_string()).clone(),
                             output_index: oi as u32,
@@ -737,7 +810,7 @@ impl Scanning {
                             internal: *scope == Scope::Internal,
                             recipient: hex::encode(note.recipient().to_bytes()),
                             rseed: rseed_hex(note.rseed()),
-                            nullifier: hex::encode(nf.0),
+                            nullifier: nf,
                             memo: hex::encode(memo),
                             witness: String::new(),
                             spent_in: None,
@@ -751,8 +824,17 @@ impl Scanning {
                 }
             }
             if ours {
-                self.new_txs.push(tx_info(network, tx, Some(h), Some(i64::from(hdr.time)), dfvk, ofvk));
+                self.new_txs.push(tx_info_view(
+                    network,
+                    tx,
+                    Some(h),
+                    Some(i64::from(hdr.time)),
+                    keys,
+                ));
             }
+        }
+        if report.new_notes != notes_before {
+            self.new_blocks.push((h, hdr.hash.clone()));
         }
         self.last = (h, hdr.hash.clone());
         Ok(())
@@ -765,8 +847,8 @@ impl Scanning {
         &mut self,
         tx: &Transaction,
         bundle: &orchard::Bundle<A, V>,
-        ofvk: &orchard::keys::FullViewingKey,
-        oivks: &[orchard::keys::IncomingViewingKey; 2],
+        keys: &ViewingKeys,
+        oivks: &[(orchard::keys::Scope, orchard::keys::IncomingViewingKey)],
         h: u32,
         txid: &mut Option<String>,
         report: &mut ScanReport,
@@ -783,8 +865,23 @@ impl Scanning {
                 }
             }
         }
+        if oivks.is_empty() {
+            for action in bundle.actions() {
+                let leaf = MerkleHashOrchard::from_cmx(action.cmx());
+                self.otree
+                    .append(leaf)
+                    .map_err(|_| WalletError::Internal("orchard tree full".into()))?;
+                for w in self.owitnesses.iter_mut().flatten() {
+                    w.append(leaf)
+                        .map_err(|_| WalletError::Internal("orchard witness full".into()))?;
+                }
+            }
+            return Ok(ours);
+        }
+        let ivk_list: Vec<orchard::keys::IncomingViewingKey> =
+            oivks.iter().map(|(_, k)| k.clone()).collect();
         let mut found: BTreeMap<usize, (orchard::Note, orchard::Address, [u8; 512])> = bundle
-            .decrypt_outputs_with_keys(oivks)
+            .decrypt_outputs_with_keys(&ivk_list)
             .into_iter()
             .map(|(i, _, n, a, m)| (i, (n, a, m)))
             .collect();
@@ -799,11 +896,28 @@ impl Scanning {
             if orchard::note::ExtractedNoteCommitment::from(note.commitment()) != *action.cmx() {
                 continue;
             }
-            let Some(scope) = ofvk.scope_for_address(&addr) else { continue };
-            let w = OrchardWitness::from_tree(self.otree.clone()).ok_or_else(|| WalletError::Internal("orchard witness".into()))?;
-            let nf = note.nullifier(ofvk).to_bytes();
+            let Some((_, scope)) = keys.orchard_index_of(&addr) else {
+                continue;
+            };
+            let w = OrchardWitness::from_tree(self.otree.clone())
+                .ok_or_else(|| WalletError::Internal("orchard witness".into()))?;
+            let fvk = keys.orchard_fvk();
+            let nf = fvk.map(|f| note.nullifier(f).to_bytes()).unwrap_or([0; 32]);
             let t = txid.get_or_insert_with(|| tx.txid().to_string()).clone();
-            self.onotes.push(OrchardNoteRec::new(t, ai as u32, h, &note, scope == orchard::keys::Scope::Internal, nf, &memo));
+            let mut rec = OrchardNoteRec::new(
+                t,
+                ai as u32,
+                h,
+                &note,
+                scope == orchard::keys::Scope::Internal,
+                nf,
+                &memo,
+            );
+            if fvk.is_none() {
+                // Without a full viewing key the nullifier is unknown (and spends unseen).
+                rec.nullifier = String::new();
+            }
+            self.onotes.push(rec);
             self.owitnesses.push(Some(w));
             report.new_notes += 1;
             ours = true;
@@ -839,6 +953,9 @@ impl Scanning {
         }
         for t in self.new_txs.drain(..) {
             state.txs.insert(t.txid.clone(), t);
+        }
+        for (h, hash) in self.new_blocks.drain(..) {
+            state.note_blocks.insert(h, hash);
         }
         self.committed = self.last.0;
     }
