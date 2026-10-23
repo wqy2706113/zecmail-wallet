@@ -6,7 +6,9 @@
 //!   `zecnerod/zebra-chain/src/parameters/network_upgrade.rs` (`CONSENSUS_BRANCH_IDS`).
 //! - Activation: Overwinter..NU6 all at height 1 on Mainnet and Testnet
 //!   (`zebra-chain/src/parameters/network_upgrade.rs`, `TESTNET_ACTIVATION_HEIGHTS`), so
-//!   every non-genesis transaction is v5 under `0x01524D5A`.
+//!   every non-genesis transaction is v5. NU1 (`0x02524D5A`, `BranchId::Nu6_2`) is active on
+//!   Mainnet from height 1 and on the Testnet from `TESTNET_NU1_HEIGHT`: the branch id is
+//!   always `branch_id_for(network, height)`, never a fixed number.
 //! - Transparent prefixes: `zecnerod/vendor/zcash_protocol/src/constants/{mainnet,testnet,regtest}.rs`:
 //!   Mainnet P2PKH `0x0BD3` ("N1"), P2SH `0x0BD8` ("N3"); Testnet/Regtest P2PKH `0x19C4` ("nm"),
 //!   P2SH `0x1959` ("n2"); WIF secret-key prefix `0x80` / `0xEF`.
@@ -279,6 +281,47 @@ pub fn branch_id_for(network: Network, height: u32) -> BranchId {
     BranchId::for_height(&network.params(), BlockHeight::from_u32(height))
 }
 
+/// Every upgrade `ZecneroParams::activation_height` gives a height for (add new ones here).
+const KNOWN_UPGRADES: &[NetworkUpgrade] = &[
+    NetworkUpgrade::Overwinter,
+    NetworkUpgrade::Sapling,
+    NetworkUpgrade::Blossom,
+    NetworkUpgrade::Heartwood,
+    NetworkUpgrade::Canopy,
+    NetworkUpgrade::Nu5,
+    NetworkUpgrade::Nu6,
+    NetworkUpgrade::Nu6_1,
+    NetworkUpgrade::Nu6_2,
+];
+
+/// The consensus branch ids this build signs with on `network`: each with the first height
+/// it applies from, in height order. Regtest's NU1 is listed only once the node's height is
+/// known.
+pub fn branch_schedule(network: Network) -> Vec<(u32, BranchId)> {
+    let p = network.params();
+    let mut heights: Vec<u32> =
+        std::iter::once(1).chain(KNOWN_UPGRADES.iter().filter_map(|nu| p.activation_height(*nu)).map(u32::from)).collect();
+    heights.sort_unstable();
+    heights.dedup();
+    let mut out: Vec<(u32, BranchId)> = vec![];
+    for h in heights {
+        let b = branch_id_for(network, h);
+        if out.last().map(|(_, last)| *last) != Some(b) {
+            out.push((h, b));
+        }
+    }
+    out
+}
+
+/// Zecnero's name for the upgrade that introduced consensus branch `id`.
+pub fn upgrade_name(id: u32) -> Option<&'static str> {
+    match id {
+        ZECNERO_BRANCH_ID => Some("Genesis"),
+        ZECNERO_NU1_BRANCH_ID => Some("NU1"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,7 +374,16 @@ mod tests {
         // No expiry crosses the switch.
         assert_eq!(expiry_for(Network::Regtest, 140, false), Some(149));
         assert_eq!(expiry_for(Network::Regtest, 150, false), Some(150 + EXPIRY_DELTA));
+        assert_eq!(branch_schedule(Network::Regtest), [(1, BranchId::Nu6), (150, BranchId::Nu6_2)]);
         set_regtest_nu1_height(None);
+        assert_eq!(branch_schedule(Network::Regtest), [(1, BranchId::Nu6)]);
+        // What the recovery kit prints: Mainnet NU1 from block 1, never the Genesis branch.
+        assert_eq!(branch_schedule(Network::Mainnet), [(1, BranchId::Nu6_2)]);
+        assert_eq!(
+            branch_schedule(Network::Testnet),
+            [(1, BranchId::Nu6), (TESTNET_NU1_HEIGHT, BranchId::Nu6_2)]
+        );
+        assert_eq!((upgrade_name(ZECNERO_BRANCH_ID), upgrade_name(ZECNERO_NU1_BRANCH_ID)), (Some("Genesis"), Some("NU1")));
         assert!(is_zecnero_branch(0x0152_4D5A) && is_zecnero_branch(0x0252_4D5A) && !is_zecnero_branch(0xc8e7_1055));
     }
 
