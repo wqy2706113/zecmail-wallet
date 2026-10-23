@@ -208,6 +208,17 @@ On Windows, run `.\zecnero-wallet.exe new` in PowerShell.
 
 A node you do not run can see your IP address; every transaction you send, and when; and your transparent addresses with their balances and history, because the wallet looks up their coins by address, so the node can tell that they belong together. It also sees which blocks the wallet downloads, which shows roughly when the wallet was created. It cannot see your keys or recovery phrase, which shielded addresses and notes are yours, your shielded balance, or the amounts and memos of shielded transactions, which stay encrypted: the wallet downloads every block and finds its notes itself. The public node is run by the Zecnero project behind Cloudflare. For full privacy, run your own node.
 
+### What the wallet trusts its node for
+
+The wallet believes its node about the chain. It checks that the node is on the wallet's network with the same network upgrades (NU1 and NU2 heights, branch id) and that the blocks it downloads link up, but it does not check proof of work or the consensus rules. So the node decides:
+
+- **Chain data**: which blocks make up the chain, the tip height, and so how many confirmations a payment has.
+- **Balances**: your transparent coins are what the node lists for your addresses, and your shielded balance is what the wallet finds in the blocks the node sends.
+- **Fees**: the wallet works out the ZIP-317 fee itself and refuses one above 0.01 ZMR, so the node does not set it. The fee `history` shows for a transaction is worked out from what the node returns.
+- **Broadcast**: a transaction you send reaches the network only through the node.
+
+What this means for you: a node that lies can show a payment that is not on the real chain, hide one that is, show the wrong balance or number of confirmations, or keep your transactions off the network. A send it holds back stays pending until it expires, at most 40 blocks (about 50 minutes) after it was built, and then its coins can be spent again. It cannot spend your coins or learn your keys, and it cannot change who you pay, how much, or the fee, because the wallet builds and signs every transaction itself. Only a node you run yourself needs no trust: with the public node you trust the Zecnero project and Cloudflare, and with a custom node whoever runs it. Before you treat a large payment as received, check it on your own node.
+
 ### Your own node
 
 You need a Testnet zecnerod with RPC on. Download and verify `zecnerod` as in steps 02 and 03 of the [mining guide](https://zecnero.org/mine). Then give it a config with RPC on loopback and start it:
@@ -344,6 +355,7 @@ The desktop wallet uses the same file, so the CLI and the GUI see the same walle
 ## Security
 
 - **Where keys are stored.** The seed phrase, imported keys and wallet state are kept in the wallet file, encrypted. The wallet talks to the node you chose (the public node, your own, or a custom URL) and, once, to downloads.zecnero.org for the Sapling parameters. Private keys never leave your machine; see "Which node, and what it can see" for what a node learns.
+- **Trust in the node.** The wallet takes the chain, your transparent coins and the number of confirmations from its node, and does not check proof of work. Use your own node for payments that matter; see "What the wallet trusts its node for".
 - **Encryption.** Your passphrase goes through Argon2id (64 MiB memory, 3 passes, 1 lane, 16-byte random salt) to a 256-bit key. The wallet data is sealed with XChaCha20-Poly1305 under a random 24-byte nonce. The file header (format, version, network, KDF parameters, nonce) is authenticated as associated data, so it cannot be changed without the file failing to open. Every save draws a fresh salt and nonce and writes atomically (temp file, fsync, rename). On Linux the file is created with mode 0600.
 - **Backup.** The 24 words are the backup. `new` shows them once; write them down offline. Anyone with the words can spend your coins. Keys imported with `import` are not derived from the seed, so keep your `zecnero-keygen` output as well.
 - **Restore.** `restore` reads the words from the terminal and asks for a new passphrase. Pass `--birthday` with a height from before the wallet's first transaction to make the shielded scan faster; the default of 1 scans the whole chain.
