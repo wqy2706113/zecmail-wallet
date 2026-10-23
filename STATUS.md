@@ -1,5 +1,52 @@
 # zecnero-wallet status
 
+## 0.4.0 (Testnet NU2: branch id 0x03524D5A, Orchard only from NU2, move-to-orchard)
+
+Branch nu2/orchard-only-testnet, API v4.4. On 0.3.2 (mainnet/orchard-only) with the ceremony
+branch (mainnet/recovery-kit-on-main) merged first. NU2 code ported from nu2/wallet 2b0cbb6
+(0.3.1, never released on this line), built against zecnerod's v2 vendored zcash_protocol.
+
+- NU2 is the Nu6_3 variant, branch id 0x03524D5A, from the Testnet's NU2 height (read from the
+  vendored zcash_protocol: a placeholder until the NU2 freeze; the wallet keeps no copy) and
+  from the Regtest node's "NU6.3" height. Transactions stay v5. Mainnet's heights are the
+  vendored ones, so Mainnet's branch id is set in zecnerod alone.
+- The Testnet is Orchard only from NU2: Sapling and Sapling-only unified recipients, Sapling
+  shields (`--pool sapling`), Sapling change and Sapling addresses are refused from NU2, as on
+  Mainnet, and the refusals name the height. Sapling notes left at NU2 can never be spent: the
+  balance shows them as frozen.
+- Before NU2: change goes to Orchard, and a transaction with a Sapling part expires below NU2.
+  `move-to-orchard` (library `preview_move_to_orchard`) moves every Sapling note into the
+  wallet's Orchard address, up to 150 notes a transaction, until none is left. `balance` says
+  when a Sapling balance has to be moved by.
+- zecnero-multisig: expiry below the next branch change, the kit lists NU2, and `create` and
+  `review` refuse a Sapling output where the network is Orchard only. The tool pays Sapling and
+  transparent addresses only, so it cannot make a spend on Mainnet or on the Testnet from NU2
+  until its Orchard path is built.
+- Release builds ignore `ZWALLET_TEST_FAST_KDF` (fix/release-kdf merged).
+- Release: when 0.4.0 is uploaded it becomes the recommended Testnet release in place of 0.3.2;
+  the README badge and download links name 0.4.0 already, so push this branch with the upload.
+  The Testnet NU2 height is the vendored placeholder until the freeze re-sets it in zecnerod:
+  build the release against the re-heighted node tree (the wallet itself has no copy to change).
+
+Tests (worktree ~/zecnero/agent-wt/d22-w1/zecnero-wallet with ../zecnerod at
+v2-node/orchard-only-regtest-nodate 39c56b5fa; node = zecnerod 0.3.0 built from it; builds
+through run/rust2.sh): `cargo test --release --lib` 89 pass, 1 ignored (the params download);
+clippy --all-targets clean. The crate is not rustfmt-formatted, so `cargo fmt` is not run
+crate-wide: new functions and tests/regtest_nu2.rs are rustfmt-clean; lines added inside
+existing functions follow those functions' style (params.rs +8 rustfmt hunks, multisig.rs,
+multisig/ceremony.rs and multisig/tests.rs +2 each; wallet.rs and shield.rs no more than base). Regtest (`--release --test <each> -- --ignored --test-threads=1`):
+14 pass: regtest_nu2 (new: NU1 at 2, NU2 at 160; move-to-orchard through the CLI moves both
+of a wallet's Sapling notes in one transaction expiring at NU2 - 1; from NU2 the wallet
+refuses Sapling recipients, Sapling shields and a late move, shows the unmoved note as frozen;
+the node refuses a Sapling payment signed before NU2 and a Sapling output built by hand for
+NU2; Orchard spends after NU2; no Sapling bundle in any block from NU2; exact balances),
+regtest_multisig_ceremony (2, with founder_spends_across_nu2), regtest_orchard_only, e2e,
+batch, orchard_wallet (2), orchard_nu1, exchange, reorg, shielded_only, shielded,
+exchange_rpc; lock and kdf pass. Each rule broken on purpose fails tests: Sapling allowed
+from NU2 (5 lib tests), no NU2 branch id (20), Sapling change before NU2 (1), both builder
+expiry guards removed (1). Not run: regtest_multisig and regtest_node_modes (need
+zecnero-gateway), regtest_migration_021 (needs the 0.2.1 binary).
+
 ## 0.3.2 (Mainnet line: Orchard only; replaces 0.2.2 as the recommended Testnet release)
 
 Branch mainnet/orchard-only, API v4.3. Built on 0.3.0-beta (main 0cf1fa4) with the exchange

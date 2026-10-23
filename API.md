@@ -1,6 +1,6 @@
 # zecnero-wallet library API (for the Tauri command layer)
 
-Status: **v4.4** (NU2 on the Testnet). The body below describes v1.3; every change since then is in the
+Status: **v4.4** (wallet 0.4.0, NU2 on the Testnet). The body below describes v1.3; every change since then is in the
 changelog at the bottom, and v3.0 there is the current contract for node modes, syncing and the
 send gate. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
 
@@ -652,7 +652,8 @@ Otherwise `WalletError::NotSynced(reason)`.
     on standard output; `shield` with only immature coinbase says from which block it can be
     shielded, and after a shield says what is still immature; `new` shows the unified address
     first; `z-address` and `viewing-key --sapling` are refused on Mainnet.
-- v4.4 (NU2 on the Testnet; on v4.3, replacing v4.1 of nu2/wallet, which was never on this line):
+- v4.4 (wallet 0.4.0, NU2 on the Testnet; on v4.3, replacing v4.1 of nu2/wallet, which was never on
+  this line):
   **NU2: branch id 0x03524D5A, and the Testnet is Orchard only from NU2.** NU2 (RandomX v2,
   docs/plans/nu2-randomx-v2.md) changes the proof of work and the consensus branch id, and from
   it no Testnet transaction, coinbase included, may have a Sapling Spend or Output (zecnerod
