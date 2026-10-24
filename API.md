@@ -725,3 +725,8 @@ Otherwise `WalletError::NotSynced(reason)`.
     node (JSON-RPC error messages, HTTP error pages, the strings in its answers) come without
     control characters (C0, DEL, C1); tabs and line breaks become spaces. New
     `zecnero_wallet::display_text(&str) -> String` does the same for other text.
+  - A sync broadcasts a pending send again when the node has neither mined it nor holds it in
+    its mempool and it has not expired: zecnerod does not put the transactions of a block that
+    a reorg removed back into its mempool once the mempool has seen that block. The wallet file
+    keeps the signed transaction with each pending send (serde default); a send signed by an
+    older wallet is not broadcast again.
