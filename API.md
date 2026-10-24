@@ -103,12 +103,12 @@ pub struct SendPreview {
     pub id: String,               // opaque; pass back to confirm_send
     pub to: String,
     pub amount: Zatoshis,
-    pub fee: Zatoshis,            // ZIP-317 conventional fee (+ any dust folded in, flagged below)
+    pub fee: Zatoshis,            // ZIP-317 conventional fee, never more
     pub change: Zatoshis,         // 0 if no change output
     pub change_address: Option<String>, // always an address of this wallet
     pub inputs: u32,
     pub total_in: Zatoshis,
-    pub dust_added_to_fee: Zatoshis,
+    pub dust_added_to_fee: Zatoshis, // always 0 since v4.4
     pub is_sweep: bool,
     pub expiry_height: u32,
 }
@@ -292,8 +292,11 @@ Otherwise `WalletError::NotSynced(reason)`.
   derived and persisted to disk **before** the transaction is broadcast.
 - Fee is ZIP-317 (`5000 * max(2, max(inputs, outputs))` zats for P2PKH) and is
   hard-capped at 0.01 ZMR (`FEE_CAP`); a preview above the cap is refused.
-- Outputs below the node's dust threshold are refused; dust change is folded into
-  the fee and reported in `dust_added_to_fee`.
+- Outputs below the node's dust threshold are refused. No remainder is ever added to
+  the fee (v4.4): shielded change is kept as a note however small (notes have no dust
+  rule); transparent change below the threshold, or a remainder that does not pay for
+  a change output, makes the wallet spend another note or coin, or refuse the payment
+  when none is left.
 - Transactions are v5 with the consensus branch ID for the block they target,
   `params::branch_id_for(network, tip + 1)`: 0x03524D5A (NU2) on Mainnet from height 1;
   on the Testnet 0x01524D5A below `TESTNET_NU1_HEIGHT`, 0x02524D5A from it and 0x03524D5A
@@ -509,6 +512,16 @@ Otherwise `WalletError::NotSynced(reason)`.
   {Dice, OsRng} (as_str "dice"/"os-rng", describe), key_record(key, source) (the public
   record keygen --out writes, ending "entropy: <source>"), MAINNET_OS_RNG_CONFIRMATION,
   MAINNET_OS_RNG_SUPPORTED, mainnet_os_rng_confirmed}`. The GUI does not use them.
+- v3.2, also (zecnero-multisig, 2026-10-23), additive: `multisig::Review.{branch_id,
+  branch_height}`, the consensus branch id the spend is signed for (checked as before) and the
+  block it is the network's id for; `Review::summary` shows them on a `Branch id:` line.
+  `ceremony::recovery_kit` gives the spending steps under the network's rules (change to a
+  shielded address with `--change` and `--expect-change` where a spend has no transparent
+  outputs), and its Mainnet text names no branch id.
+- v3.2, also (zecnero-multisig, 2026-10-23), behaviour change: `multisig::plan_with` never adds
+  change below the dust limit to the fee: it takes another coin, or refuses (`Refused`, saying
+  how much more or less to pay) when none is left. Sapling change has no dust limit.
+  `Plan.dust_to_fee` is always 0, and `review` refuses a fee above ZIP-317.
 - v4.0 (2026-09-27): **Orchard and unified addresses.** Additive for callers, but the wallet
   file format changes (version 2) and a v0.2.x wallet cannot open a version 2 file.
   - Orchard keys from the seed: `m_Orchard/32'/coin_type'/0'` (coin type 1 on Testnet/Regtest,
@@ -704,6 +717,12 @@ Otherwise `WalletError::NotSynced(reason)`.
     `preview_send_many_shielded(&[Payment])` pay a unified address through its Orchard
     receiver (memo included); from NU2 a Sapling address, or a unified address without an
     Orchard receiver, is refused with `OrchardOnly`.
+  - No remainder is added to the fee: wallet sends pay exactly the ZIP-317 fee, and
+    `dust_added_to_fee` is always 0. Shielded change is kept as a note however small, below
+    the transparent dust limit (54 zats) too. A remainder that is more than the fee without
+    change but does not pay for the change output's action, and transparent change below the
+    dust limit, make the send spend another note or coin; with none left it is refused with
+    `Refused`, saying how much more or less to pay.
   - Multisig: `multisig_expiry` caps below the next branch change after the target (NU1 or
     NU2); new `Pst` field `regtest_nu2_height` (serde default, omitted when unset);
     `multisig::check_orchard_only`: `create` and `review` refuse a Sapling output that could be
@@ -712,6 +731,10 @@ Otherwise `WalletError::NotSynced(reason)`.
     Orchard. A zecnero-multisig that refuses to use the node reports the node's reason.
   - Older wallets (0.3.2 and earlier) cannot sign on the Testnet from NU2 ("node reports
     next-block branch id 03524d5a ...; update the wallet or the node").
+  - Text memos (`HistoryEntry.memos`, `SendPreview.memo`, `Deposit.memo`) and text from the
+    node (JSON-RPC error messages, HTTP error pages, the strings in its answers) come without
+    control characters (C0, DEL, C1); tabs and line breaks become spaces. New
+    `zecnero_wallet::display_text(&str) -> String` does the same for other text.
 - v4.5 (zecnero-multisig, on v4.4): **multisig spends pay Orchard.** A founder spend (P2SH
   inputs) can pay an Orchard unified address, with Orchard change, wherever the network has
   Orchard (from NU1): Mainnet, and the Testnet before and after NU2. The wallet API is unchanged.
@@ -726,9 +749,10 @@ Otherwise `WalletError::NotSynced(reason)`.
     the transparent inputs only; each input's SIGHASH_ALL digest covers the Orchard actions.
   - File format **version 2** (`multisig::PST_VERSION_ORCHARD`): written only when the spend
     has an Orchard output; adds `pool: "orchard"` outputs and `orchard_ovk` (hex). Every other
-    spend is still written as version 1, byte for byte as 0.4.0 writes it. Releases up to 0.4.0
-    refuse a version 2 file when loading it ("unsupported format zecnero-multisig-pst version
-    2"); this release reads 1 and 2 and refuses other versions.
+    spend is still written as version 1, field for field as 0.4.0 writes it (the informational
+    `summary` also names the branch id). Releases up to 0.4.0 refuse a version 2 file when
+    loading it ("unsupported format zecnero-multisig-pst version 2"); this release reads 1 and
+    2 and refuses other versions.
   - `review` checks the Orchard bundle against the file: version and flags of the branch,
     the empty-tree anchor, the action count the outputs need, every action that decrypts with
     `orchard_ovk` to a nonzero value is a file output (receiver, value, empty memo), the value

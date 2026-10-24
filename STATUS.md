@@ -172,6 +172,73 @@ The shielded-only / NU1 wallet is 0.2.2. The released 0.2.1 fails at NU1 (it exp
 Only the crate version changed here. Files: https://downloads.zecnero.org/wallet-v0.2.2/ (the
 README badge and download links name 0.2.2).
 
+## zecnero-multisig: change below the dust limit is never added to the fee (2026-10-23)
+
+`create` pays exactly the ZIP-317 fee. A remainder too small for a change output is no longer
+added to the fee: another coin is taken, and with none left the spend is refused with the
+wallet's words ("the change would be below the dust limit of 54 zats and no other input can be
+added; pay N zats more (no change) or at least M zats less"). Sapling change has no dust limit,
+so any remainder can be Sapling change. `review`, and so `sign`, `combine`, `inspect` and
+`broadcast`, refuses a file whose fee is above ZIP-317 (one made by an older release with a
+remainder in the fee is made again). `Plan.dust_to_fee` is always 0.
+
+Tests: `cargo test --release --lib` 92 pass, 1 ignored: new
+change_below_dust_never_goes_to_the_fee (one coin 50 zats over: refused with "pay 50 zats more
+(no change) or at least 4 zats less", and both ways out work at the ZIP-317 fee; 20 zats left
+over with Sapling payment and change is Sapling change; a spend 50 zats over ZIP-317 is refused
+by `create`); selection_change_dust_and_cap now takes a second coin where it used to add 50
+zats to the fee.
+
+## zecnero-multisig: keygen, verify-seed and redeem-script need --network (2026-10-23)
+
+```sh
+zecnero-multisig keygen --dice                     # refused: keygen needs --network mainnet, testnet or regtest
+zecnero-multisig --network mainnet keygen --dice   # as before
+```
+keygen, verify-seed and redeem-script make keys and addresses for one network (the key path is
+m/44'/8733'/0'/0/0 on Mainnet and m/44'/1'/0'/0/0 on the Testnet and Regtest, and the addresses
+differ), so they no longer default to the Testnet: without `--network` each is refused before it
+asks for anything, shows a key or an address, or writes a file. Commands that read a spend file
+use the file's network as before (a `--network` given must agree); balance, create and pubkey
+still default to the Testnet.
+
+Tests: `cargo test --release --test regtest_multisig_ceremony` (no node): new
+ceremony_commands_need_the_network (keygen --dice, keygen --random, verify-seed and
+redeem-script --out without --network: refused with the message, nothing shown, no file; with
+--network mainnet, redeem-script gives the vectors' Mainnet 2-of-3), with the two keygen_random
+tests: 3 pass, 2 ignored (the two Regtest ceremonies, which pass --network everywhere).
+
+## zecnero-multisig: the branch id on the signing screen; the recovery kit's spending steps per network (2026-10-23)
+
+```
+  Expiry:    block 22881
+  Branch id: 0x02524D5A (NU1), the Testnet id for block 20001
+  Txid:      ...
+```
+- Every screen that shows a spend (`create`; `sign` before the seed or key is typed; `combine`,
+  `inspect`, `broadcast`) has a `Branch id:` line: the consensus branch id the spend is signed
+  for, its upgrade, and the block it is the network's id for. ZIP 244 commits every sighash to
+  that id. It was already checked (the network's id for the creation height and for the expiry
+  block; any other id is refused); now the key holder sees it on the offline computer too.
+- Recovery kit (`redeem-script --out`), spending steps under each network's rules. On Mainnet,
+  and on the Testnet from NU1, a spend has no transparent outputs and mined coins only go into
+  shielded outputs, so the change never goes back to the multisig: the steps give `create
+  --change <your shielded address>` and `sign --expect-change <your shielded address>`, or
+  `--all`. The kits also say that Mainnet, and the Testnet from NU2, are Orchard only, which
+  needs a zecnero-multisig release that pays Orchard addresses. Every step names the network. A Regtest kit made without
+  a node keeps the change-back steps and points to the Testnet ones for after NU1.
+- Recovery kit, branch id: the Mainnet kit names no id. Mainnet's id from height 1 is the one its
+  launch release activates there, not one build's schedule; the kit says to take the id from the
+  node's `nextblock` and to check the one `sign` shows. Testnet and Regtest kits still list the
+  ids this build signs with.
+
+Tests: `cargo test --release --lib` 91 pass, 1 ignored (the params download): new
+review_shows_the_branch_id (Regtest, Testnet before NU1, and with the Sapling parameters the
+Testnet after NU1; Mainnet and the Testnet from NU2 are Orchard only; a file claiming another
+id is refused) and
+kit_spend_steps_per_network; kit_has_no_secrets_and_all_the_public_data now checks that the
+Mainnet kit names no id. `cargo clippy --all-targets -- -D warnings` clean.
+
 ## zecnero-multisig: keygen --random on Mainnet, behind a typed confirmation (2026-09-29)
 
 ```sh

@@ -1236,3 +1236,72 @@ fn founder_spends_across_nu2() {
     );
     assert_eq!(be.total, change_o1 + change_o2, "exact Orchard change");
 }
+
+/// keygen, verify-seed and redeem-script make keys and addresses for one network, so they
+/// have no default network: without --network each is refused before it asks for anything
+/// or shows a key or an address, and nothing is written. With it, the Mainnet 2-of-3 of the
+/// shared vectors comes out as before. No node needed.
+#[test]
+fn ceremony_commands_need_the_network() {
+    let v: Value = serde_json::from_str(VECTORS).unwrap();
+    let pubs: Vec<&str> = v["cases"].as_array().unwrap()[..3]
+        .iter()
+        .map(|c| c["mainnet"]["pubkey"].as_str().unwrap())
+        .collect();
+    let pubs = pubs.join(",");
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.txt");
+    let outs = out.to_str().unwrap();
+    for args in [
+        vec!["keygen", "--dice", "--out", outs],
+        vec!["keygen", "--random", "--out", outs],
+        vec!["verify-seed", "--expect-pubkey", &pubs[..66]],
+        vec![
+            "redeem-script",
+            "--m",
+            "2",
+            "--pubkeys",
+            &pubs,
+            "--out",
+            outs,
+        ],
+    ] {
+        let (ok, text) = run(false, &args);
+        assert!(!ok, "{args:?}: {text}");
+        assert!(
+            text.contains(&format!(
+                "{} needs --network mainnet, testnet or regtest",
+                args[0]
+            )),
+            "{args:?}: {text}"
+        );
+        for shown in [
+            "address:",
+            "Address:",
+            "Public key",
+            "Key ceremony",
+            "Word 1",
+            "Rolls 0",
+        ] {
+            assert!(!text.contains(shown), "{args:?} showed {shown}: {text}");
+        }
+        assert!(!out.exists(), "{args:?} wrote {outs}");
+    }
+    let (ok, text) = run(
+        false,
+        &[
+            "--network",
+            "mainnet",
+            "redeem-script",
+            "--m",
+            "2",
+            "--pubkeys",
+            &pubs,
+        ],
+    );
+    let want = v["multisig_2_of_3"]["mainnet"]["address"].as_str().unwrap();
+    assert!(
+        ok && text.contains(&format!("address:       {want} (Mainnet, 2-of-3)")),
+        "{text}"
+    );
+}

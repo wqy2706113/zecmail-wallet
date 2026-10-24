@@ -21,7 +21,9 @@ use zeroize::Zeroizing;
     after_help = WORKFLOW
 )]
 struct Cli {
-    /// testnet, regtest or mainnet. Commands that read a file use the file's network.
+    /// testnet, regtest or mainnet. Required by keygen, verify-seed and redeem-script, which
+    /// make keys and addresses for one network. Commands that read a file use the file's
+    /// network (if given, it must agree); balance, create and pubkey default to testnet.
     #[arg(long, global = true)]
     network: Option<String>,
     /// How to reach a node: public (the default on Testnet), own (zecnerod on this
@@ -178,8 +180,8 @@ enum Cmd {
     },
 }
 
-const WORKFLOW: &str = "Key ceremony (offline): `keygen --dice` or `keygen --random` (on Mainnet, --random asks you to type MAINNET) per key \
-holder -> `verify-seed` of each backup -> `redeem-script --out kit.txt`.\n\
+const WORKFLOW: &str = "Key ceremony (offline, each command with --network): `keygen --dice` or `keygen --random` (on Mainnet, --random \
+asks you to type MAINNET) per key holder -> `verify-seed` of each backup -> `redeem-script --out kit.txt`.\n\
 Spending: `create` (needs a node; pays an Orchard unified address, with Orchard change) -> \
 `sign --seed-prompt` (or --key-prompt) with --expect-to and --expect-change typed from the request, by \
 each key holder, offline, on the same file in turn or on copies with --out and then `combine` -> \
@@ -188,6 +190,17 @@ re-reads the transaction inside the file and refuses a file that does not match 
 
 fn network_of(cli: &Cli) -> Result<Network, WalletError> {
     cli.network.as_deref().unwrap_or("testnet").parse()
+}
+
+/// The network for a command that makes keys or addresses: --network, with no default, so
+/// that a key, an address or a recovery kit is never made for a network nobody named.
+fn required_network(cli: &Cli, command: &str) -> Result<Network, WalletError> {
+    match cli.network.as_deref() {
+        Some(n) => n.parse(),
+        None => Err(WalletError::Refused(format!(
+            "{command} needs --network mainnet, testnet or regtest (no default: keys and addresses differ per network)"
+        ))),
+    }
 }
 
 /// The file's network; an explicit --network must agree.
@@ -641,7 +654,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             }
         }
         Cmd::RedeemScript { m, pubkeys, out } => {
-            let network = network_of(cli)?;
+            let network = required_network(cli, "redeem-script")?;
             if let Some(o) = out {
                 if o.exists() {
                     return Err(WalletError::FileExists(o.clone()));
@@ -660,7 +673,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             }
         }
         Cmd::Keygen { dice: _, random, echo, out } => {
-            let network = network_of(cli)?;
+            let network = required_network(cli, "keygen")?;
             let source = if *random { EntropySource::OsRng } else { EntropySource::Dice };
             if source == EntropySource::OsRng && network == Network::Mainnet && !ceremony::MAINNET_OS_RNG_SUPPORTED {
                 return Err(WalletError::Refused(
@@ -724,7 +737,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             println!("Next: zecnero-multisig --network {} verify-seed --expect-pubkey {}", network.to_string().to_lowercase(), key.pubkey);
         }
         Cmd::VerifySeed { expect_pubkey } => {
-            let network = network_of(cli)?;
+            let network = required_network(cli, "verify-seed")?;
             let want = match expect_pubkey {
                 Some(h) => Some(hex::encode(multisig::parse_pubkeys(h)?.first().ok_or_else(|| WalletError::Refused("empty --expect-pubkey".into()))?.serialize())),
                 None => None,

@@ -180,9 +180,9 @@ fn selection_change_dust_and_cap() {
     // 5000 zatoshis left over is change, not dust.
     let p = plan(NET, 1001, &ms, &utxos, to.clone(), Amount::Exact(37_500_000 - 25_000), from.clone()).unwrap();
     assert_eq!((p.inputs.len(), p.change.as_ref().unwrap().1, p.fee), (2, 5_000, 20_000));
-    // Remainder under dust goes to the fee.
+    // A remainder under dust is not added to the fee: another coin is taken.
     let p = plan(NET, 1001, &ms, &utxos, to.clone(), Amount::Exact(18_750_000 - 10_000 - 50), from.clone()).unwrap();
-    assert_eq!((p.change.is_none(), p.fee, p.dust_to_fee), (true, 10_050, 50));
+    assert_eq!((p.inputs.len(), p.fee, p.change.as_ref().unwrap().1, p.dust_to_fee), (2, 20_000, 18_740_050, 0));
     // All.
     let p = plan(NET, 1001, &ms, &utxos, to.clone(), Amount::All, from.clone()).unwrap();
     assert_eq!((p.inputs.len(), p.amount, p.fee), (3, 37_505_000 - 30_000, 30_000));
@@ -708,6 +708,12 @@ fn orchard_spends_sign_and_finalize() {
                 )),
                 "{shown}"
             );
+            let name = crate::params::upgrade_name(branch).unwrap();
+            let want = format!(
+                "  Branch id: 0x{branch:08X} ({name}), the {net} id for block {}\n",
+                tip + 1
+            );
+            assert!(shown.contains(&want), "{shown}");
             sign(&mut pst, &sk(1)).unwrap();
             sign(&mut pst, &sk(3)).unwrap();
             let f = finalize(&pst).unwrap();
@@ -1003,8 +1009,9 @@ fn orchard_sighash_covers_the_actions_not_the_proof() {
     review(&pst).unwrap();
 }
 
-/// Files of version 1 (no Orchard output) are written byte for byte as 0.4.0 wrote them,
-/// and 0.4.0's files load, review, take a signature from this release and finalize. A
+/// Files of version 1 (no Orchard output) are written as 0.4.0 wrote them, field for field
+/// and in the same layout (only the informational summary differs: it now names the branch
+/// id), and 0.4.0's files load, review, take a signature from this release and finalize. A
 /// version 2 file says so in its `version` field, which releases that read only version 1
 /// refuse before anything else; this release refuses a version it does not know, and a
 /// copy whose version was changed does not combine.
@@ -1020,11 +1027,28 @@ fn file_versions_both_ways() {
     crate::params::set_regtest_nu2_height(None);
     let dir = tempfile::tempdir().unwrap();
 
-    // The same spend as 0.4.0's fixture, created and saved by this release: the same bytes.
+    // The same spend as 0.4.0's fixture, created and saved by this release: the same file
+    // but for the summary's branch id line.
     let (_, pst) = fixture(t_dest(NET, 1), 20_000_000);
     let path = dir.path().join("t.psbt");
     pst.save(&path, false).unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), V1_TRANSPARENT);
+    let ours = std::fs::read_to_string(&path).unwrap();
+    let theirs: Pst = serde_json::from_str(V1_TRANSPARENT).unwrap();
+    let branch_line = ours
+        .find("  Branch id: ")
+        .map(|a| &ours[a..a + ours[a..].find("\\n").unwrap() + 2])
+        .unwrap();
+    assert_eq!(ours.replacen(branch_line, "", 1), V1_TRANSPARENT);
+    assert_eq!(
+        Pst {
+            summary: String::new(),
+            ..pst.clone()
+        },
+        Pst {
+            summary: String::new(),
+            ..theirs
+        }
+    );
     assert_eq!(pst.version, PST_VERSION);
 
     // 0.4.0's Sapling spend (Regtest NU1 2, NU2 140), signed there by key 1: key 3 signs here.
@@ -1133,4 +1157,192 @@ fn orchard_before_nu1_is_refused() {
         None
     )
     .is_ok());
+}
+
+/// Every screen that shows a spend (`create`, `sign` before the seed or key is typed,
+/// `combine`, `inspect`, `broadcast`) names the consensus branch id the spend is signed for,
+/// its upgrade and the block it is the network's id for: ZIP 244 commits every sighash to it,
+/// so the offline signer checks it like the amounts.
+#[test]
+fn review_shows_the_branch_id() {
+    let _g = crate::params::REGTEST_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    crate::params::set_regtest_nu1_height(None);
+    let (_, pst) = fixture(t_dest(NET, 9), 1_000_000);
+    let r = review(&pst).unwrap();
+    assert_eq!((r.branch_id, r.branch_height), (0x0152_4D5A, 1001));
+    assert!(
+        r.summary()
+            .contains("  Branch id: 0x01524D5A (Genesis), the Regtest id for block 1001\n"),
+        "{}",
+        r.summary()
+    );
+    assert_eq!(pst.summary, r.summary(), "the file's summary shows it too");
+
+    // The Testnet before NU1: the Genesis id; a file claiming NU1's is refused.
+    let tnet = Network::Testnet;
+    let h = crate::params::TESTNET_NU1_HEIGHT;
+    let ms = ms_123();
+    let from = Dest::parse(tnet, &ms.address(tnet)).unwrap();
+    let utxos = vec![coin(1, 18_750_000, 150, false)];
+    let p = plan_with(
+        tnet,
+        h - 10,
+        &ms,
+        &utxos,
+        t_dest(tnet, 9),
+        Amount::Exact(1_000_000),
+        from,
+        false,
+        Some(h - 1),
+    )
+    .unwrap();
+    let pst = create(tnet, h - 11, DEFAULT_EXPIRY_BLOCKS, &ms, &p, None).unwrap();
+    let want = format!(
+        "  Branch id: 0x01524D5A (Genesis), the Testnet id for block {}\n",
+        h - 10
+    );
+    assert!(
+        review(&pst).unwrap().summary().contains(&want),
+        "{}",
+        pst.summary
+    );
+    let mut other = pst.clone();
+    other.branch_id = "02524d5a".into();
+    assert!(review(&other).is_err());
+
+    // From NU1 (Sapling outputs, so with the Sapling parameters): NU1's id on the Testnet,
+    // before NU2. Orchard spends under NU1's and NU2's ids and on Mainnet show theirs too
+    // (orchard_spends_sign_and_finalize).
+    let Ok(prover) = crate::sapling::load_prover() else {
+        eprintln!("Sapling parameters missing: NU1 screens not exercised");
+        return;
+    };
+    let (net, tip) = (tnet, h + 100);
+    let keys = crate::sapling::SaplingKeys::from_seed(net, &[3; 64]);
+    let z = Dest::parse(
+        net,
+        &crate::sapling::encode_address(net, &keys.address_from(0).unwrap().1),
+    )
+    .unwrap();
+    let p = plan_with(
+        net,
+        tip + 1,
+        &ms,
+        &utxos,
+        z.clone(),
+        Amount::Exact(1_000_000),
+        z,
+        false,
+        None,
+    )
+    .unwrap();
+    let mut pst = create(net, tip, DEFAULT_EXPIRY_BLOCKS, &ms, &p, Some(&prover)).unwrap();
+    sign(&mut pst, &sk(2)).unwrap();
+    let r = review(&pst).unwrap();
+    let want = format!(
+        "  Branch id: 0x02524D5A (NU1), the {net} id for block {}\n",
+        tip + 1
+    );
+    assert!(r.summary().contains(&want), "{net}: {}", r.summary());
+}
+
+/// Change below the dust limit is never added to the fee, which is the ZIP-317 fee and never
+/// more: another coin is taken, and with none left the spend is refused, saying how much more
+/// or less to pay (the wallet's words). Shielded change has no dust limit, so a small
+/// remainder becomes Sapling change. A spend whose fee is above ZIP-317 is refused by `create`
+/// and by every later command.
+#[test]
+fn change_below_dust_never_goes_to_the_fee() {
+    let _g = crate::params::REGTEST_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    crate::params::set_regtest_nu1_height(None);
+    let ms = ms_123();
+    let from = Dest::parse(NET, &ms.address(NET)).unwrap();
+    let to = t_dest(NET, 1);
+    let one = vec![coin(1, 18_750_000, 150, true)];
+    // 50 zats over the amount and the fee, and no other coin: refused.
+    let e = plan(
+        NET,
+        1001,
+        &ms,
+        &one,
+        to.clone(),
+        Amount::Exact(18_750_000 - 10_050),
+        from.clone(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&e, WalletError::Refused(m) if m.contains("pay 50 zats more (no change) or at least 4 zats less")),
+        "{e}"
+    );
+    // Either way out works, at the ZIP-317 fee.
+    let p = plan(
+        NET,
+        1001,
+        &ms,
+        &one,
+        to.clone(),
+        Amount::Exact(18_750_000 - 10_000),
+        from.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        (p.change.is_none(), p.fee, p.dust_to_fee),
+        (true, 10_000, 0)
+    );
+    let p = plan(
+        NET,
+        1001,
+        &ms,
+        &one,
+        to.clone(),
+        Amount::Exact(18_750_000 - 10_054),
+        from.clone(),
+    )
+    .unwrap();
+    assert_eq!((p.change.as_ref().unwrap().1, p.fee), (54, 10_000));
+
+    // Sapling payment and Sapling change: 20 zats left over is Sapling change, not fee.
+    let keys = crate::sapling::SaplingKeys::from_seed(NET, &[3; 64]);
+    let z = Dest::parse(
+        NET,
+        &crate::sapling::encode_address(NET, &keys.address_from(0).unwrap().1),
+    )
+    .unwrap();
+    let p = plan(
+        NET,
+        1001,
+        &ms,
+        &one,
+        z.clone(),
+        Amount::Exact(18_750_000 - 20_000 - 20),
+        z.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        (p.change.as_ref().unwrap().1, p.fee, p.dust_to_fee),
+        (20, 20_000, 0)
+    );
+
+    // A spend paying 50 zats more than the ZIP-317 fee (as older releases made one) is refused.
+    let mut over = plan(
+        NET,
+        1001,
+        &ms,
+        &one,
+        to,
+        Amount::Exact(18_750_000 - 10_000),
+        from,
+    )
+    .unwrap();
+    over.amount -= 50;
+    over.fee += 50;
+    let e = create(NET, 1000, DEFAULT_EXPIRY_BLOCKS, &ms, &over, None).unwrap_err();
+    assert!(
+        e.to_string().contains("is more than the ZIP-317 fee"),
+        "{e}"
+    );
 }

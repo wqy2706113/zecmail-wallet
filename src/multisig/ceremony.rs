@@ -324,38 +324,108 @@ pub fn recovery_kit(network: Network, ms: &Multisig, tool_version: &str, tool_sh
          \x20 Type the 24 words (or their first 4 letters). It must print MATCH.\n\n\
          TO REBUILD THE ADDRESS (offline):\n\
          \x20 zecnero-multisig {net} redeem-script --m {m} --pubkeys <key 1>,<key 2>,<key 3>\n\
-         \x20 It must print the redeem script and the P2SH address above.\n\n\
-         TO SPEND ({m} of the {n} seeds needed):\n\
-         \x20 1. Online:  zecnero-multisig {net} create --from {address} \\\n\
-         \x20               --redeem-script <redeem script above> --to <address> --amount <ZMR> --out spend.psbt\n\
-         \x20 2. Offline, key holder A: zecnero-multisig sign spend.psbt --seed-prompt\n\
-         \x20    Check the destination, amount, fee and that change goes back to {address}.\n\
-         \x20 3. Offline, key holder B: the same, on the file A signed (or on a copy, then `combine`).\n\
-         \x20 4. Online:  zecnero-multisig {net} broadcast spend.psbt\n\n\
-         Without the tool: any wallet that can sign a P2SH multisig input with a BIP-32 key at\n\
-         the path above, a ZIP-244 (v5) sighash and the consensus branch id below can spend it.\n\
-         Signatures go in the scriptSig as OP_0 <sig>... <redeem script>, in key order.\n\n",
+         \x20 It must print the redeem script and the P2SH address above.\n\n",
         m = ms.m,
-        n = ms.n(),
     );
+    s += &spend_section(network, ms);
+    s += "Without the tool: any wallet that can sign a P2SH multisig input with a BIP-32 key at\n\
+          the path above, a ZIP-244 (v5) sighash and the consensus branch id below can spend it.\n\
+          Signatures go in the scriptSig as OP_0 <sig>... <redeem script>, in key order.\n\n";
     s += &branch_id_section(network, tool_version);
     s
 }
 
-/// The kit's branch id section: how the id is chosen, and the ids this build knows. The id
-/// depends on the height and changes at network upgrades, so no single number is given as
-/// the one to use.
+/// The kit's spending steps under the network's rules. Where transactions may have no
+/// transparent outputs (Mainnet from height 1, the Testnet from NU1), change cannot go back
+/// to the multisig: it goes to a shielded address given to `create` with `--change` and to
+/// `sign` with `--expect-change`, or `--all` leaves none. Mainnet, and the Testnet from NU2,
+/// are also Orchard only; `sign` checks the destination with `--expect-to` (required on
+/// Mainnet).
+fn spend_section(network: Network, ms: &Multisig) -> String {
+    let address = ms.address(network);
+    let net = format!("--network {}", network.to_string().to_lowercase());
+    let (m, n) = (ms.m, ms.n());
+    let mut s = format!("TO SPEND ({m} of the {n} seeds needed):\n");
+    let Some(from) = network.shielded_only_height() else {
+        s += &format!(
+            "\x20 1. Online:  zecnero-multisig {net} create --from {address} \\\n\
+             \x20               --redeem-script <redeem script above> --to <address> --amount <ZMR> --out spend.psbt\n\
+             \x20 2. Offline, key holder A: zecnero-multisig {net} sign spend.psbt --seed-prompt\n\
+             \x20    Check the destination, amount, fee, branch id and that change goes back to {address}.\n\
+             \x20 3. Offline, key holder B: the same, on the file A signed (or on a copy, then `combine`).\n\
+             \x20 4. Online:  zecnero-multisig {net} broadcast spend.psbt\n\n"
+        );
+        if network == Network::Regtest {
+            s += "  From the node's NU1 height, change cannot go back to the multisig: use the steps of the\n\
+                  \x20 Testnet kit (--change and --expect-change, or --all).\n\n";
+        }
+        return s;
+    };
+    let when = if from <= 1 {
+        String::new()
+    } else {
+        format!(" from block {from} (NU1),")
+    };
+    s += &format!(
+        "\x20 On {network},{when} a spend has no transparent outputs,\n\
+         \x20 and the coins this address receives are mined (coinbase) coins, which can only be spent\n\
+         \x20 into shielded outputs. So the change never goes back to the multisig address: it goes to\n\
+         \x20 a shielded address of yours, given to `create` with --change and to `sign` with\n\
+         \x20 --expect-change. With --all instead of --amount and --change, everything spendable is\n\
+         \x20 sent, less the fee, with no change.\n"
+    );
+    match network.orchard_only_height() {
+        Some(_) if network == Network::Mainnet => {
+            s += "  Mainnet is Orchard only: the destination and the change are unified addresses with an\n\
+                  \x20 Orchard receiver. `sign` needs --expect-to <destination> on Mainnet and shows the Orchard\n\
+                  \x20 receiver it decrypts from the transaction, in groups of 8 characters: check it.\n";
+        }
+        Some(h) => {
+            s += &format!(
+                "\x20 From block {h} (NU2), {network} is Orchard only: the destination and the change are\n\
+                 \x20 unified addresses with an Orchard receiver. `sign` shows the Orchard receiver it\n\
+                 \x20 decrypts from the transaction, in groups of 8 characters: check it.\n"
+            );
+        }
+        None => {}
+    }
+    s += &format!(
+        "\x20 1. Online:  zecnero-multisig {net} create --from {address} \\\n\
+         \x20               --redeem-script <redeem script above> --to <address> --amount <ZMR> \\\n\
+         \x20               --change <your shielded address> --out spend.psbt\n\
+         \x20 2. Offline, key holder A: zecnero-multisig {net} sign spend.psbt --seed-prompt \\\n\
+         \x20               --expect-to <destination> --expect-change <your shielded address>\n\
+         \x20    Check the destination, amount, fee, change address and branch id it shows.\n\
+         \x20 3. Offline, key holder B: the same, on the file A signed (or on a copy, then `combine`).\n\
+         \x20 4. Online:  zecnero-multisig {net} broadcast spend.psbt\n\n"
+    );
+    s
+}
+
+/// The kit's branch id section: how the id is chosen, shown and checked, and, except on
+/// Mainnet, the ids this build knows. The id depends on the network and the height and
+/// changes at network upgrades, so no single number is given as the one to use. Mainnet's id
+/// from height 1 is the one its launch release activates there, so the Mainnet kit names
+/// none.
 fn branch_id_section(network: Network, tool_version: &str) -> String {
     let mut s = String::from(
-        "CONSENSUS BRANCH ID (part of what is signed; it depends on the block height):\n\
-         \x20 A spend is signed for the branch id of the block it will be mined in. `create` takes it\n\
-         \x20 for the node's next block, refuses if the node's `getblockchaininfo` \"consensus\" ->\n\
-         \x20 \"nextblock\" is a different id, and records it in the spend file; `sign` refuses a file\n\
-         \x20 whose id is not the one for its height. A network upgrade changes the id: then use a tool\n\
-         \x20 release that knows the upgrade (an older one refuses rather than sign for the wrong id).\n\
-         \x20 Without the tool, use the node's \"nextblock\" value, and an expiry height below the\n\
-         \x20 next upgrade.\n",
+        "CONSENSUS BRANCH ID (part of what is signed; it depends on the network and the block height):\n\
+         \x20 A spend is signed for the branch id of the block it will be mined in, and the ZIP-244\n\
+         \x20 sighash commits to it: a signature made for another id is not valid. `create` takes the\n\
+         \x20 id for the node's next block from the network and the height, refuses if the node's\n\
+         \x20 `getblockchaininfo` \"consensus\" -> \"nextblock\" is a different id, and records it in the\n\
+         \x20 spend file. `sign` shows it on the offline computer (\"Branch id:\") before the seed is\n\
+         \x20 typed, and refuses an id that is not the one for the file's network and height. A network\n\
+         \x20 upgrade changes the id: then use a tool release that knows the upgrade (an older one\n\
+         \x20 refuses rather than sign for the wrong id). Without the tool, use the node's \"nextblock\"\n\
+         \x20 value, and an expiry height below the next upgrade.\n",
     );
+    if network == Network::Mainnet {
+        s += "  Mainnet's id from height 1 is the one its launch release activates there, and each later\n\
+              \x20 upgrade changes it. This kit names no id: take it from the node, and check the one\n\
+              \x20 `sign` shows.\n";
+        return s;
+    }
     s += &format!("\x20 Branch ids zecnero-multisig {tool_version} signs with on {network}:\n");
     for (h, b) in crate::params::branch_schedule(network) {
         let id = u32::from(b);
@@ -534,15 +604,78 @@ mod tests {
             assert!(!kit.contains(&pair.join(" ")), "seed words in the kit");
         }
         assert!(!kit.contains(&hex::encode(k.secret().secret_bytes())));
-        // Mainnet has one branch id from block 1, the vendored schedule's (NU1 or NU2, as the
-        // gate sets it in zecnerod): only that one appears, never the Genesis branch.
-        let id = u32::from(crate::params::branch_id_for(Network::Mainnet, 1));
-        let name = crate::params::upgrade_name(id).expect("a Zecnero upgrade");
-        assert!(kit.contains(&format!("0x{id:08X} ({name}) from height 1\n")), "{kit}");
-        for other in ["01524d5a", "02524d5a", "03524d5a"].into_iter().filter(|o| *o != format!("{id:08x}")) {
-            assert!(!kit.to_ascii_lowercase().contains(other), "{other}: {kit}");
+        // Mainnet's id from block 1 is its launch release's: the kit names no id (never the
+        // Genesis branch, nor this build's own schedule) and says where to take it from.
+        for id in ["01524d5a", "02524d5a", "03524d5a"] {
+            assert!(!kit.to_ascii_lowercase().contains(id), "{id}: {kit}");
         }
-        assert!(kit.contains("\"nextblock\""));
+        assert!(kit.contains("\"nextblock\"") && kit.contains("This kit names no id"), "{kit}");
+    }
+
+    /// The spending steps follow the network's rules. On Mainnet a spend has no transparent
+    /// outputs and is Orchard only, so the change never goes back to the multisig: `create`
+    /// takes --change, `sign` --expect-change (or --all, no change), and every command names
+    /// the network. The signer is told to check the branch id `sign` shows.
+    #[test]
+    fn kit_spend_steps_per_network() {
+        let ms = Multisig::from_pubkeys(
+            2,
+            &[1u8, 2, 3].map(|i| keys::pubkey_of(&SecretKey::from_slice(&[i; 32]).unwrap())),
+        )
+        .unwrap();
+        let kit = recovery_kit(Network::Mainnet, &ms, "9.9.9", None);
+        let address = ms.address(Network::Mainnet);
+        assert!(!kit.contains("change goes back to"), "{kit}");
+        assert!(
+            kit.contains("change never goes back to the multisig address"),
+            "{kit}"
+        );
+        assert!(
+            kit.contains("--change <your shielded address>")
+                && kit.contains("--expect-change <your shielded address>"),
+            "{kit}"
+        );
+        assert!(
+            kit.contains("With --all") && kit.contains("Mainnet is Orchard only"),
+            "{kit}"
+        );
+        assert!(
+            kit.contains("--expect-to <destination>")
+                && kit.contains("needs --expect-to <destination> on Mainnet"),
+            "{kit}"
+        );
+        for step in [
+            format!("zecnero-multisig --network mainnet create --from {address}"),
+            "zecnero-multisig --network mainnet sign spend.psbt --seed-prompt".into(),
+            "zecnero-multisig --network mainnet broadcast spend.psbt".into(),
+        ] {
+            assert!(kit.contains(&step), "{step}: {kit}");
+        }
+        assert!(
+            kit.contains("branch id it shows") && kit.contains("\"Branch id:\""),
+            "{kit}"
+        );
+        // The Testnet: no transparent outputs from NU1, and Orchard only from NU2.
+        let kit = recovery_kit(Network::Testnet, &ms, "9.9.9", None);
+        let (nu1, nu2) = (
+            crate::params::TESTNET_NU1_HEIGHT,
+            crate::params::TESTNET_NU2_HEIGHT,
+        );
+        assert!(
+            kit.contains(&format!(
+                "On Testnet, from block {nu1} (NU1), a spend has no transparent outputs"
+            )),
+            "{kit}"
+        );
+        assert!(
+            kit.contains(&format!("From block {nu2} (NU2), Testnet is Orchard only")),
+            "{kit}"
+        );
+        assert!(!kit.contains("change goes back to"), "{kit}");
+        assert!(
+            kit.contains("--expect-change <your shielded address>"),
+            "{kit}"
+        );
     }
 
     #[test]
