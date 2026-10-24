@@ -214,7 +214,9 @@ pub struct SyncJob {
     pub(crate) lookahead: Vec<(Chain, u32, String)>,
     /// Transparent transactions already on file, with their heights.
     pub(crate) stored: HashMap<String, Option<u32>>,
-    pub(crate) pending: Vec<String>,
+    /// Pending sends: txid, the signed transaction (hex, empty if an older wallet signed it)
+    /// and the expiry height.
+    pub(crate) pending: Vec<(String, String, u32)>,
     pub(crate) sapling: SaplingState,
     pub(crate) sapling_gen: u64,
     /// Full viewing keys of a seeded wallet, or what a watch-only wallet imported (v4.2).
@@ -279,6 +281,28 @@ impl SyncJob {
             &self.progress,
             budget,
         ));
+        // A pending send that the node has neither mined nor kept in its mempool goes out
+        // again: zecnerod puts no transaction of a block that a reorg removed back into its
+        // mempool once the mempool has seen that block. Only with the scan at the tip, which
+        // says what is mined. The answer changes nothing here; a send that cannot be mined is
+        // still settled at its expiry.
+        let at_tip = st.scanned_height() == Some(tip);
+        if let Some(mempool) = out.mempool.as_ref().filter(|_| at_tip) {
+            let fetched: &[TxInfo] = match &out.transparent {
+                Some(Ok(f)) => &f.fetched,
+                _ => &[],
+            };
+            for (txid, raw_hex, expiry) in &self.pending {
+                let mined = st
+                    .txs
+                    .get(txid)
+                    .or_else(|| fetched.iter().find(|t| &t.txid == txid))
+                    .is_some_and(|t| t.height.is_some());
+                if !raw_hex.is_empty() && tip < *expiry && !mempool.contains(txid) && !mined {
+                    let _ = rpc.send_raw_transaction(raw_hex, txid);
+                }
+            }
+        }
         out.sapling = st;
         out
     }

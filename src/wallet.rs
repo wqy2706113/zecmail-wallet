@@ -58,6 +58,10 @@ pub(crate) struct PendingTx {
     /// Orchard change value (to our internal address), shown as pending. Wallet file v2.
     #[serde(default)]
     orchard_change: u64,
+    /// The signed transaction, hex, so that a sync can broadcast it again when the node has
+    /// dropped it. Empty for a send signed by an older wallet.
+    #[serde(default)]
+    raw_hex: String,
 }
 
 /// A watch-only wallet's key (API v4.2): the viewing key as imported. Such a file has no
@@ -1265,7 +1269,12 @@ impl Wallet {
             known: self.all_addresses(),
             lookahead,
             stored: t.txs.iter().map(|(k, v)| (k.clone(), v.height)).collect(),
-            pending: self.data.pending.iter().map(|p| p.txid.clone()).collect(),
+            pending: self
+                .data
+                .pending
+                .iter()
+                .map(|p| (p.txid.clone(), p.raw_hex.clone(), p.expiry_height))
+                .collect(),
             sapling: self.data.sapling.clone().unwrap_or_else(|| crate::sapling::SaplingState::new(1)),
             sapling_gen: self.sapling_gen,
             keys: self.view.clone(),
@@ -2672,6 +2681,7 @@ impl Wallet {
                     nullifiers: vec![],
                     shielded_change: 0,
                     orchard_change: 0,
+                    raw_hex: hex::encode(&signed.raw),
                 };
                 (signed.raw, signed.txid, p)
             }
@@ -2741,6 +2751,7 @@ impl Wallet {
                     // A shield's whole amount lands in our own address in `own_pool`.
                     shielded_change: if plan.own_pool == crate::shield::Pool::Sapling { plan.to_self() } else { 0 },
                     orchard_change: if plan.own_pool == crate::shield::Pool::Orchard { plan.to_self() } else { 0 },
+                    raw_hex: hex::encode(&built.raw),
                 };
                 (built.raw, built.txid, p)
             }
