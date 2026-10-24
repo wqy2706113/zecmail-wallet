@@ -182,7 +182,7 @@ so any remainder can be Sapling change. `review`, and so `sign`, `combine`, `ins
 `broadcast`, refuses a file whose fee is above ZIP-317 (one made by an older release with a
 remainder in the fee is made again). `Plan.dust_to_fee` is always 0.
 
-Tests: `cargo test --release --lib` 92 pass, 1 ignored: new
+Tests: `cargo test --release --lib` 92 pass, 1 ignored (71 on the Mainnet line): new
 change_below_dust_never_goes_to_the_fee (one coin 50 zats over: refused with "pay 50 zats more
 (no change) or at least 4 zats less", and both ways out work at the ZIP-317 fee; 20 zats left
 over with Sapling payment and change is Sapling change; a spend 50 zats over ZIP-317 is refused
@@ -206,7 +206,8 @@ Tests: `cargo test --release --test regtest_multisig_ceremony` (no node): new
 ceremony_commands_need_the_network (keygen --dice, keygen --random, verify-seed and
 redeem-script --out without --network: refused with the message, nothing shown, no file; with
 --network mainnet, redeem-script gives the vectors' Mainnet 2-of-3), with the two keygen_random
-tests: 3 pass, 2 ignored (the two Regtest ceremonies, which pass --network everywhere).
+tests: 3 pass, 2 ignored (the two Regtest ceremonies, which pass --network everywhere; on the Mainnet
+line 3 pass, 1 ignored).
 
 ## zecnero-multisig: the branch id on the signing screen; the recovery kit's spending steps per network (2026-10-23)
 
@@ -232,7 +233,8 @@ tests: 3 pass, 2 ignored (the two Regtest ceremonies, which pass --network every
   node's `nextblock` and to check the one `sign` shows. Testnet and Regtest kits still list the
   ids this build signs with.
 
-Tests: `cargo test --release --lib` 91 pass, 1 ignored (the params download): new
+Tests: `cargo test --release --lib` 91 pass, 1 ignored (the params download; 70 on the Mainnet line,
+where review_shows_the_branch_id also has a Mainnet case): new
 review_shows_the_branch_id (Regtest, Testnet before NU1, and with the Sapling parameters the
 Testnet after NU1; Mainnet and the Testnet from NU2 are Orchard only; a file claiming another
 id is refused) and
