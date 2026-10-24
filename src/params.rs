@@ -407,7 +407,7 @@ mod tests {
         assert_eq!(branch_schedule(Network::Regtest), [(1, BranchId::Nu6), (150, BranchId::Nu6_2)]);
         set_regtest_nu1_height(None);
         assert_eq!(branch_schedule(Network::Regtest), [(1, BranchId::Nu6)]);
-        // What the recovery kit prints: Mainnet NU1 from block 1, never the Genesis branch.
+        // What this build signs Mainnet with: NU1 from block 1, never the Genesis branch.
         assert_eq!(branch_schedule(Network::Mainnet), [(1, BranchId::Nu6_2)]);
         assert_eq!(
             branch_schedule(Network::Testnet),

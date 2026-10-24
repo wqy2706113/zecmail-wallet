@@ -477,7 +477,8 @@ pub struct Plan {
     pub amount: u64,
     pub change: Option<(Dest, u64)>,
     pub fee: u64,
-    /// Change too small to be worth an output, added to the fee.
+    /// Always 0: change below the dust limit is never added to the fee (another input is
+    /// taken, or the spend is refused).
     pub dust_to_fee: u64,
 }
 
@@ -574,6 +575,17 @@ pub fn check_shielded_only(network: Network, rule: bool, any_transparent_output:
     Ok(())
 }
 
+/// The refusal for a spend whose change would be below the dust limit when no other input
+/// can be added: no dust change is made and the fee is never more than ZIP-317. Paying `more`
+/// uses up the remainder with no change; paying `less` leaves change of at least the limit.
+/// Worded as the wallet's own sends say it.
+fn change_below_dust(more: u64, less: u64) -> WalletError {
+    refused(format!(
+        "the change would be below the dust limit of {DUST} zats and no other input can be added; \
+         pay {more} zats more (no change) or at least {less} zats less"
+    ))
+}
+
 /// [`plan_with`] under the network's own rule (Regtest: off).
 #[allow(clippy::too_many_arguments)]
 pub fn plan(
@@ -611,7 +623,8 @@ pub fn plan_with(
     let fee_with = |n: usize, dests: &[&Dest]| zip317_fee(network, target, n, ms, &t_sizes(dests), n_z(dests));
     let change_dust = match &change_to {
         Dest::Transparent { .. } => dust_threshold(change_to.t_out_size().unwrap_or(34) as u64).max(DUST),
-        Dest::Sapling { .. } => DUST,
+        // Shielded notes have no dust limit: any remainder can be Sapling change.
+        Dest::Sapling { .. } => 1,
     };
 
     let result = match amount {
@@ -647,14 +660,22 @@ pub fn plan_with(
                     break;
                 }
                 let fee1 = fee_with(picked.len(), &[&to])?;
-                if total >= amount + fee1 && total - amount - fee1 < change_dust {
-                    let rem = total - amount - fee1;
-                    found = Some(Plan { inputs: picked.clone(), to: to.clone(), amount, change: None, fee: fee1 + rem, dust_to_fee: rem });
+                if total == amount + fee1 {
+                    found = Some(Plan { inputs: picked.clone(), to: to.clone(), amount, change: None, fee: fee1, dust_to_fee: 0 });
                     break;
                 }
+                // A remainder too small for a change output is never added to the fee, which is
+                // the ZIP-317 fee and never more: take another coin.
             }
             match found {
                 Some(p) => p,
+                None if total > amount + fee_with(picked.len(), &[&to])? => {
+                    let n = picked.len();
+                    return Err(change_below_dust(
+                        total - amount - fee_with(n, &[&to])?,
+                        amount + fee_with(n, &[&to, &change_to])? + change_dust - total,
+                    ));
+                }
                 None if coins.len() > MAX_INPUTS => return Err(WalletError::TooManyInputs { max: MAX_INPUTS }),
                 None => {
                     let n = coins.len().max(1);
@@ -995,6 +1016,12 @@ pub struct Review {
     pub coinbase_inputs: usize,
     pub total_in: u64,
     pub expiry_height: u32,
+    /// The consensus branch id the transaction is signed for, which every ZIP-244 sighash
+    /// commits to: checked to be the network's id for block `branch_height` and for the
+    /// expiry block.
+    pub branch_id: u32,
+    /// The block `branch_id` is for: the creation tip plus one.
+    pub branch_height: u32,
     /// Recomputed ZIP-244 sighash of every input.
     pub sighashes: Vec<[u8; 32]>,
     /// Valid signatures per input, by index into the redeem script's pubkeys.
@@ -1056,6 +1083,8 @@ impl Review {
             "  Expiry:    {}\n",
             if self.expiry_height == 0 { "none".to_string() } else { format!("block {}", self.expiry_height) }
         );
+        let upgrade = crate::params::upgrade_name(self.branch_id).map(|n| format!(" ({n})")).unwrap_or_default();
+        s += &format!("  Branch id: 0x{:08X}{upgrade}, the {} id for block {}\n", self.branch_id, self.network, self.branch_height);
         s += &format!("  Txid:      {}\n", self.txid);
         s
     }
@@ -1306,8 +1335,8 @@ pub fn review(p: &Pst) -> Result<Review> {
     if fee < min_fee {
         return Err(refused(format!("fee {} is below the ZIP-317 fee {}", format_zmr(fee), format_zmr(min_fee))));
     }
-    if fee >= min_fee + DUST.max(dust_threshold(34)) {
-        return Err(refused(format!("fee {} is more than the ZIP-317 fee {} plus dust", format_zmr(fee), format_zmr(min_fee))));
+    if fee > min_fee {
+        return Err(refused(format!("fee {} is more than the ZIP-317 fee {}", format_zmr(fee), format_zmr(min_fee))));
     }
     if fee > FEE_CAP {
         return Err(WalletError::FeeCapExceeded { fee, cap: FEE_CAP });
@@ -1354,6 +1383,8 @@ pub fn review(p: &Pst) -> Result<Review> {
         coinbase_inputs,
         total_in,
         expiry_height: p.expiry_height,
+        branch_id: want,
+        branch_height: target,
         sighashes: hashes,
         signed_by,
         pubkeys: pks,
