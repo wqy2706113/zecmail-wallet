@@ -738,5 +738,7 @@ Otherwise `WalletError::NotSynced(reason)`.
   - A sync broadcasts a pending send again when the node has neither mined it nor holds it in
     its mempool and it has not expired: zecnerod does not put the transactions of a block that
     a reorg removed back into its mempool once the mempool has seen that block. The wallet file
-    keeps the signed transaction with each pending send (serde default); a send signed by an
-    older wallet is not broadcast again.
+    keeps the signed transaction with each pending send (serde default) once the caller has
+    broadcast it (`broadcast`, `record_broadcast` with any outcome but a node refusal, or an
+    exchange withdrawal or shield): a transaction from `sign_send` that is never broadcast
+    still never leaves the wallet. A send signed by an older wallet is not broadcast again.
