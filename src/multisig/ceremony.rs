@@ -339,7 +339,8 @@ pub fn recovery_kit(network: Network, ms: &Multisig, tool_version: &str, tool_sh
 /// transparent outputs (Mainnet from height 1, the Testnet from NU1), change cannot go back
 /// to the multisig: it goes to a shielded address given to `create` with `--change` and to
 /// `sign` with `--expect-change`, or `--all` leaves none. Mainnet, and the Testnet from NU2,
-/// are also Orchard only.
+/// are also Orchard only; `sign` checks the destination with `--expect-to` (required on
+/// Mainnet).
 fn spend_section(network: Network, ms: &Multisig) -> String {
     let address = ms.address(network);
     let net = format!("--network {}", network.to_string().to_lowercase());
@@ -376,13 +377,14 @@ fn spend_section(network: Network, ms: &Multisig) -> String {
     match network.orchard_only_height() {
         Some(_) if network == Network::Mainnet => {
             s += "  Mainnet is Orchard only: the destination and the change are unified addresses with an\n\
-                  \x20 Orchard receiver, which needs a zecnero-multisig release that pays Orchard addresses.\n";
+                  \x20 Orchard receiver. `sign` needs --expect-to <destination> on Mainnet and shows the Orchard\n\
+                  \x20 receiver it decrypts from the transaction, in groups of 8 characters: check it.\n";
         }
         Some(h) => {
             s += &format!(
                 "\x20 From block {h} (NU2), {network} is Orchard only: the destination and the change are\n\
-                 \x20 unified addresses with an Orchard receiver, which needs a zecnero-multisig release\n\
-                 \x20 that pays Orchard addresses.\n"
+                 \x20 unified addresses with an Orchard receiver. `sign` shows the Orchard receiver it\n\
+                 \x20 decrypts from the transaction, in groups of 8 characters: check it.\n"
             );
         }
         None => {}
@@ -392,7 +394,7 @@ fn spend_section(network: Network, ms: &Multisig) -> String {
          \x20               --redeem-script <redeem script above> --to <address> --amount <ZMR> \\\n\
          \x20               --change <your shielded address> --out spend.psbt\n\
          \x20 2. Offline, key holder A: zecnero-multisig {net} sign spend.psbt --seed-prompt \\\n\
-         \x20               --expect-change <your shielded address>\n\
+         \x20               --expect-to <destination> --expect-change <your shielded address>\n\
          \x20    Check the destination, amount, fee, change address and branch id it shows.\n\
          \x20 3. Offline, key holder B: the same, on the file A signed (or on a copy, then `combine`).\n\
          \x20 4. Online:  zecnero-multisig {net} broadcast spend.psbt\n\n"
@@ -635,6 +637,11 @@ mod tests {
         );
         assert!(
             kit.contains("With --all") && kit.contains("Mainnet is Orchard only"),
+            "{kit}"
+        );
+        assert!(
+            kit.contains("--expect-to <destination>")
+                && kit.contains("needs --expect-to <destination> on Mainnet"),
             "{kit}"
         );
         for step in [

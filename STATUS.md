@@ -1,5 +1,48 @@
 # zecnero-wallet status
 
+## zecnero-multisig: the Orchard output path (on 0.4.0)
+
+Branch nu2/multisig-orchard, API v4.5, with nu2/orchard-only-testnet merged in. A founder spend
+(P2SH 2-of-3 inputs) can pay an Orchard unified address with Orchard change, wherever the
+network has Orchard: Mainnet (Orchard only from block 1) and the Testnet before and after NU2.
+Without it no founder spend can be made on Mainnet, or on the Testnet from NU2.
+
+- `create` (online) builds the Orchard bundle: outputs under a random outgoing viewing key stored
+  in the file, padded to two actions, anchored at the empty tree's root (every spend is a dummy;
+  zecnerod keeps that root among its anchors from genesis), the Halo2 proof (no parameter files)
+  and the bundle's binding and dummy-spend signatures over the ZIP-244 shielded sighash. The
+  offline signers sign the transparent inputs only; each input's SIGHASH_ALL digest covers every
+  Orchard action's note commitment and ciphertexts and the value balance.
+- Every command checks the bundle against the file: branch defaults for version and flags, the
+  empty-tree anchor, no more actions than the outputs need, the outputs decrypted with the file's
+  key (receiver, value, empty memo), the value balance, and the proof and signatures as zecnerod
+  verifies them.
+- `sign` and `inspect` show an Orchard destination and change as the unified address and the
+  receiver decrypted from the transaction, in groups of 8 characters, with the branch id;
+  `sign --expect-to` (required on Mainnet) and `--expect-change` compare Orchard receivers. The
+  recovery kit's spend steps give `--expect-to`.
+- File format version 2, only for a spend with an Orchard output; every other spend is still
+  version 1, field for field as 0.4.0 writes it (0.4.0 fixtures in tests/vectors). 0.4.0 and the
+  0.3.0-beta ceremony kit refuse a version 2 file when loading it.
+- Sapling outputs stay refused where the network is Orchard only; Orchard is refused before NU1.
+
+Tests (worktree with ../zecnerod at release/0.3.0 d6ce5eda5; node = zecnerod 0.3.0, the shared
+v2 Regtest build; builds through run/rust2.sh): `cargo test --release --lib` 103 pass, 1
+ignored; clippy --all-targets clean; the CLI tests 4 pass (new: a Mainnet Orchard spend signed
+offline by two seeds, refused without `--expect-to` and with a wrong one). Regtest
+regtest_multisig_ceremony 2 pass: founder_spends_across_nu2 (NU1 at 2, NU2 at 140) now also
+makes an Orchard spend with Orchard change before NU2 (0x02524D5A, expiry NU2 - 1) and one
+after it (0x03524D5A), each signed by two seeds in network-less processes, mined, with exact
+balances; a Sapling spend from NU2 is refused with no file written; a wrong `--expect-to` is
+refused before a seed is asked for; the ceremony kit (0.3.0-beta) and 0.4.0 each refuse the
+version 2 file. Each Orchard rule broken on purpose fails tests (sighash or finalize without
+the Orchard bundle, version and flags, anchor, action count, value balance, proof check,
+`--expect-to` optional on Mainnet or unchecked, Sapling where Orchard only, Orchard before NU1:
+11 of 11 caught). `create` with an Orchard output took 3 to 11 s and 109 MiB peak RSS on the
+WSL2 build machine (i7-13700KF, other builds running); a review (`inspect`) 0.7 s and 14 MiB.
+The crate is not rustfmt-formatted: new functions are rustfmt-clean; lines added inside
+existing functions follow their style (multisig.rs +5 rustfmt hunks, tests.rs and the CLI +1).
+
 ## 0.4.0 (Testnet NU2: branch id 0x03524D5A, Orchard only from NU2, move-to-orchard)
 
 Branch nu2/orchard-only-testnet, API v4.4. On 0.3.2 (mainnet/orchard-only) with the ceremony
