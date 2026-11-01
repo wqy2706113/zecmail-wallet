@@ -78,7 +78,8 @@ enum Cmd {
         /// Amount in ZMR, e.g. 12.5
         #[arg(long, conflicts_with = "all", required_unless_present = "all")]
         amount: Option<String>,
-        /// Send everything spendable (up to 100 inputs) less the fee, with no change.
+        /// Send everything spendable (up to 100 inputs, 99 to a shielded address) less the fee,
+        /// with no change.
         #[arg(long)]
         all: bool,
         /// Where change goes. Under shielded-only (Mainnet; Testnet from NU1): an Orchard

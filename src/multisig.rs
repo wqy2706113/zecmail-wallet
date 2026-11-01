@@ -62,8 +62,9 @@ pub const PST_VERSION: u32 = 1;
 /// The `version` field of a file with an Orchard output (`pool: "orchard"`, `orchard_ovk`).
 /// Releases that read only version 1 refuse it before checking anything else.
 pub const PST_VERSION_ORCHARD: u32 = 2;
-/// Most inputs in one transaction. A 2-of-3 input counts as about 2 ZIP-317 actions, so
-/// 100 inputs cost 0.01 ZMR, which is the fee cap.
+/// Most inputs in one transaction. A 2-of-3 input is 2 ZIP-317 logical actions, so 100
+/// inputs with transparent outputs cost 0.01 ZMR, which is the fee cap; a shielded output
+/// adds its padded actions, and then fewer inputs fit under the cap (`plan_with`).
 pub const MAX_INPUTS: usize = 100;
 /// Blocks from creation to expiry by default. Co-signers may need days, not minutes.
 pub const DEFAULT_EXPIRY_BLOCKS: u32 = 2880;
@@ -723,10 +724,20 @@ pub fn plan_with(
         // Shielded notes have no dust limit: any remainder can be Sapling or Orchard change.
         Dest::Sapling { .. } | Dest::Orchard { .. } => 1,
     };
+    // The most inputs whose fee with `dests` is within the fee cap: 100 with transparent
+    // outputs, 99 with a shielded output (its two padded actions), so that a sweep of the
+    // founder address's coinbase coins into Orchard is never refused for its fee.
+    let max_inputs = |dests: &[&Dest]| -> Result<usize> {
+        let mut n = MAX_INPUTS;
+        while n > 0 && fee_with(n, dests)? > FEE_CAP {
+            n -= 1;
+        }
+        Ok(n)
+    };
 
     let result = match amount {
         Amount::All => {
-            coins.truncate(MAX_INPUTS);
+            coins.truncate(max_inputs(&[&to])?);
             let total: u64 = coins.iter().map(|c| c.value).sum();
             let fee = fee_with(coins.len(), &[&to])?;
             if coins.is_empty() || total < fee + DUST {
@@ -741,7 +752,8 @@ pub fn plan_with(
             let mut picked: Vec<Utxo> = vec![];
             let mut total = 0u64;
             let mut found = None;
-            for c in coins.iter().take(MAX_INPUTS) {
+            let limit = max_inputs(&[&to, &change_to])?;
+            for c in coins.iter().take(limit) {
                 total += c.value;
                 picked.push(c.clone());
                 let fee2 = fee_with(picked.len(), &[&to, &change_to])?;
@@ -773,7 +785,7 @@ pub fn plan_with(
                         amount + fee_with(n, &[&to, &change_to])? + change_dust - total,
                     ));
                 }
-                None if coins.len() > MAX_INPUTS => return Err(WalletError::TooManyInputs { max: MAX_INPUTS }),
+                None if coins.len() > limit => return Err(WalletError::TooManyInputs { max: limit }),
                 None => {
                     let n = coins.len().max(1);
                     return Err(WalletError::InsufficientFunds { needed: amount + fee_with(n, &[&to, &change_to])?, spendable });
