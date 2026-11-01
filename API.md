@@ -1,6 +1,6 @@
 # zecnero-wallet library API (for the Tauri command layer)
 
-Status: **v4.5** (wallet 0.4.0, NU2 on the Testnet; multisig Orchard). The body below describes v1.3; every change since then is in the
+Status: **v4.5** (wallet 0.4.1, NU2 on the Testnet; multisig Orchard). The body below describes v1.3; every change since then is in the
 changelog at the bottom, and v3.0 there is the current contract for node modes, syncing and the
 send gate. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
 
@@ -742,7 +742,7 @@ Otherwise `WalletError::NotSynced(reason)`.
     broadcast it (`broadcast`, `record_broadcast` with any outcome but a node refusal, or an
     exchange withdrawal or shield): a transaction from `sign_send` that is never broadcast
     still never leaves the wallet. A send signed by an older wallet is not broadcast again.
-- v4.5 (zecnero-multisig, on v4.4): **multisig spends pay Orchard.** A founder spend (P2SH
+- v4.5 (wallet 0.4.1; on v4.4): **multisig spends pay Orchard.** A founder spend (P2SH
   inputs) can pay an Orchard unified address, with Orchard change, wherever the network has
   Orchard (from NU1): Mainnet, and the Testnet before and after NU2. The wallet API is unchanged.
   - `multisig::Dest::Orchard { address, recv }`: `Dest::parse` takes a unified address and pays
@@ -770,3 +770,9 @@ Otherwise `WalletError::NotSynced(reason)`.
     address (its Orchard receiver, decrypted from the transaction); `--expect-change` compares
     Orchard receivers the same way. `sign` and `inspect` show an Orchard destination and change
     as the unified address and the decrypted receiver, in groups of 8 characters.
+  - Input selection (`create`, `--all` and `--amount`): at most the number of inputs whose
+    ZIP-317 fee with the spend's outputs is within the 0.01 ZMR cap: 100 with transparent
+    outputs only, 99 with a shielded output. `WalletError::TooManyInputs { max }` names that
+    number.
+  - `Wallet::change_passphrase`: when the save fails, the error is returned and the open wallet
+    keeps the old passphrase, so later saves of the session keep the file under it.

@@ -1,5 +1,27 @@
 # zecnero-wallet status
 
+## 0.4.1 (zecnero-multisig pays Orchard addresses, with Orchard change; two fixes)
+
+Released: [CONFIRM]. 0.4.0 with nu2/multisig-orchard 2bf43eb merged (section below) and two
+fixes, API v4.5. Built against zecnerod release/0.3.0 c3b3b6743, as 0.4.0.
+
+- zecnero-multisig: a founder spend can pay an Orchard unified address, with Orchard change, on
+  Mainnet and on the Testnet before and after NU2; `sign --expect-to` is required on Mainnet.
+  File format version 2 for a spend with an Orchard output; 0.4.0 and the 0.3.0-beta and 0.3.2
+  ceremony kits refuse a version 2 file (Regtest ceremony test). Version 1 files are unchanged.
+- zecnero-multisig: `create` takes no more inputs than the 0.01 ZMR fee cap pays for: 100 with
+  transparent outputs only, 99 with a shielded output (its two padded actions). Before, a
+  `create --all` to an Orchard address was refused for its fee once the address held 100 or
+  more spendable coins (test `inputs_stay_within_the_fee_cap_with_shielded_outputs`).
+- Library: `Wallet::change_passphrase` keeps the old passphrase when the save fails. Before, the
+  next save of the same session (a sync, a new address) wrote the file under the new passphrase
+  (test `a_passphrase_change_that_was_not_saved_changes_nothing`).
+- The `zecnero-wallet` command is unchanged from 0.4.0 apart from the version.
+- Release: when 0.4.1 is uploaded it becomes the recommended Testnet release in place of 0.4.0;
+  the README badge and download links name 0.4.1 already, so push this branch with the upload.
+  Before that, merge the freeze's NU2 heights (the zecnerod tree the release builds against
+  carries them; the wallet has no copy) and build from the signed merge.
+
 ## zecnero-multisig: the Orchard output path (on 0.4.0)
 
 Branch nu2/multisig-orchard, API v4.5, with nu2/orchard-only-testnet merged in. A founder spend
