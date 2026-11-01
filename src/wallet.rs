@@ -805,8 +805,13 @@ impl Wallet {
         if new.is_empty() {
             return Err(WalletError::Internal("passphrase must not be empty".into()));
         }
-        self.passphrase = Zeroizing::new(new.to_string());
-        self.save()
+        let prev = std::mem::replace(&mut self.passphrase, Zeroizing::new(new.to_string()));
+        if let Err(e) = self.save() {
+            // The file still has the old passphrase: later saves of this session must keep it.
+            self.passphrase = prev;
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn network(&self) -> Network {
@@ -2907,6 +2912,38 @@ mod tests {
         assert_eq!(w2.addresses()[0].address, a0);
         let raw = std::fs::read_to_string(&p).unwrap();
         assert!(!raw.contains(seed.words()[0].as_str()) || seed.words()[0].len() < 4);
+    }
+
+    #[test]
+    fn a_passphrase_change_that_was_not_saved_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.wallet");
+        let (mut w, _) =
+            Wallet::create(&p, "old", Network::Regtest, offline(Network::Regtest)).unwrap();
+        // A directory where the save puts its temporary file makes that write fail.
+        let tmp = dir
+            .path()
+            .join(format!("c.wallet.tmp{}", std::process::id()));
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(w.change_passphrase("old", "new").is_err());
+        std::fs::remove_dir(&tmp).unwrap();
+        // The next save of the same session (a GUI keeps the wallet open) keeps the file under
+        // the passphrase the user was told is still in place.
+        w.new_receive_address().unwrap();
+        crate::storage::read_encrypted(&p, "old").unwrap();
+        assert!(matches!(
+            crate::storage::read_encrypted(&p, "new"),
+            Err(WalletError::WrongPassphrase)
+        ));
+        assert!(matches!(
+            w.reveal_seed("new"),
+            Err(WalletError::WrongPassphrase)
+        ));
+        drop(w);
+        let mut w = Wallet::open(&p, "old").unwrap();
+        w.change_passphrase("old", "new").unwrap();
+        drop(w);
+        Wallet::open(&p, "new").unwrap();
     }
 
     #[test]
