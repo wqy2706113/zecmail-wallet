@@ -196,6 +196,62 @@ fn selection_change_dust_and_cap() {
     assert!(matches!(plan(NET, 1001, &ms, &many, to, Amount::Exact(12_000_000), from), Err(WalletError::TooManyInputs { .. })));
 }
 
+/// A 2-of-3 P2SH input is 2 ZIP-317 logical actions, so 100 of them with a shielded output
+/// (two padded Orchard actions) cost 202 actions, over the fee cap. Selection takes no more
+/// inputs than the cap pays for: on Mainnet, where every spend pays Orchard and the founder
+/// address holds one coin per block, `--all` spends 99 coins and a larger amount is refused
+/// as too many inputs, not as a fee over the cap.
+#[test]
+fn inputs_stay_within_the_fee_cap_with_shielded_outputs() {
+    let _g = crate::params::REGTEST_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let net = Network::Mainnet;
+    let ms = ms_123();
+    let (to, change) = (o_dest(net, 1), o_dest(net, 2));
+    let coins: Vec<Utxo> = (0..150).map(|i| coin(i, 18_750_000, 200, true)).collect();
+    assert_eq!(zip317_fee(net, 1001, 99, &ms, &[], 0, 1).unwrap(), FEE_CAP);
+    assert!(zip317_fee(net, 1001, 100, &ms, &[], 0, 1).unwrap() > FEE_CAP);
+
+    let all = plan(
+        net,
+        1001,
+        &ms,
+        &coins,
+        to.clone(),
+        Amount::All,
+        change.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        (all.inputs.len(), all.fee, all.amount),
+        (99, FEE_CAP, 99 * 18_750_000 - FEE_CAP)
+    );
+    let p = plan(
+        net,
+        1001,
+        &ms,
+        &coins,
+        to.clone(),
+        Amount::Exact(98 * 18_750_000),
+        change.clone(),
+    )
+    .unwrap();
+    assert_eq!((p.inputs.len(), p.fee), (99, FEE_CAP));
+    assert!(matches!(
+        plan(
+            net,
+            1001,
+            &ms,
+            &coins,
+            to,
+            Amount::Exact(99 * 18_750_000),
+            change
+        ),
+        Err(WalletError::TooManyInputs { max: 99 })
+    ));
+}
+
 #[test]
 fn mainnet_coinbase_rule() {
     let _g = crate::params::REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
