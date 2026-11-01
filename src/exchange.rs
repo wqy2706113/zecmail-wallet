@@ -1105,6 +1105,7 @@ impl Wallet {
             .exchange
             .sends
             .insert(rid.to_string(), record.clone());
+        self.keep_for_rebroadcast(&signed);
         self.save()?;
         let result = signed.send(&self.data.rpc);
         self.record_broadcast(&signed, &result)?;

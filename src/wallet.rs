@@ -59,7 +59,8 @@ pub(crate) struct PendingTx {
     #[serde(default)]
     orchard_change: u64,
     /// The signed transaction, hex, so that a sync can broadcast it again when the node has
-    /// dropped it. Empty for a send signed by an older wallet.
+    /// dropped it. Empty until the caller broadcasts it, and for a send signed by an older
+    /// wallet.
     #[serde(default)]
     raw_hex: String,
 }
@@ -2681,7 +2682,8 @@ impl Wallet {
                     nullifiers: vec![],
                     shielded_change: 0,
                     orchard_change: 0,
-                    raw_hex: hex::encode(&signed.raw),
+                    // Kept for a re-broadcast only once the caller broadcasts it.
+                    raw_hex: String::new(),
                 };
                 (signed.raw, signed.txid, p)
             }
@@ -2751,7 +2753,7 @@ impl Wallet {
                     // A shield's whole amount lands in our own address in `own_pool`.
                     shielded_change: if plan.own_pool == crate::shield::Pool::Sapling { plan.to_self() } else { 0 },
                     orchard_change: if plan.own_pool == crate::shield::Pool::Orchard { plan.to_self() } else { 0 },
-                    raw_hex: hex::encode(&built.raw),
+                    raw_hex: String::new(),
                 };
                 (built.raw, built.txid, p)
             }
@@ -2766,6 +2768,11 @@ impl Wallet {
     /// Broadcasts a transaction from `sign_send` (API v2.4). If the node rejects it, its
     /// inputs are unlocked again, as `confirm_send` always did.
     pub fn broadcast(&mut self, signed: &SignedTransaction) -> Result<SentTransaction> {
+        // Saved before it can reach the node, so a crash after sending still leaves it for a
+        // sync to broadcast again.
+        if self.keep_for_rebroadcast(signed) {
+            self.save()?;
+        }
         let result = signed.send(&self.data.rpc);
         self.record_broadcast(signed, &result)?;
         result.map(|txid| SentTransaction { txid, preview: signed.preview.clone() })
@@ -2773,14 +2780,36 @@ impl Wallet {
 
     /// Applies the outcome of [`SignedTransaction::send`]: a transaction the node
     /// definitely rejected (a JSON-RPC error) is dropped from pending so its inputs are free
-    /// again. Any other failure keeps it pending: it may have reached the network, and
-    /// later syncs settle it (mined, or expired and not in the mempool). API v3.
+    /// again. Any other outcome keeps it pending: it may have reached the network, and
+    /// later syncs settle it (mined, or expired and not in the mempool) and broadcast it again
+    /// while the node has dropped it. API v3.
     pub fn record_broadcast(&mut self, signed: &SignedTransaction, result: &Result<String>) -> Result<()> {
         if let Err(WalletError::Rpc { .. }) = result {
             self.data.pending.retain(|p| p.txid != signed.txid);
             self.save()?;
+        } else if self.keep_for_rebroadcast(signed) {
+            self.save()?;
         }
         Ok(())
+    }
+
+    /// Stores the signed transaction with its pending send, so that a sync broadcasts it again
+    /// when the node has dropped it (`SyncJob::run`). Only for a send its caller broadcast: one
+    /// that is signed and never broadcast must never leave the wallet (API v2.4). Returns
+    /// whether anything changed.
+    pub(crate) fn keep_for_rebroadcast(&mut self, signed: &SignedTransaction) -> bool {
+        match self
+            .data
+            .pending
+            .iter_mut()
+            .find(|p| p.txid == signed.txid && p.raw_hex.is_empty())
+        {
+            Some(p) => {
+                p.raw_hex = signed.raw_hex.clone();
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -3662,5 +3691,90 @@ mod tests {
         let z = zcash_address::ZcashAddress::from_sapling(NetworkType::Test, [7u8; 43]).encode();
         assert!(z.starts_with("ntestsapling1"), "{z}");
         assert!(matches!(keys::parse_destination(Network::Testnet, &z), Err(WalletError::ShieldedNotSupported(_))));
+    }
+
+    /// A send that is signed and never broadcast never leaves the wallet (API v2.4): a sync
+    /// broadcasts a pending send again only once the caller has broadcast it. A pool that
+    /// abandons a payout it signed, and pays the same balances again, relies on this. Fails if
+    /// the sync gets the signed transaction from `sign_send`.
+    #[test]
+    fn a_sync_broadcasts_again_only_what_the_caller_broadcast() {
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::params::set_regtest_nu1_height(None);
+        crate::params::set_regtest_nu2_height(None);
+        let dir = tempfile::tempdir().unwrap();
+        let net = Network::Regtest;
+        let (mut w, _) =
+            Wallet::create(&dir.path().join("b.wallet"), "pw", net, offline(net)).unwrap();
+        w.set_auto_sync(false);
+        scanned_with(&mut w, 200, vec![]);
+        w.node = Some(NodeView {
+            tip: 200,
+            best_block_hash: None,
+            verification_progress: None,
+            peers: None,
+            health: None,
+            at: now(),
+        });
+        let own = w.addresses()[0].address.clone();
+        let script = hex::encode(tx::p2pkh_script(&keys::hash160(&keys::pubkey_of(
+            &w.keys[&own].sk,
+        ))));
+        let coin = |i: u8| StoredUtxo {
+            node: NodeUtxo {
+                address: own.clone(),
+                txid: format!("{i:02x}").repeat(32),
+                output_index: 0,
+                script: script.clone(),
+                satoshis: 100_000_000,
+                height: 100,
+            },
+            coinbase: false,
+        };
+        w.data.transparent.utxos = vec![coin(1), coin(2), coin(3)];
+        let to = "nmFjRjhupgdgVhG9GW8USBQyWhoJ84tLMND";
+        let for_sync = |w: &mut Wallet| w.begin_sync().unwrap().pending;
+        let sign = |w: &mut Wallet| {
+            let preview = w.preview_send(to, 50_000_000).unwrap();
+            w.sign_send(&preview).unwrap()
+        };
+
+        // Signed, not broadcast: a sync has nothing to send.
+        let a = sign(&mut w);
+        assert_eq!(
+            for_sync(&mut w),
+            [(a.txid.clone(), String::new(), a.expiry_height)]
+        );
+
+        // Broadcast through the wallet, outcome unknown (no node at 127.0.0.1:1): kept, and a
+        // sync may send it again.
+        let r = w.broadcast(&a);
+        assert!(
+            r.is_err() && !matches!(r, Err(WalletError::Rpc { .. })),
+            "{r:?}"
+        );
+        assert_eq!(
+            for_sync(&mut w),
+            [(a.txid.clone(), a.raw_hex.clone(), a.expiry_height)]
+        );
+
+        // Broadcast without the wallet (`SignedTransaction::send`), then `record_broadcast`.
+        let b = sign(&mut w);
+        w.record_broadcast(&b, &Ok(b.txid.clone())).unwrap();
+        let c = sign(&mut w);
+        let refused = WalletError::Rpc {
+            code: -26,
+            message: "refused".into(),
+        };
+        w.record_broadcast(&c, &Err(refused)).unwrap();
+        assert_eq!(
+            for_sync(&mut w),
+            [
+                (a.txid.clone(), a.raw_hex.clone(), a.expiry_height),
+                (b.txid.clone(), b.raw_hex.clone(), b.expiry_height),
+            ]
+        );
     }
 }
