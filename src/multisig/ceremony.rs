@@ -338,7 +338,8 @@ pub fn recovery_kit(network: Network, ms: &Multisig, tool_version: &str, tool_sh
 /// The kit's spending steps under the network's rules. Where transactions may have no
 /// transparent outputs (Mainnet from height 1, the Testnet from NU1), change cannot go back
 /// to the multisig: it goes to a shielded address given to `create` with `--change` and to
-/// `sign` with `--expect-change`, or `--all` leaves none. Mainnet is also Orchard only.
+/// `sign` with `--expect-change`, or `--all` leaves none. Mainnet, and the Testnet from NU2,
+/// are also Orchard only.
 fn spend_section(network: Network, ms: &Multisig) -> String {
     let address = ms.address(network);
     let net = format!("--network {}", network.to_string().to_lowercase());
@@ -359,7 +360,11 @@ fn spend_section(network: Network, ms: &Multisig) -> String {
         }
         return s;
     };
-    let when = if from <= 1 { String::new() } else { format!(" from block {from} (NU1),") };
+    let when = if from <= 1 {
+        String::new()
+    } else {
+        format!(" from block {from} (NU1),")
+    };
     s += &format!(
         "\x20 On {network},{when} a spend has no transparent outputs,\n\
          \x20 and the coins this address receives are mined (coinbase) coins, which can only be spent\n\
@@ -368,9 +373,19 @@ fn spend_section(network: Network, ms: &Multisig) -> String {
          \x20 --expect-change. With --all instead of --amount and --change, everything spendable is\n\
          \x20 sent, less the fee, with no change.\n"
     );
-    if network == Network::Mainnet {
-        s += "  Mainnet is Orchard only: the destination and the change are unified addresses with an\n\
-              \x20 Orchard receiver, which needs a zecnero-multisig release that pays Orchard addresses.\n";
+    match network.orchard_only_height() {
+        Some(_) if network == Network::Mainnet => {
+            s += "  Mainnet is Orchard only: the destination and the change are unified addresses with an\n\
+                  \x20 Orchard receiver, which needs a zecnero-multisig release that pays Orchard addresses.\n";
+        }
+        Some(h) => {
+            s += &format!(
+                "\x20 From block {h} (NU2), {network} is Orchard only: the destination and the change are\n\
+                 \x20 unified addresses with an Orchard receiver, which needs a zecnero-multisig release\n\
+                 \x20 that pays Orchard addresses.\n"
+            );
+        }
+        None => {}
     }
     s += &format!(
         "\x20 1. Online:  zecnero-multisig {net} create --from {address} \\\n\
@@ -416,7 +431,7 @@ fn branch_id_section(network: Network, tool_version: &str) -> String {
         s += &format!("    0x{id:08X}{name} from height {h}\n");
     }
     if network == Network::Regtest {
-        s += "    NU1: from the node's configured height\n";
+        s += "    NU1, NU2: from the node's configured heights\n";
     }
     s
 }
@@ -601,14 +616,27 @@ mod tests {
     /// the network. The signer is told to check the branch id `sign` shows.
     #[test]
     fn kit_spend_steps_per_network() {
-        let ms = Multisig::from_pubkeys(2, &[1u8, 2, 3].map(|i| keys::pubkey_of(&SecretKey::from_slice(&[i; 32]).unwrap())))
-            .unwrap();
+        let ms = Multisig::from_pubkeys(
+            2,
+            &[1u8, 2, 3].map(|i| keys::pubkey_of(&SecretKey::from_slice(&[i; 32]).unwrap())),
+        )
+        .unwrap();
         let kit = recovery_kit(Network::Mainnet, &ms, "9.9.9", None);
         let address = ms.address(Network::Mainnet);
         assert!(!kit.contains("change goes back to"), "{kit}");
-        assert!(kit.contains("change never goes back to the multisig address"), "{kit}");
-        assert!(kit.contains("--change <your shielded address>") && kit.contains("--expect-change <your shielded address>"), "{kit}");
-        assert!(kit.contains("With --all") && kit.contains("Mainnet is Orchard only"), "{kit}");
+        assert!(
+            kit.contains("change never goes back to the multisig address"),
+            "{kit}"
+        );
+        assert!(
+            kit.contains("--change <your shielded address>")
+                && kit.contains("--expect-change <your shielded address>"),
+            "{kit}"
+        );
+        assert!(
+            kit.contains("With --all") && kit.contains("Mainnet is Orchard only"),
+            "{kit}"
+        );
         for step in [
             format!("zecnero-multisig --network mainnet create --from {address}"),
             "zecnero-multisig --network mainnet sign spend.psbt --seed-prompt".into(),
@@ -616,13 +644,31 @@ mod tests {
         ] {
             assert!(kit.contains(&step), "{step}: {kit}");
         }
-        assert!(kit.contains("branch id it shows") && kit.contains("\"Branch id:\""), "{kit}");
-        // The Testnet: no transparent outputs from NU1, Sapling allowed.
+        assert!(
+            kit.contains("branch id it shows") && kit.contains("\"Branch id:\""),
+            "{kit}"
+        );
+        // The Testnet: no transparent outputs from NU1, and Orchard only from NU2.
         let kit = recovery_kit(Network::Testnet, &ms, "9.9.9", None);
-        let nu1 = crate::params::TESTNET_NU1_HEIGHT;
-        assert!(kit.contains(&format!("On Testnet, from block {nu1} (NU1), a spend has no transparent outputs")), "{kit}");
-        assert!(!kit.contains("change goes back to") && !kit.contains("Orchard only"), "{kit}");
-        assert!(kit.contains("--expect-change <your shielded address>"), "{kit}");
+        let (nu1, nu2) = (
+            crate::params::TESTNET_NU1_HEIGHT,
+            crate::params::TESTNET_NU2_HEIGHT,
+        );
+        assert!(
+            kit.contains(&format!(
+                "On Testnet, from block {nu1} (NU1), a spend has no transparent outputs"
+            )),
+            "{kit}"
+        );
+        assert!(
+            kit.contains(&format!("From block {nu2} (NU2), Testnet is Orchard only")),
+            "{kit}"
+        );
+        assert!(!kit.contains("change goes back to"), "{kit}");
+        assert!(
+            kit.contains("--expect-change <your shielded address>"),
+            "{kit}"
+        );
     }
 
     #[test]
@@ -630,7 +676,9 @@ mod tests {
         let ms = Multisig::from_pubkeys(1, &[keys::pubkey_of(&SecretKey::from_slice(&[7; 32]).unwrap())]).unwrap();
         let kit = recovery_kit(Network::Testnet, &ms, "9.9.9", None);
         let nu1 = crate::params::TESTNET_NU1_HEIGHT;
+        let nu2 = crate::params::TESTNET_NU2_HEIGHT;
         assert!(kit.contains("0x01524D5A (Genesis) from height 1\n"), "{kit}");
         assert!(kit.contains(&format!("0x02524D5A (NU1) from height {nu1}\n")), "{kit}");
+        assert!(kit.contains(&format!("0x03524D5A (NU2) from height {nu2}\n")), "{kit}");
     }
 }

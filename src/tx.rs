@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use zcash_primitives::transaction::{
     sighash::{signature_hash, SignableInput},
     txid::TxIdDigester,
-    Authorization, Authorized, Transaction, TransactionData, TxVersion,
+    Authorization, Authorized, Transaction, TransactionData,
 };
 use zcash_protocol::consensus::{BlockHeight, BranchId};
 use zcash_protocol::value::Zatoshis as Zats;
@@ -90,15 +90,19 @@ pub fn select(coins: &[Coin], amount: u64) -> Result<Plan> {
             return finish(Plan { inputs: picked, amount, fee: fee2, change, dust_added_to_fee: 0 });
         }
         let fee1 = zip317_fee(n, 1);
-        if total >= amount + fee1 {
-            // Remainder is below dust: no change output, remainder goes to the fee.
-            let rem = total - amount - fee1;
-            if rem < DUST {
-                return finish(Plan { inputs: picked, amount, fee: fee1 + rem, change: 0, dust_added_to_fee: rem });
-            }
+        if total == amount + fee1 {
+            return finish(Plan { inputs: picked, amount, fee: fee1, change: 0, dust_added_to_fee: 0 });
         }
+        // Change below dust would be refused by the node, and the fee is never more than
+        // ZIP-317: take another coin.
     }
     let n = coins.len().clamp(1, MAX_INPUTS);
+    if spendable > amount + zip317_fee(n, 1) {
+        return Err(change_below_dust(
+            spendable - amount - zip317_fee(n, 1),
+            amount + zip317_fee(n, 2) + DUST - spendable,
+        ));
+    }
     if coins.len() > MAX_INPUTS {
         return Err(WalletError::TooManyInputs { max: MAX_INPUTS });
     }
@@ -118,6 +122,25 @@ pub fn select_sweep(coins: &[Coin]) -> Result<Plan> {
     finish(Plan { amount: total - fee, inputs: sorted, fee, change: 0, dust_added_to_fee: 0 })
 }
 
+/// The refusal for a payment whose change would be below [`DUST`] when no other input can be
+/// added: the wallet makes no dust change and never pays more than the ZIP-317 fee. Paying
+/// `more` uses up the remainder with no change; paying `less` leaves change of at least `DUST`.
+pub(crate) fn change_below_dust(more: u64, less: u64) -> WalletError {
+    WalletError::Refused(format!(
+        "the change would be below the dust limit of {DUST} zats and no other input can be added; \
+         pay {more} zats more (no change) or at least {less} zats less"
+    ))
+}
+
+/// As [`change_below_dust`], for a shielded payment whose remainder is more than the fee without
+/// change but less than the fee with a change output. `less` leaves change of at least 1 zat.
+pub(crate) fn change_unaffordable(more: u64, less: u64) -> WalletError {
+    WalletError::Refused(format!(
+        "the remainder does not pay the fee of a change output and no other input can be added; \
+         pay {more} zats more (no change) or at least {less} zats less"
+    ))
+}
+
 fn finish(p: Plan) -> Result<Plan> {
     check_plan(&p)?;
     Ok(p)
@@ -133,8 +156,8 @@ pub fn check_plan(p: &Plan) -> Result<()> {
     if total != p.amount + p.fee + p.change {
         return Err(WalletError::Internal("plan does not balance".into()));
     }
-    if p.fee < zip317_fee(p.inputs.len(), n_out) {
-        return Err(WalletError::Internal("fee below ZIP-317".into()));
+    if p.fee != zip317_fee(p.inputs.len(), n_out) {
+        return Err(WalletError::Internal("fee is not the ZIP-317 fee".into()));
     }
     if p.fee > FEE_CAP {
         return Err(WalletError::FeeCapExceeded { fee: p.fee, cap: FEE_CAP });
@@ -229,7 +252,7 @@ pub fn build_and_sign(
     let expiry = BlockHeight::from_u32(expiry_height);
 
     let unsigned = TransactionData::<Unsigned>::from_parts(
-        TxVersion::V5, branch, 0, expiry, Some(bundle), None, None, None,
+        crate::params::TX_VERSION, branch, 0, expiry, Some(bundle), None, None, None,
     );
     let txid_parts = unsigned.digest(TxIdDigester);
     let tbundle = unsigned.transparent_bundle().expect("set above").clone();
@@ -240,7 +263,7 @@ pub fn build_and_sign(
         )
         .map_err(|e| WalletError::Internal(format!("signing: {e:?}")))?;
     let authed = TransactionData::<Authorized>::from_parts(
-        TxVersion::V5, branch, 0, expiry, Some(signed_bundle), None, None, None,
+        crate::params::TX_VERSION, branch, 0, expiry, Some(signed_bundle), None, None, None,
     );
     let tx = authed.freeze().map_err(|e| WalletError::Internal(e.to_string()))?;
     let mut raw = Vec::new();
@@ -254,7 +277,7 @@ pub fn build_and_sign(
 /// Re-parses the serialized transaction and checks it pays exactly what the plan says.
 fn verify_serialized(raw: &[u8], plan: &Plan, dest: &Destination, change: Option<[u8; 20]>) -> Result<()> {
     let tx = Transaction::read(raw, BranchId::Nu6).map_err(|e| WalletError::Internal(format!("reparse: {e}")))?;
-    if !crate::params::is_zecnero_branch(u32::from(tx.consensus_branch_id())) || tx.version() != TxVersion::V5 {
+    if !crate::params::is_zecnero_branch(u32::from(tx.consensus_branch_id())) || tx.version() != crate::params::TX_VERSION {
         return Err(WalletError::Internal("reparsed tx has wrong version/branch".into()));
     }
     if tx.sapling_bundle().is_some() || tx.orchard_bundle().is_some() {
@@ -318,12 +341,20 @@ mod tests {
         assert_eq!(p.change, 30_000);
     }
 
+    /// 50 zats over the fee is neither dust change nor fee: another coin is taken, and with none
+    /// left the payment is refused.
     #[test]
-    fn selection_dust_change_folds_into_fee() {
-        let p = select(&[coin(70_050, 0)], 60_000).unwrap();
-        assert_eq!(p.change, 0);
-        assert_eq!(p.fee, 10_050);
-        assert_eq!(p.dust_added_to_fee, 50);
+    fn selection_never_pays_dust_as_fee() {
+        let p = select(&[coin(70_050, 0), coin(20_000, 1)], 60_000).unwrap();
+        assert_eq!(
+            (p.inputs.len(), p.fee, p.change, p.dust_added_to_fee),
+            (2, 10_000, 20_050, 0)
+        );
+        let e = select(&[coin(70_050, 0)], 60_000).unwrap_err();
+        assert!(
+            matches!(&e, WalletError::Refused(m) if m.contains("pay 50 zats more") && m.contains("at least 4 zats less")),
+            "{e}"
+        );
         let p = select(&[coin(70_000, 0)], 60_000).unwrap();
         assert_eq!((p.change, p.fee), (0, 10_000));
     }
@@ -341,6 +372,10 @@ mod tests {
         let mut p = select(&[coin(100_000, 0)], 60_000).unwrap();
         p.fee = 2_000_000;
         p.change = 0;
+        assert!(check_plan(&p).is_err());
+        let mut p = select(&[coin(100_000, 0)], 60_000).unwrap();
+        p.fee += 50;
+        p.change -= 50;
         assert!(check_plan(&p).is_err());
     }
 
@@ -399,7 +434,7 @@ mod tests {
             authorization: VCtx(vec![value], vec![script_code.clone()]),
         };
         let vtx = TransactionData::<VAuth>::from_parts(
-            TxVersion::V5, tx.consensus_branch_id(), tx.lock_time(), tx.expiry_height(), Some(vb.clone()), None, None, None,
+            zcash_primitives::transaction::TxVersion::V5, tx.consensus_branch_id(), tx.lock_time(), tx.expiry_height(), Some(vb.clone()), None, None, None,
         );
         let parts = vtx.digest(TxIdDigester);
         let si = zcash_transparent::sighash::SignableInput::from_parts(

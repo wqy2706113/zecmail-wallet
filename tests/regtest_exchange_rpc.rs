@@ -5,8 +5,9 @@
 //!   imports it as a watch-only deposit wallet (`import-viewing-key`);
 //! - two pollers read `list_deposits` from the watch-only server: a final one (minconf 21,
 //!   pages of 2) and a fast one (minconf 1) that follows `reorg` notices;
-//! - a reorg (invalidateblock) under a deposit the fast poller has already seen, and a
-//!   `rescan` in the middle;
+//! - a reorg (invalidateblock) under a deposit the fast poller has already seen, which the
+//!   node drops and the paying wallet's next sync broadcasts again, and a `rescan` in the
+//!   middle;
 //! - at the end both pollers hold exactly the wallet's deposits, each once; the final poller
 //!   never saw a reorg notice or a duplicate;
 //! - withdrawals through the hot wallet's server: transparent refused, idempotent `send`,
@@ -395,6 +396,7 @@ fn regtest_exchange_rpc_poll_rescan_reorg_and_withdrawals() {
 
     // D1 to c-1; the fast poller credits it at 1 confirmation.
     let t1 = pay(&mut m, &addr[0], 11_000_000, Some("first"));
+    let t1_sent = Instant::now();
     mine(&rpc, 1, ELSEWHERE);
     let h1 = rpc.block_count().unwrap();
     fast.poll_until(&ws, &rpc);
@@ -402,25 +404,41 @@ fn regtest_exchange_rpc_poll_rescan_reorg_and_withdrawals() {
     assert_eq!(fast.credited.len(), 1);
     assert!(fin.credited.is_empty(), "not final yet");
 
-    // Reorg: invalidate D1's block and mine a replacement chain. D1 either comes back (from the
-    // mempool, in another block) or is reversed.
+    // Reorg: invalidate D1's block once zecnerod keeps D1 nowhere else, as when a reorg comes
+    // blocks later. Its mempool has seen D1 mined (asking for the mempool makes it look at the
+    // tip), and so has its sendrawtransaction queue, which once per block interval (75 s) sends
+    // again what is neither in the mempool nor mined (two intervals after D1 was sent). After
+    // the reorg the node verifies again only what its mempool held, so D1 stays out of it until
+    // the paying wallet's next sync broadcasts it again; the replacement chain then mines it.
+    let t0 = Instant::now();
+    while rpc.raw_mempool().unwrap().contains(&t1) {
+        assert!(t0.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_secs(160).saturating_sub(t1_sent.elapsed()));
+    let t0 = Instant::now();
     let hash = rpc.call("getblockhash", json!([h1])).unwrap();
     rpc.call("invalidateblock", json!([hash])).unwrap();
-    let t0 = Instant::now();
     while rpc.block_count().unwrap() >= h1 {
         assert!(t0.elapsed() < Duration::from_secs(60));
         std::thread::sleep(Duration::from_millis(200));
     }
     let mempool = rpc.raw_mempool().unwrap();
     println!("after invalidating {h1}: mempool {mempool:?}");
+    assert!(!mempool.contains(&t1), "the node put D1 back by itself");
+    m.sync().unwrap();
+    let t0 = Instant::now();
+    while !rpc.raw_mempool().unwrap().contains(&t1) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the wallet did not broadcast D1 again"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
     mine(&rpc, 2, ELSEWHERE);
     fast.poll_until(&ws, &rpc);
     assert!(fast.reorgs >= 1, "the fast poller saw the reorg");
-    let d1_back = mempool.contains(&t1);
-    assert_eq!(
-        fast.credited.values().any(|v| v["txid"] == json!(t1)),
-        d1_back
-    );
+    assert!(fast.credited.values().any(|v| v["txid"] == json!(t1)));
 
     // D2 to the unified address (Orchard), D3 to c-3, in separate blocks; D4 to c-1 again.
     m.sync().unwrap();
@@ -445,10 +463,7 @@ fn regtest_exchange_rpc_poll_rescan_reorg_and_withdrawals() {
     fin.poll_until(&ws, &rpc);
     fast.poll_until(&ws, &rpc);
 
-    let mut expected: Vec<&String> = vec![&t2, &t3, &t4];
-    if d1_back {
-        expected.push(&t1);
-    }
+    let mut expected: Vec<&String> = vec![&t1, &t2, &t3, &t4];
     expected.sort();
     for p in [&fin, &fast] {
         let mut got: Vec<&str> = p
@@ -469,10 +484,7 @@ fn regtest_exchange_rpc_poll_rescan_reorg_and_withdrawals() {
         (0, 0),
         "the final poller never sees a reorg"
     );
-    assert!(fast.recheck.is_empty());
-    if !d1_back {
-        assert_eq!(fast.reversed.len(), 1, "D1 was reversed");
-    }
+    assert!(fast.recheck.is_empty() && fast.reversed.is_empty());
     let total: u64 = fin
         .credited
         .values()
@@ -481,10 +493,7 @@ fn regtest_exchange_rpc_poll_rescan_reorg_and_withdrawals() {
     let r = call(&ws, "received_by_address", json!({"address": addr[0]}));
     println!("c-1: {r}");
     assert_eq!(r["label"], json!("c-1"));
-    assert_eq!(
-        r["received"].as_u64().unwrap(),
-        44_000_000 + if d1_back { 11_000_000 } else { 0 }
-    );
+    assert_eq!(r["received"].as_u64().unwrap(), 44_000_000 + 11_000_000);
     let bal = call(&ws, "balance", json!({}));
     assert_eq!(
         (

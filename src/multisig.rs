@@ -32,7 +32,7 @@ use zcash_primitives::transaction::fees::zip317::FeeRule;
 use zcash_primitives::transaction::fees::FeeRule as _;
 use zcash_primitives::transaction::sighash::{signature_hash, SignableInput};
 use zcash_primitives::transaction::txid::TxIdDigester;
-use zcash_primitives::transaction::{Authorization, Authorized, Transaction, TransactionData, TxVersion};
+use zcash_primitives::transaction::{Authorization, Authorized, Transaction, TransactionData};
 use zcash_protocol::consensus::{BlockHeight, BranchId, NetworkConstants};
 use zcash_protocol::value::{ZatBalance, Zatoshis as Zats};
 use zcash_transparent::address::{Script, TransparentAddress};
@@ -350,12 +350,17 @@ pub fn node_tip(rpc: &Rpc, network: Network) -> Result<u32> {
         return Err(WalletError::NodeUnreachable(st.error.unwrap_or_default()));
     }
     if !st.network_matches {
+        if st.chain.is_none() {
+            // Not a network mismatch but another refusal of the node (e.g. its next block is
+            // under a branch id this build does not sign with): report that one.
+            crate::sync::probe(rpc, network, false)?;
+        }
         return Err(WalletError::NodeNetworkMismatch { wallet: network, node: st.chain.unwrap_or_default() });
     }
     if !st.synced {
         return Err(WalletError::NotSynced(format!("{} is not synced (no peers, or catching up)", rpc.config().describe())));
     }
-    // The NU1 schedule: Regtest's height comes from the node; on Mainnet and Testnet the
+    // The NU1 and NU2 schedule: Regtest's height comes from the node; on Mainnet and Testnet the
     // node's must equal ours and its next-block branch id must be the one we sign with.
     let pr = crate::sync::probe(rpc, network, false)?;
     let _ = pr.chain;
@@ -541,15 +546,19 @@ pub fn shielded_only(network: Network, marked: bool, last_height: Option<u32>) -
 }
 
 /// The expiry height of a multisig spend for the block `target`: `target + expiry_blocks`
-/// (0: never), capped below NU1 when `target` is before it, so that the transaction is never
-/// mined under another branch id than the one it was signed for (and, before NU1, never
-/// under the shielded-only rule). Never 0 while NU1 is still ahead.
+/// (0: never), capped below the next change of consensus branch after `target` (NU1, NU2),
+/// so that the transaction is never mined under another branch id than the one it was
+/// signed for (and, before NU1, never under the shielded-only rule). Never 0 while an
+/// upgrade is still ahead.
 pub fn multisig_expiry(network: Network, target: u32, expiry_blocks: u32) -> u32 {
     let mut e = if expiry_blocks == 0 { u32::MAX } else { target.saturating_add(expiry_blocks) };
     if let Some(a) = network.shielded_only_height() {
         if target < a {
             e = e.min(a - 1);
         }
+    }
+    if let Some((next, _)) = crate::params::branch_schedule(network).into_iter().find(|(h, _)| *h > target) {
+        e = e.min(next - 1);
     }
     if e == u32::MAX {
         0
@@ -570,6 +579,22 @@ pub fn check_shielded_only(network: Network, rule: bool, any_transparent_output:
             } else {
                 String::new()
             }
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a Sapling output (payment or change) in a spend for block `target` that can be
+/// mined up to `last_height` (its expiry; `None`: it never expires) where the network is
+/// Orchard only by then (`Network::orchard_only_height`: Mainnet from block 1, the Testnet
+/// from NU2). This tool pays Sapling and transparent addresses only, so it cannot make a
+/// spend there; it refuses before anything is signed rather than leave the node to refuse it.
+pub fn check_orchard_only(network: Network, target: u32, last_height: Option<u32>, any_sapling_output: bool) -> Result<()> {
+    let Some(h) = network.orchard_only_height() else { return Ok(()) };
+    if any_sapling_output && (target >= h || last_height.is_none_or(|l| l >= h)) {
+        return Err(refused(format!(
+            "on {network}, transactions may have no Sapling outputs from block {h} (Orchard only), and zecnero-multisig \
+             pays Sapling and transparent addresses only: this spend cannot be made with this release"
         )));
     }
     Ok(())
@@ -759,6 +784,10 @@ pub struct Pst {
     /// signers use the same branch-id schedule. Ignored on Mainnet and Testnet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regtest_nu1_height: Option<u32>,
+    /// Regtest only: the node's NU2 ("NU6.3") activation height when this was created, for the
+    /// same reason. Ignored on Mainnet and Testnet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regtest_nu2_height: Option<u32>,
     pub fee: u64,
     /// Human-readable summary (informational; everything is checked against `tx`).
     pub summary: String,
@@ -885,6 +914,7 @@ pub fn create(
         outs.push((d.clone(), *v, "change"));
     }
     let any_sapling = outs.iter().any(|(d, _, _)| d.is_sapling());
+    check_orchard_only(network, target, (expiry != 0).then_some(expiry), any_sapling)?;
     let mut ovk_bytes = [0u8; 32];
     let mut sb = any_sapling.then(|| {
         rand::rngs::OsRng.fill_bytes(&mut ovk_bytes);
@@ -917,7 +947,7 @@ pub fn create(
         }
     };
     let expiry_h = BlockHeight::from_u32(expiry);
-    let creating = TransactionData::<Creating>::from_parts(TxVersion::V5, branch, 0, expiry_h, Some(t_bundle), None, s_bundle, None);
+    let creating = TransactionData::<Creating>::from_parts(crate::params::TX_VERSION, branch, 0, expiry_h, Some(t_bundle), None, s_bundle, None);
     let parts = creating.digest(TxIdDigester);
     // Sighashes from the builder's own view of the inputs, to compare with the recomputation
     // from the serialized transaction below.
@@ -942,7 +972,7 @@ pub fn create(
         .map(|b| b.apply_signatures(rand::rngs::OsRng, shielded, &[]))
         .transpose()
         .map_err(|e| internal(format!("sapling binding signature: {e:?}")))?;
-    let tx = TransactionData::<Authorized>::from_parts(TxVersion::V5, branch, 0, expiry_h, Some(t_final), None, s_final, None)
+    let tx = TransactionData::<Authorized>::from_parts(crate::params::TX_VERSION, branch, 0, expiry_h, Some(t_final), None, s_final, None)
         .freeze()
         .map_err(|e| internal(e.to_string()))?;
     let mut raw = vec![];
@@ -988,6 +1018,7 @@ pub fn create(
         sapling_ovk: any_sapling.then(|| hex::encode(ovk_bytes)),
         shielded_only: shielded_only(network, false, (expiry != 0).then_some(expiry)),
         regtest_nu1_height: if network == Network::Regtest { network.shielded_only_height() } else { None },
+        regtest_nu2_height: if network == Network::Regtest { crate::params::regtest_nu2_height() } else { None },
         fee: plan.fee,
         summary: String::new(),
     };
@@ -1172,6 +1203,7 @@ pub fn review(p: &Pst) -> Result<Review> {
     let network = p.network;
     if network == Network::Regtest {
         crate::params::set_regtest_nu1_height(p.regtest_nu1_height);
+        crate::params::set_regtest_nu2_height(p.regtest_nu2_height);
     }
     // The branch id for the block after the creation tip, and for the expiry block: the same.
     let target = p.created_at_height + 1;
@@ -1203,7 +1235,7 @@ pub fn review(p: &Pst) -> Result<Review> {
     if again != raw {
         return Err(tampered("non-canonical serialization"));
     }
-    if tx.version() != TxVersion::V5 || u32::from(tx.consensus_branch_id()) != want {
+    if tx.version() != crate::params::TX_VERSION || u32::from(tx.consensus_branch_id()) != want {
         return Err(refused("not a Zecnero v5 transaction"));
     }
     if tx.txid().to_string() != p.txid {
@@ -1345,6 +1377,7 @@ pub fn review(p: &Pst) -> Result<Review> {
     check_coinbase_rule(network, coinbase_inputs > 0, !got_t.is_empty())?;
     let last = (p.expiry_height != 0).then_some(p.expiry_height);
     check_shielded_only(network, shielded_only(network, p.shielded_only, last), !got_t.is_empty())?;
+    check_orchard_only(network, target, last, tx.sapling_bundle().is_some())?;
 
     // Sighashes: recompute, never trust the stored ones.
     let hashes = sighashes(&tx, &values, &spk, &ms.script)?;

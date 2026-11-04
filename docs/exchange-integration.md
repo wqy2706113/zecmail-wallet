@@ -13,7 +13,8 @@ with the network upgrade NU1, which Mainnet has from genesis). So:
   1 no Mainnet transaction has a Sapling Spend or Output, so every deposit and withdrawal goes
   through a unified address (`nu1…`) with an Orchard receiver. A Sapling address (`ns1…`)
   still parses, and `z_validateaddress` on the node still calls it valid, but no Mainnet
-  transaction can pay it: the wallet refuses it (`OrchardOnly`). The Testnet keeps Sapling.
+  transaction can pay it: the wallet refuses it (`OrchardOnly`). The Testnet keeps Sapling
+  until its network upgrade NU2, and is Orchard only from NU2 as well.
   There is no "Bitcoin-like transparent address" integration.
 - A transparent address (`N1…` P2PKH, `N3…` P2SH) can only receive **mined coins**. Nobody
   can send you a transparent deposit, and **a withdrawal to a transparent address is invalid
@@ -118,11 +119,13 @@ derived from one diversifier index; detection costs the same for one address or 
 because all of them share one viewing key.
 
 - **Unified** (`kind: "unified"`, the default): on Mainnet an Orchard receiver only, **no
-  Sapling and no transparent receiver**. On the Testnet it also has a Sapling receiver at the
-  same index; a sender's wallet pays the Orchard receiver (or the Sapling one if it has no
+  Sapling and no transparent receiver**. On the Testnet before NU2 it also has a Sapling
+  receiver at the same index; a sender's wallet pays the Orchard receiver (or the Sapling one if it has no
   Orchard), and both land on the same index, so on the same customer.
-- **Sapling** (`kind: "sapling"`): Testnet only (`ntestsapling1…`), for senders whose wallet
-  only knows Sapling. Refused on Mainnet (`OrchardOnly`).
+- **Sapling** (`kind: "sapling"`): Testnet before NU2 only (`ntestsapling1…`), for senders
+  whose wallet only knows Sapling. Refused on Mainnet and on the Testnet from NU2
+  (`OrchardOnly`). Sapling notes left at NU2 can never be spent: move them before it
+  (`move-to-orchard`).
 
 A deposit is attributed by decrypting the receiving address's diversifier with the viewing
 key: it does not depend on the memo, on the amount or on the sender. Each deposit reports
@@ -189,7 +192,7 @@ totals, `received` (at least `minconf`) and `pending`.
 - **Recipients**: on Mainnet, unified addresses (`nu1…`) with an Orchard receiver only. A
   Sapling address and a unified address without an Orchard receiver are refused
   (`OrchardOnly`); a transparent address is refused (`ShieldedOnly`). On the Testnet Sapling
-  addresses are paid too. Check addresses when the customer enters them: `validate_address`
+  addresses are paid too, until NU2. Check addresses when the customer enters them: `validate_address`
   says `can_withdraw_to`, and `reason` when it is false.
 - **Idempotent by `request_id`**: the transaction is signed and recorded under that id in the
   wallet file before it is broadcast. Repeating the call with the same id never builds a

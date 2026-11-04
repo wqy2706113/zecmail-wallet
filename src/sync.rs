@@ -131,23 +131,29 @@ pub(crate) fn probe(rpc: &Rpc, network: Network, check_genesis: bool) -> Result<
         .and_then(Value::as_u64)
         .map(|b| b as u32)
         .ok_or_else(|| WalletError::Internal("getblockchaininfo without blocks".into()))?;
-    // NU1's activation height as the node has it ("upgrades" keyed by branch id). Regtest takes
-    // it from the node (it is node configuration); on Mainnet and the Testnet it must equal
-    // the wallet's own, or the two would sign under different rules.
-    let node_nu1 = info
-        .get("upgrades")
-        .and_then(Value::as_object)
-        .and_then(|u| u.iter().find(|(k, _)| k.eq_ignore_ascii_case("02524d5a")))
-        .and_then(|(_, v)| v.get("activationheight").and_then(Value::as_u64))
-        .map(|h| h as u32);
+    // NU1's and NU2's activation heights as the node has them ("upgrades" keyed by branch id).
+    // Regtest takes them from the node (they are node configuration); on Mainnet and the
+    // Testnet each must equal the wallet's own, or the two would sign under different rules.
+    let node_height = |branch: &str| {
+        info.get("upgrades")
+            .and_then(Value::as_object)
+            .and_then(|u| u.iter().find(|(k, _)| k.eq_ignore_ascii_case(branch)))
+            .and_then(|(_, v)| v.get("activationheight").and_then(Value::as_u64))
+            .map(|h| h as u32)
+    };
+    let node_nu1 = node_height("02524d5a");
+    let node_nu2 = node_height("03524d5a");
     if network == Network::Regtest {
         crate::params::set_regtest_nu1_height(node_nu1);
-    } else if let Some(h) = node_nu1 {
-        let ours = if network == Network::Mainnet { 1 } else { crate::params::TESTNET_NU1_HEIGHT };
-        if h != ours {
-            return Err(WalletError::Internal(format!(
-                "the node activates NU1 at block {h}, this wallet at block {ours}; update the wallet or the node"
-            )));
+        crate::params::set_regtest_nu2_height(node_nu2);
+    } else {
+        for (name, node, ours) in [("NU1", node_nu1, network.nu1_height()), ("NU2", node_nu2, network.nu2_height())] {
+            if let Some(h) = node.filter(|h| Some(*h) != ours) {
+                let ours = ours.map(|o| format!("at block {o}")).unwrap_or_else(|| "never".into());
+                return Err(WalletError::Internal(format!(
+                    "the node activates {name} at block {h}, this wallet {ours}; update the wallet or the node"
+                )));
+            }
         }
     }
     // The node must be signing-compatible with us: its next block's branch id is the one this
@@ -208,7 +214,9 @@ pub struct SyncJob {
     pub(crate) lookahead: Vec<(Chain, u32, String)>,
     /// Transparent transactions already on file, with their heights.
     pub(crate) stored: HashMap<String, Option<u32>>,
-    pub(crate) pending: Vec<String>,
+    /// Pending sends: txid, the signed transaction (hex, empty if an older wallet signed it)
+    /// and the expiry height.
+    pub(crate) pending: Vec<(String, String, u32)>,
     pub(crate) sapling: SaplingState,
     pub(crate) sapling_gen: u64,
     /// Full viewing keys of a seeded wallet, or what a watch-only wallet imported (v4.2).
@@ -273,6 +281,28 @@ impl SyncJob {
             &self.progress,
             budget,
         ));
+        // A pending send that the node has neither mined nor kept in its mempool goes out
+        // again: zecnerod puts no transaction of a block that a reorg removed back into its
+        // mempool once the mempool has seen that block. Only with the scan at the tip, which
+        // says what is mined. The answer changes nothing here; a send that cannot be mined is
+        // still settled at its expiry.
+        let at_tip = st.scanned_height() == Some(tip);
+        if let Some(mempool) = out.mempool.as_ref().filter(|_| at_tip) {
+            let fetched: &[TxInfo] = match &out.transparent {
+                Some(Ok(f)) => &f.fetched,
+                _ => &[],
+            };
+            for (txid, raw_hex, expiry) in &self.pending {
+                let mined = st
+                    .txs
+                    .get(txid)
+                    .or_else(|| fetched.iter().find(|t| &t.txid == txid))
+                    .is_some_and(|t| t.height.is_some());
+                if !raw_hex.is_empty() && tip < *expiry && !mempool.contains(txid) && !mined {
+                    let _ = rpc.send_raw_transaction(raw_hex, txid);
+                }
+            }
+        }
         out.sapling = st;
         out
     }

@@ -1,6 +1,6 @@
 # zecnero-wallet library API (for the Tauri command layer)
 
-Status: **v4.3** (2026-10-15, wallet 0.3.2). The body below describes v1.3; every change since then is in the
+Status: **v4.4** (wallet 0.4.0, NU2 on the Testnet). The body below describes v1.3; every change since then is in the
 changelog at the bottom, and v3.0 there is the current contract for node modes, syncing and the
 send gate. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
 
@@ -103,12 +103,12 @@ pub struct SendPreview {
     pub id: String,               // opaque; pass back to confirm_send
     pub to: String,
     pub amount: Zatoshis,
-    pub fee: Zatoshis,            // ZIP-317 conventional fee (+ any dust folded in, flagged below)
+    pub fee: Zatoshis,            // ZIP-317 conventional fee, never more
     pub change: Zatoshis,         // 0 if no change output
     pub change_address: Option<String>, // always an address of this wallet
     pub inputs: u32,
     pub total_in: Zatoshis,
-    pub dust_added_to_fee: Zatoshis,
+    pub dust_added_to_fee: Zatoshis, // always 0 since v4.4
     pub is_sweep: bool,
     pub expiry_height: u32,
 }
@@ -292,11 +292,15 @@ Otherwise `WalletError::NotSynced(reason)`.
   derived and persisted to disk **before** the transaction is broadcast.
 - Fee is ZIP-317 (`5000 * max(2, max(inputs, outputs))` zats for P2PKH) and is
   hard-capped at 0.01 ZMR (`FEE_CAP`); a preview above the cap is refused.
-- Outputs below the node's dust threshold are refused; dust change is folded into
-  the fee and reported in `dust_added_to_fee`.
+- Outputs below the node's dust threshold are refused. No remainder is ever added to
+  the fee (v4.4): shielded change is kept as a note however small (notes have no dust
+  rule); transparent change below the threshold, or a remainder that does not pay for
+  a change output, makes the wallet spend another note or coin, or refuse the payment
+  when none is left.
 - Transactions are v5 with the consensus branch ID for the block they target,
-  `params::branch_id_for(network, tip + 1)`: 0x02524D5A (NU1) on Mainnet from height 1;
-  on the Testnet 0x01524D5A below `TESTNET_NU1_HEIGHT` and 0x02524D5A from it.
+  `params::branch_id_for(network, tip + 1)`: 0x03524D5A (NU2) on Mainnet from height 1;
+  on the Testnet 0x01524D5A below `TESTNET_NU1_HEIGHT`, 0x02524D5A from it and 0x03524D5A
+  from `TESTNET_NU2_HEIGHT`. Never v6 (v4.1).
 - UTXOs spent by an unconfirmed send are locked locally until it confirms or
   passes its expiry height (tip + 40).
 
@@ -661,3 +665,80 @@ Otherwise `WalletError::NotSynced(reason)`.
     on standard output; `shield` with only immature coinbase says from which block it can be
     shielded, and after a shield says what is still immature; `new` shows the unified address
     first; `z-address` and `viewing-key --sapling` are refused on Mainnet.
+- v4.4 (wallet 0.4.0, NU2 on the Testnet; on v4.3, replacing v4.1 of nu2/wallet, which was never on
+  this line):
+  **NU2: branch id 0x03524D5A, and the Testnet is Orchard only from NU2.** NU2 (RandomX v2,
+  docs/plans/nu2-randomx-v2.md) changes the proof of work and the consensus branch id, and from
+  it no Testnet transaction, coinbase included, may have a Sapling Spend or Output (zecnerod
+  `check::sapling_shielded_allowed`). Sapling notes not moved to Orchard before NU2 can never be
+  spent. The wallet file stays version 2.
+  - `params::ZECNERO_NU2_BRANCH_ID` (0x03524D5A, `BranchId::Nu6_3`), `params::TESTNET_NU2_HEIGHT`
+    (read from the vendored zcash_protocol: a placeholder until the NU2 freeze re-sets it in
+    zecnerod; the wallet has no copy of its own), `params::set_regtest_nu2_height(Option<u32>)`
+    and `params::regtest_nu2_height() -> Option<u32>` (Regtest's NU2, "NU6.3", read from
+    `getblockchaininfo` "upgrades" on every sync, or set by a caller that knows the node's
+    configuration). `Network::nu2_height()`. On the Testnet the node's NU1 and NU2 heights
+    must equal the wallet's. `params::branch_schedule` and `upgrade_name` list NU2, so the
+    recovery kit prints it. No expiry crosses NU2.
+  - Mainnet's activation heights are the vendored `MAIN_NETWORK` ones (`ZecneroParams` asks
+    the vendored crate), so Mainnet's branch id from block 1 (0x02524D5A or 0x03524D5A, set at
+    the gate) is decided in zecnerod alone; tests compare with the vendored schedule.
+    `check_linked_constants` refuses a build where Mainnet's first branch is not NU1's or NU2's.
+  - Transactions stay **v5** (`params::TX_VERSION`). zcash_primitives' `Builder` defaults to v6
+    for `Nu6_3`, which zecnerod refuses; every builder proposes v5, and
+    `shield::new_builder(network, target, config)` is the builder to start from for a caller
+    that builds its own transactions. Orchard stays on the fixed circuit across NU2.
+  - Orchard only as a height gate: `Network::orchard_only_height()` (Mainnet 1, the Testnet
+    `TESTNET_NU2_HEIGHT`, Regtest the node's NU2 height or `None`) and
+    `Network::sapling_allowed_at(height)` (below it). `Wallet::sapling_allowed()` follows the
+    next block, so every v4.3 rule (Sapling and Sapling-only unified recipients refused with
+    `OrchardOnly`, shields and change to Orchard, no Sapling notes selected, no Sapling address,
+    unified addresses with the Orchard receiver only, `--pool sapling` refused) applies on the
+    Testnet from NU2. The refusals name the height ("Orchard only from block H (NU2)").
+    `Wallet::orchard_only_ahead() -> Option<u32>`: the Orchard-only height while it is still
+    ahead. `set_orchard_only` (Regtest, session only) still gives Mainnet's rule at every height.
+  - Before NU2: change goes to Orchard whenever the network has an Orchard-only height (the
+    Testnet; Regtest with NU2), so no new Sapling note is made that NU2 would freeze. A
+    transaction that spends or creates a Sapling note expires below the Orchard-only height
+    (`params::sapling_expiry`); `shield::build` refuses one that would not, before building and
+    again on the built transaction.
+  - `Balance.sapling_frozen` (serde default 0): Sapling notes that can never be spent (from
+    NU2). They are not in `shielded_spendable` or `total`. **Payout code** (pool, faucet): what
+    can be paid is `shielded_spendable + orchard_spendable`; from NU2 `shielded_spendable` is 0.
+  - **`Wallet::preview_move_to_orchard(&mut self) -> Result<SendPreview>`**: every spendable
+    Sapling note (largest first, at most 150 per transaction) into the wallet's own Orchard
+    address, no change, no Sapling output of value (`kind` "move", `own_pool` "orchard",
+    `notes` = notes moved); confirm with `confirm_send`, or `sign_send` + `broadcast`. The
+    spent notes are locked once signed, so calling it again moves the next ones without
+    waiting for a block; stop at `InsufficientFunds { spendable: 0, .. }` (nothing left;
+    `spendable > 0`: what is left is worth less than the fee). `OrchardOnly` from NU2,
+    `Refused` before NU1. CLI `move-to-orchard [--yes]` repeats it until nothing is left.
+  - Payouts are unchanged: `preview_send_shielded(to, amount, memo)` and
+    `preview_send_many_shielded(&[Payment])` pay a unified address through its Orchard
+    receiver (memo included); from NU2 a Sapling address, or a unified address without an
+    Orchard receiver, is refused with `OrchardOnly`.
+  - No remainder is added to the fee: wallet sends pay exactly the ZIP-317 fee, and
+    `dust_added_to_fee` is always 0. Shielded change is kept as a note however small, below
+    the transparent dust limit (54 zats) too. A remainder that is more than the fee without
+    change but does not pay for the change output's action, and transparent change below the
+    dust limit, make the send spend another note or coin; with none left it is refused with
+    `Refused`, saying how much more or less to pay.
+  - Multisig: `multisig_expiry` caps below the next branch change after the target (NU1 or
+    NU2); new `Pst` field `regtest_nu2_height` (serde default, omitted when unset);
+    `multisig::check_orchard_only`: `create` and `review` refuse a Sapling output that could be
+    mined where the network is Orchard only (Mainnet; the Testnet from NU2). zecnero-multisig
+    pays Sapling and transparent addresses only, so it cannot make such a spend until it pays
+    Orchard. A zecnero-multisig that refuses to use the node reports the node's reason.
+  - Older wallets (0.3.2 and earlier) cannot sign on the Testnet from NU2 ("node reports
+    next-block branch id 03524d5a ...; update the wallet or the node").
+  - Text memos (`HistoryEntry.memos`, `SendPreview.memo`, `Deposit.memo`) and text from the
+    node (JSON-RPC error messages, HTTP error pages, the strings in its answers) come without
+    control characters (C0, DEL, C1); tabs and line breaks become spaces. New
+    `zecnero_wallet::display_text(&str) -> String` does the same for other text.
+  - A sync broadcasts a pending send again when the node has neither mined it nor holds it in
+    its mempool and it has not expired: zecnerod does not put the transactions of a block that
+    a reorg removed back into its mempool once the mempool has seen that block. The wallet file
+    keeps the signed transaction with each pending send (serde default) once the caller has
+    broadcast it (`broadcast`, `record_broadcast` with any outcome but a node refusal, or an
+    exchange withdrawal or shield): a transaction from `sign_send` that is never broadcast
+    still never leaves the wallet. A send signed by an older wallet is not broadcast again.
