@@ -164,8 +164,8 @@ enum Cmd {
     },
     /// Move every Sapling note into this wallet's Orchard address. On the Testnet Sapling
     /// notes can be spent only before NU2: from NU2 the network is Orchard only and a Sapling
-    /// balance not moved can never be spent. Up to 150 notes per transaction; repeats until
-    /// none is left. Mined (transparent) coins are moved with `shield`.
+    /// balance not moved can never be spent. Up to 150 notes per transaction, half as many after a
+    /// node refuses one as too large; repeats until none is left. Mined (transparent) coins are moved with `shield`.
     MoveToOrchard {
         #[arg(long)]
         yes: bool,
@@ -281,6 +281,42 @@ fn passphrase(confirm: bool) -> Result<Zeroizing<String>, WalletError> {
         return Err(WalletError::Internal("empty passphrase".into()));
     }
     Ok(p)
+}
+
+/// Signs and broadcasts `p`. When the node, or a proxy in front of it, refuses the transaction as
+/// too large (HTTP 413: it never reached the node), halves the wallet's input cap, previews again
+/// with `again`, asks again unless `yes`, and sends that, down to one input of each pool. Returns
+/// the txid, or None when a new preview is cancelled.
+fn send_splitting(
+    w: &mut Wallet,
+    mut p: SendPreview,
+    yes: bool,
+    again: impl Fn(&mut Wallet) -> Result<SendPreview, WalletError>,
+) -> Result<Option<String>, WalletError> {
+    loop {
+        let m = match w.confirm_send(&p) {
+            Ok(s) => return Ok(Some(s.txid)),
+            Err(WalletError::TooLarge(m)) => m,
+            Err(e) => return Err(e),
+        };
+        let Some(n) = w.halve_input_cap() else {
+            return Err(WalletError::TooLarge(m));
+        };
+        eprintln!("{m}\nTrying again with at most {n} inputs of each pool in one transaction.");
+        p = match again(w) {
+            Ok(p) => p,
+            Err(WalletError::InsufficientFunds { .. }) => {
+                return Err(WalletError::TooLarge(format!(
+                    "{m}; {n} inputs of each pool do not cover the amount: send less at a time, or use a node \
+                     that takes larger transactions"
+                )))
+            }
+            Err(e) => return Err(e),
+        };
+        if !yes && !confirm(&p)? {
+            return Ok(None);
+        }
+    }
 }
 
 fn confirm(p: &SendPreview) -> Result<bool, WalletError> {
@@ -782,20 +818,32 @@ fn run(cli: Cli) -> Result<(), WalletError> {
                 println!("Cancelled.");
                 return Ok(());
             }
-            let s = w.confirm_send(&p)?;
-            println!("Sent. txid {}", s.txid);
+            let again = |w: &mut Wallet| {
+                if from_shielded {
+                    w.preview_send_shielded(&address, z, memo.as_deref())
+                } else {
+                    w.preview_send_memo(&address, z, memo.as_deref())
+                }
+            };
+            match send_splitting(&mut w, p, yes, again)? {
+                Some(txid) => println!("Sent. txid {txid}"),
+                None => println!("Cancelled."),
+            }
         }
         Cmd::Sweep { address, from, yes } => {
-            let p = match from {
-                Some(f) => w.preview_sweep_from(&f, &address)?,
-                None => w.preview_sweep(&address)?,
+            let preview = |w: &mut Wallet| match &from {
+                Some(f) => w.preview_sweep_from(f, &address),
+                None => w.preview_sweep(&address),
             };
+            let p = preview(&mut w)?;
             if !yes && !confirm(&p)? {
                 println!("Cancelled.");
                 return Ok(());
             }
-            let s = w.confirm_send(&p)?;
-            println!("Sent. txid {}", s.txid);
+            match send_splitting(&mut w, p, yes, preview)? {
+                Some(txid) => println!("Sent. txid {txid}"),
+                None => println!("Cancelled."),
+            }
         }
         Cmd::ZAddress { new } => {
             let a = if new { w.new_sapling_address()? } else { w.sapling_address()? };
@@ -844,8 +892,17 @@ fn run(cli: Cli) -> Result<(), WalletError> {
                 println!("Cancelled.");
                 return Ok(());
             }
-            let s = w.confirm_send(&p)?;
-            println!("Shielding sent. txid {}", s.txid);
+            let again = |w: &mut Wallet| match &from {
+                Some(f) => w.preview_shield_from_to(f, pool),
+                None => w.preview_shield_to(pool),
+            };
+            match send_splitting(&mut w, p, yes, again)? {
+                Some(txid) => println!("Shielding sent. txid {txid}"),
+                None => {
+                    println!("Cancelled.");
+                    return Ok(());
+                }
+            }
             if let Some((z, h)) = w.immature_coinbase() {
                 println!(
                     "Still immature: {} ZMR of mined coins; shield again from block {h}.",
@@ -883,7 +940,18 @@ fn run(cli: Cli) -> Result<(), WalletError> {
                     println!("Cancelled.");
                     return Ok(());
                 }
-                let s = w.confirm_send(&p)?;
+                let s = match w.confirm_send(&p) {
+                    Ok(s) => s,
+                    // Never reached the node: the next preview moves fewer notes at once.
+                    Err(WalletError::TooLarge(m)) => match w.halve_input_cap() {
+                        Some(n) => {
+                            eprintln!("{m}\nTrying again with at most {n} notes in one transaction.");
+                            continue;
+                        }
+                        None => return Err(WalletError::TooLarge(m)),
+                    },
+                    Err(e) => return Err(e),
+                };
                 moved += 1;
                 println!("Move sent. txid {}", s.txid);
             }

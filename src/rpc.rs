@@ -284,11 +284,28 @@ impl Rpc {
                     let after = r.header("retry-after").and_then(|s| s.trim().parse::<u64>().ok());
                     (after, WalletError::NodeBusy(format!("{} is rate-limiting requests (HTTP 429)", self.cfg.describe())))
                 }
-                ureq::Error::Status(code @ (502..=504), r) => {
-                    // A gateway may have forwarded the request before failing: only
-                    // idempotent calls are retried.
+                ureq::Error::Status(413, r) => {
+                    // Refused before it reached the node: nginx's body limit or a gateway's.
                     let text = r.into_string().unwrap_or_default();
-                    (None, WalletError::NodeUnreachable(format!("{}: HTTP {code} {}", self.cfg.describe(), clip(&text))))
+                    return Err(WalletError::TooLarge(format!("{}: HTTP 413: {}", self.cfg.describe(), clip(&text))));
+                }
+                ureq::Error::Status(code @ (502..=504), r) => {
+                    let after = r.header("retry-after").and_then(|s| s.trim().parse::<u64>().ok());
+                    let text = r.into_string().unwrap_or_default();
+                    // zecnero-gateway answers 503 "busy..." before it forwards anything (its caps
+                    // on requests in flight, or a full queue for the node), so any call may be
+                    // retried. Otherwise a gateway may have forwarded the request before failing:
+                    // only idempotent calls are retried.
+                    let busy = code == 503
+                        && serde_json::from_str::<Value>(&text)
+                            .ok()
+                            .and_then(|v| v["error"]["message"].as_str().map(|m| m.starts_with("busy")))
+                            .unwrap_or(false);
+                    if busy {
+                        (after, WalletError::NodeBusy(format!("{}: HTTP 503 {}", self.cfg.describe(), clip(&text))))
+                    } else {
+                        (None, WalletError::NodeUnreachable(format!("{}: HTTP {code} {}", self.cfg.describe(), clip(&text))))
+                    }
                 }
                 ureq::Error::Status(code, r) => {
                     // JSON-RPC errors may come back with a non-200 status.
@@ -597,6 +614,41 @@ mod tests {
             }
         });
         url
+    }
+
+    /// HTTP 413, from nginx (an HTML page) or zecnero-gateway (JSON), is `TooLarge`: the
+    /// transaction never reached the node. The gateway's "busy" 503, answered before it forwards
+    /// anything, is retried even for sendrawtransaction.
+    #[test]
+    fn too_large_and_busy_answers() {
+        let busy = "busy: too many requests in flight, try again shortly";
+        let url = fake_node(vec![
+            (
+                413,
+                "<html><head><title>413 Request Entity Too Large</title></head></html>".to_string(),
+            ),
+            (
+                413,
+                json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "request body over 65536 bytes"}})
+                    .to_string(),
+            ),
+            (
+                503,
+                json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32003, "message": busy}}).to_string(),
+            ),
+            (200, json!({"jsonrpc": "2.0", "id": 4, "result": "ab".repeat(32)}).to_string()),
+        ]);
+        let mut rpc = Rpc::new(RpcConfig::custom(&url).unwrap()).unwrap();
+        rpc.set_retries(false);
+        for _ in 0..2 {
+            let e = rpc
+                .call_once("sendrawtransaction", json!(["00"]))
+                .unwrap_err();
+            assert!(matches!(e, WalletError::TooLarge(_)), "{e:?}");
+        }
+        rpc.set_retries(true);
+        let v = rpc.call_once("sendrawtransaction", json!(["00"])).unwrap();
+        assert_eq!(v, json!("ab".repeat(32)));
     }
 
     /// Text a node chooses (a JSON-RPC error message, an HTTP error page, the chain name) reaches

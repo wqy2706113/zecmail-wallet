@@ -224,6 +224,7 @@ pub enum WalletError {
     InsufficientFunds { needed: Zatoshis, spendable: Zatoshis },
     FeeCapExceeded { fee: Zatoshis, cap: Zatoshis },
     TooManyInputs { max: usize },     // sweep in several transactions
+    TooLarge(String),                 // HTTP 413: never reached the node; fewer inputs (v4.5)
     PreviewStale(String),
     NodeUnreachable(String),
     CookieUnreadable(String),
@@ -742,3 +743,21 @@ Otherwise `WalletError::NotSynced(reason)`.
     broadcast it (`broadcast`, `record_broadcast` with any outcome but a node refusal, or an
     exchange withdrawal or shield): a transaction from `sign_send` that is never broadcast
     still never leaves the wallet. A send signed by an older wallet is not broadcast again.
+- v4.5 (2026-11-07, branch change/split-sends-by-size): **transactions too large for a node.**
+  - `WalletError::TooLarge(String)` (`kind` "TooLarge"): the node, or a proxy in front of it,
+    refused the request as too large (HTTP 413, an HTML page from nginx or JSON from
+    zecnero-gateway). The transaction never reached the node, so `record_broadcast` drops the
+    pending send and its inputs are free at once (before, nginx's 413 was `NodeUnreachable` and
+    kept the inputs locked until the expiry height).
+  - `Wallet::input_cap()` and `Wallet::halve_input_cap() -> Option<usize>`: session-only, the
+    inputs of each pool one transaction spends (150 until halved; None once it is 1). Every plan
+    (sends, sweeps, shields, moves) takes at most that many; a move also stays within zecnerod's
+    largest transaction by `shield::estimated_size` (`shield::MAX_TX_BYTES`, 2,000,000 bytes).
+    Callers that get `TooLarge` halve the cap and preview again; the CLI's `send`, `sweep`,
+    `shield` and `move-to-orchard` do it, down to one input.
+  - `shield::estimated_size(network, target, &Shape) -> Result<u64>`: an upper bound on a v5
+    transaction's size, padded as the fee is (an Orchard action is 3,156 bytes with its share of
+    the proof).
+  - An HTTP 503 whose JSON error message starts with "busy" is `NodeBusy` and is retried, also
+    for `sendrawtransaction`: zecnero-gateway answers it before it forwards anything (its caps on
+    requests in flight, or a full queue for the node).
