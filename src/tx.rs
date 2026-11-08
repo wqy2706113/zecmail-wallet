@@ -72,6 +72,10 @@ pub struct Plan {
 /// Largest-first selection. `coins` must be spendable. Change (if any) goes to a wallet
 /// address chosen by the caller.
 pub fn select(coins: &[Coin], amount: u64) -> Result<Plan> {
+    // Above the supply no transaction can carry it, and adding the fee could overflow.
+    if amount > zcash_protocol::value::MAX_MONEY {
+        return Err(WalletError::InvalidAmount(format!("{amount} zats is more than the money supply")));
+    }
     if amount < DUST {
         return Err(WalletError::AmountBelowDust { amount, dust: DUST });
     }
