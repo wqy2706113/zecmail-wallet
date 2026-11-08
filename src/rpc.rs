@@ -533,7 +533,7 @@ pub struct NodeUtxo {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[test]
     fn own_node_is_loopback_only() {
@@ -590,7 +590,7 @@ mod tests {
 
     /// A node on 127.0.0.1 that answers one request per connection with the next of `answers`
     /// (HTTP status, body).
-    fn fake_node(answers: Vec<(u16, String)>) -> String {
+    pub(crate) fn fake_node(answers: Vec<(u16, String)>) -> String {
         use std::io::{BufRead, BufReader, Read, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
