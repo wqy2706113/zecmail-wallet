@@ -199,7 +199,8 @@ totals, `received` (at least `minconf`) and `pending`.
   second transaction; it returns the record and broadcasts exactly the same transaction again
   while it is unmined. The same id with different payments is refused.
 - **Status**: `tx_status {"txid": ...}`: `pending`, `mined` (with `confirmations`, `final`
-  from 21), `rejected` (the node refused the first broadcast; nothing left the wallet), or
+  from 21), `rejected` (the node refused the first broadcast, or it was too large for the node
+  or a proxy in front of it, HTTP 413; nothing left the wallet), or
   `expired` (unmined and its expiry height is final: it can never be mined). Only after
   `rejected` or `expired` is it safe to pay the same withdrawal again, under a new id.
 - **Batching**: up to 50 payments per transaction, distinct addresses. Notes of the

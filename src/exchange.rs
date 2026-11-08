@@ -1110,7 +1110,9 @@ impl Wallet {
         let result = signed.send(&self.data.rpc);
         self.record_broadcast(&signed, &result)?;
         match result {
-            Err(e @ WalletError::Rpc { .. }) => {
+            // Refused by the node, or before it (HTTP 413): `record_broadcast` has freed the
+            // inputs, so it must not stay pending.
+            Err(e @ (WalletError::Rpc { .. } | WalletError::TooLarge(_))) => {
                 let mut r = record;
                 r.rejected = Some(e.to_string());
                 self.data.exchange.sends.insert(rid.to_string(), r);
