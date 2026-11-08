@@ -1936,7 +1936,7 @@ impl Wallet {
         match recipient {
             crate::shield::Recipient::Transparent(a) => {
                 let dest = keys::parse_destination(self.data.network, &a)?;
-                let plan = tx::select(&coins, amount)?;
+                let plan = tx::select_at_most(&coins, amount, self.input_cap)?;
                 self.make_preview(to, dest, plan, false)
             }
             r => {
@@ -1964,7 +1964,7 @@ impl Wallet {
         self.sync_if_auto()?;
         self.check_send_gate()?;
         let coins: Vec<Coin> = self.spendable_coins().into_iter().filter(|c| c.address == from.trim()).collect();
-        let plan = tx::select_sweep(&coins)?;
+        let plan = tx::select_sweep_at_most(&coins, self.input_cap)?;
         self.make_preview(to, dest, plan, true)
     }
 
@@ -1992,7 +1992,7 @@ impl Wallet {
         self.sync_if_auto()?;
         self.check_send_gate()?;
         let coins = self.spendable_coins();
-        let plan = tx::select_sweep(&coins)?;
+        let plan = tx::select_sweep_at_most(&coins, self.input_cap)?;
         self.make_preview(to, dest, plan, true)
     }
 

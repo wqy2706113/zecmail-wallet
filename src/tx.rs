@@ -72,6 +72,13 @@ pub struct Plan {
 /// Largest-first selection. `coins` must be spendable. Change (if any) goes to a wallet
 /// address chosen by the caller.
 pub fn select(coins: &[Coin], amount: u64) -> Result<Plan> {
+    select_at_most(coins, amount, MAX_INPUTS)
+}
+
+/// As [`select`], spending at most `max_inputs` coins (1 to `MAX_INPUTS`): the wallet's input
+/// cap once a node refused a transaction as too large (API v4.5).
+pub fn select_at_most(coins: &[Coin], amount: u64, max_inputs: usize) -> Result<Plan> {
+    let max = max_inputs.clamp(1, MAX_INPUTS);
     // Above the supply no transaction can carry it, and adding the fee could overflow.
     if amount > zcash_protocol::value::MAX_MONEY {
         return Err(WalletError::InvalidAmount(format!("{amount} zats is more than the money supply")));
@@ -81,10 +88,10 @@ pub fn select(coins: &[Coin], amount: u64) -> Result<Plan> {
     }
     let mut sorted = coins.to_vec();
     sorted.sort_by(|a, b| b.value.cmp(&a.value).then(a.outpoint_key().cmp(&b.outpoint_key())));
-    let spendable: u64 = sorted.iter().take(MAX_INPUTS).map(|c| c.value).sum();
+    let spendable: u64 = sorted.iter().take(max).map(|c| c.value).sum();
     let mut total = 0u64;
     let mut picked = Vec::new();
-    for c in sorted.into_iter().take(MAX_INPUTS) {
+    for c in sorted.into_iter().take(max) {
         total = total.checked_add(c.value).ok_or_else(|| WalletError::Internal("overflow".into()))?;
         picked.push(c);
         let n = picked.len();
@@ -100,24 +107,29 @@ pub fn select(coins: &[Coin], amount: u64) -> Result<Plan> {
         // Change below dust would be refused by the node, and the fee is never more than
         // ZIP-317: take another coin.
     }
-    let n = coins.len().clamp(1, MAX_INPUTS);
+    let n = coins.len().clamp(1, max);
     if spendable > amount + zip317_fee(n, 1) {
         return Err(change_below_dust(
             spendable - amount - zip317_fee(n, 1),
             amount + zip317_fee(n, 2) + DUST - spendable,
         ));
     }
-    if coins.len() > MAX_INPUTS {
-        return Err(WalletError::TooManyInputs { max: MAX_INPUTS });
+    if coins.len() > max {
+        return Err(WalletError::TooManyInputs { max });
     }
     Err(WalletError::InsufficientFunds { needed: amount + zip317_fee(n, 2), spendable })
 }
 
 /// Everything (up to MAX_INPUTS coins, largest first) to one output.
 pub fn select_sweep(coins: &[Coin]) -> Result<Plan> {
+    select_sweep_at_most(coins, MAX_INPUTS)
+}
+
+/// As [`select_sweep`], with at most `max_inputs` coins (1 to `MAX_INPUTS`).
+pub fn select_sweep_at_most(coins: &[Coin], max_inputs: usize) -> Result<Plan> {
     let mut sorted = coins.to_vec();
     sorted.sort_by(|a, b| b.value.cmp(&a.value).then(a.outpoint_key().cmp(&b.outpoint_key())));
-    sorted.truncate(MAX_INPUTS);
+    sorted.truncate(max_inputs.clamp(1, MAX_INPUTS));
     let total: u64 = sorted.iter().map(|c| c.value).sum();
     let fee = zip317_fee(sorted.len(), 1);
     if sorted.is_empty() || total < fee + DUST {
