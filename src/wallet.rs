@@ -1735,16 +1735,26 @@ impl Wallet {
                 b.coinbase_shield_only += v;
             }
         }
-        b.pending_incoming = self.data.pending.iter().map(|p| p.change).sum();
+        // A send stays pending until both the transparent state and the scan include its block
+        // (`finish_sync`); in the one that does, its change is already a coin or a note.
+        let in_block = |txs: Option<&BTreeMap<String, TxInfo>>, at: u32, txid: &str| {
+            txs.and_then(|t| t.get(txid)).and_then(|t| t.height).is_some_and(|h| h <= at)
+        };
+        let t = &self.data.transparent;
+        let z = self.data.sapling.as_ref();
+        let scanned = z.and_then(|s| s.scanned_height()).unwrap_or(0);
+        let t_pending = |p: &&PendingTx| !in_block(Some(&t.txs), t.height, &p.txid);
+        let z_pending = |p: &&PendingTx| !in_block(z.map(|s| &s.txs), scanned, &p.txid);
+        b.pending_incoming = self.data.pending.iter().filter(t_pending).map(|p| p.change).sum();
         let sapling: Zatoshis = self.spendable_notes().iter().map(|n| n.value).sum();
         if self.sapling_allowed() {
             b.shielded_spendable = sapling;
         } else {
             b.sapling_frozen = sapling;
         }
-        b.shielded_pending = self.data.pending.iter().map(|p| p.shielded_change).sum();
+        b.shielded_pending = self.data.pending.iter().filter(z_pending).map(|p| p.shielded_change).sum();
         b.orchard_spendable = self.spendable_orchard_notes().iter().map(|n| n.value).sum();
-        b.orchard_pending = self.data.pending.iter().map(|p| p.orchard_change).sum();
+        b.orchard_pending = self.data.pending.iter().filter(z_pending).map(|p| p.orchard_change).sum();
         b.total = b.spendable
             + b.immature
             + b.coinbase_shield_only
