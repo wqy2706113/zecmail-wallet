@@ -743,3 +743,165 @@ fn change_below_dust_never_goes_to_the_fee() {
         "{e}"
     );
 }
+
+/// `fetch_utxos` takes nothing on the node's word that the transaction itself contradicts:
+/// each coin's value and script are checked against the transaction the node returns for its
+/// txid, which must hash to that txid; coins of other addresses are left out; confirmations
+/// come from the tip and the coinbase flag from the transaction.
+#[test]
+fn utxos_are_checked_against_their_transactions() {
+    use crate::rpc::tests::fake_node;
+    use serde_json::{json, Value};
+    let _g = crate::params::REGTEST_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    crate::params::set_regtest_nu1_height(None);
+    let ms = ms_123();
+    let addr = ms.address(NET);
+    // A P2PKH coin paying 0.5 ZMR to the multisig, with change.
+    let key = crate::keys::parse_wif(NET, "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA")
+        .unwrap();
+    let from = crate::keys::address_of(NET, &key);
+    let c = crate::tx::Coin {
+        txid: "11".repeat(32),
+        vout: 1,
+        value: 100_000_000,
+        address: from.clone(),
+        height: 5,
+    };
+    let plan = crate::tx::select(&[c], 50_000_000).unwrap();
+    let to = parse_destination(NET, &addr).unwrap();
+    let paid = crate::tx::build_and_sign(NET, 200, 240, &plan, &to, Some([9; 20]), &|a| {
+        (a == from).then_some(key)
+    })
+    .unwrap();
+    let p2sh = hex::encode(ms.script_pubkey());
+    let other = encode_p2pkh(NET, &[1; 20]);
+    let utxo = |txid: &str, vout: u32, value: u64, script: &str, address: &str| json!({"address": address, "txid": txid, "outputIndex": vout, "script": script, "satoshis": value, "height": 150});
+    let listed = |u: Vec<Value>| {
+        (
+            200,
+            json!({"jsonrpc": "2.0", "id": 1, "result": u}).to_string(),
+        )
+    };
+    let raw = |hex_tx: String| {
+        (
+            200,
+            json!({"jsonrpc": "2.0", "id": 2, "result": {"hex": hex_tx}}).to_string(),
+        )
+    };
+    let fetch = |answers: Vec<(u16, String)>| {
+        let rpc = Rpc::new(crate::rpc::RpcConfig::custom(&fake_node(answers)).unwrap()).unwrap();
+        fetch_utxos(&rpc, NET, &addr, 249, true)
+    };
+    let tx_hex = hex::encode(&paid.raw);
+
+    let got = fetch(vec![
+        listed(vec![
+            utxo(&paid.txid, 0, 50_000_000, &p2sh, &addr),
+            utxo(&"22".repeat(32), 0, 7, &p2sh, &other),
+        ]),
+        raw(tx_hex.clone()),
+    ])
+    .unwrap();
+    assert_eq!(
+        got,
+        [Utxo {
+            txid: paid.txid.clone(),
+            vout: 0,
+            value: 50_000_000,
+            height: 150,
+            confirmations: 100,
+            coinbase: false
+        }]
+    );
+    assert!(got[0].mature());
+
+    let p2pkh = hex::encode(crate::tx::p2pkh_script(&[1; 20]));
+    for (what, answers) in [
+        (
+            "value",
+            vec![
+                listed(vec![utxo(&paid.txid, 0, 50_000_001, &p2sh, &addr)]),
+                raw(tx_hex.clone()),
+            ],
+        ),
+        (
+            "script",
+            vec![
+                listed(vec![utxo(&paid.txid, 0, 50_000_000, &p2pkh, &addr)]),
+                raw(tx_hex.clone()),
+            ],
+        ),
+        (
+            "output",
+            vec![
+                listed(vec![utxo(&paid.txid, 1, 49_990_000, &p2sh, &addr)]),
+                raw(tx_hex.clone()),
+            ],
+        ),
+        (
+            "missing output",
+            vec![
+                listed(vec![utxo(&paid.txid, 5, 50_000_000, &p2sh, &addr)]),
+                raw(tx_hex.clone()),
+            ],
+        ),
+        (
+            "txid",
+            vec![
+                listed(vec![utxo(&"33".repeat(32), 0, 50_000_000, &p2sh, &addr)]),
+                raw(tx_hex.clone()),
+            ],
+        ),
+        (
+            "transaction",
+            vec![
+                listed(vec![utxo(&paid.txid, 0, 50_000_000, &p2sh, &addr)]),
+                raw("00".into()),
+            ],
+        ),
+    ] {
+        assert!(
+            matches!(fetch(answers), Err(WalletError::Internal(_))),
+            "{what}"
+        );
+    }
+}
+
+/// A spend above the money supply (21 million ZMR) is refused before it is added to the fee
+/// and the dust limit, which overflows (a panic in a debug build, a wrapped sum in a release
+/// one). The CLI's `parse_amount` keeps to the supply; `plan` is library API.
+#[test]
+fn spends_above_the_supply_are_refused() {
+    use zcash_protocol::value::MAX_MONEY;
+    let _g = crate::params::REGTEST_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let ms = ms_123();
+    let from = Dest::parse(NET, &ms.address(NET)).unwrap();
+    let utxos = vec![coin(1, 18_750_000, 150, false)];
+    for amount in [MAX_MONEY + 1, u64::MAX] {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            plan(
+                NET,
+                1001,
+                &ms,
+                &utxos,
+                t_dest(NET, 1),
+                Amount::Exact(amount),
+                from.clone(),
+            )
+        }));
+        assert!(
+            matches!(r, Ok(Err(WalletError::InvalidAmount(_)))),
+            "{amount}: {:?}",
+            r.map(|p| p.map(|p| p.amount))
+        );
+    }
+    assert!(matches!(
+        parse_amount("21000000.00000001"),
+        Err(WalletError::InvalidAmount(_))
+    ));
+    assert_eq!(parse_amount("21000000").unwrap(), MAX_MONEY);
+}
