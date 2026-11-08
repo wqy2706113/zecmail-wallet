@@ -2439,7 +2439,12 @@ impl Wallet {
                 return Err(WalletError::AmountBelowDust { amount: p.amount, dust: tx::DUST });
             }
         }
-        let amount: u64 = payments.iter().map(|p| p.amount).sum();
+        // Above the supply no transaction can carry it, and adding the fee could overflow.
+        let amount = payments
+            .iter()
+            .try_fold(0u64, |s, p| s.checked_add(p.amount))
+            .filter(|a| *a <= zcash_protocol::value::MAX_MONEY)
+            .ok_or_else(|| WalletError::InvalidAmount("the payments add up to more than the money supply".into()))?;
         let target = self.chain_tip() + 1;
         let t_out = payments.iter().filter(|p| matches!(p.recipient, Recipient::Transparent(_))).count();
         if t_out > 0 && self.shielded_only() {
