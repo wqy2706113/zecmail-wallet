@@ -275,13 +275,14 @@ mod tests {
 
         write_encrypted(&p, Network::Regtest, "pw", b"x").unwrap();
         let good: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
-        let read_with = |f: fn(&mut Value)| {
+        type Edit = fn(&mut Value);
+        let read_with = |f: Edit| {
             let mut v = good.clone();
             f(&mut v);
             fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
             read_encrypted(&p, "pw")
         };
-        let corrupt: [(&str, fn(&mut Value)); 7] = [
+        let corrupt: [(&str, Edit); 7] = [
             ("format", |v| v["format"] = "zcash-wallet".into()),
             ("kdf", |v| v["kdf"]["alg"] = "scrypt".into()),
             ("memory cost", |v| v["kdf"]["m_cost_kib"] = 1024.into()),
@@ -296,7 +297,7 @@ mod tests {
                 "{what}"
             );
         }
-        let tampered: [(&str, fn(&mut Value)); 3] = [
+        let tampered: [(&str, Edit); 3] = [
             ("memory cost", |v| {
                 v["kdf"]["m_cost_kib"] = (16 * 1024).into()
             }),

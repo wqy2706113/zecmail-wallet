@@ -881,7 +881,7 @@ fn spends_above_the_supply_are_refused() {
     let ms = ms_123();
     let from = Dest::parse(NET, &ms.address(NET)).unwrap();
     let utxos = vec![coin(1, 18_750_000, 150, false)];
-    for amount in [MAX_MONEY + 1, u64::MAX] {
+    for amount in [u64::MAX, MAX_MONEY + 1] {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             plan(
                 NET,

@@ -425,12 +425,13 @@ mod tests {
         let ok = select(&[coin(100_000, 0), coin(50_000, 1)], 120_000).unwrap();
         assert_eq!((ok.inputs.len(), ok.fee, ok.change), (2, 10_000, 20_000));
         check_plan(&ok).unwrap();
-        let check = |f: fn(&mut Plan)| {
+        type Edit = fn(&mut Plan);
+        let check = |f: Edit| {
             let mut p = ok.clone();
             f(&mut p);
             check_plan(&p)
         };
-        let internal: [(&str, fn(&mut Plan)); 5] = [
+        let internal: [(&str, Edit); 5] = [
             ("no inputs", |p| p.inputs.clear()),
             ("an input twice", |p| {
                 p.inputs[1] = p.inputs[0].clone();
@@ -456,7 +457,7 @@ mod tests {
             check_plan(&too_many),
             Err(WalletError::Internal(_))
         ));
-        let dust: [(&str, fn(&mut Plan)); 2] = [
+        let dust: [(&str, Edit); 2] = [
             ("change below dust", |p| {
                 p.amount += p.change - (DUST - 1);
                 p.change = DUST - 1;
@@ -481,7 +482,7 @@ mod tests {
     fn payments_above_the_supply_are_refused() {
         use zcash_protocol::value::MAX_MONEY;
         let coins = [coin(100_000, 0)];
-        for amount in [MAX_MONEY + 1, u64::MAX - 10_000, u64::MAX] {
+        for amount in [u64::MAX, u64::MAX - 10_000, MAX_MONEY + 1] {
             let r = std::panic::catch_unwind(|| select(&coins, amount));
             assert!(
                 matches!(r, Ok(Err(WalletError::InvalidAmount(_)))),

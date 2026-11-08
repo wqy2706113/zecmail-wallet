@@ -4338,14 +4338,12 @@ pub(crate) mod tests {
         crate::params::set_regtest_nu2_height(None);
     }
 
+    /// The method and parameters of each request a `recording_node` answered.
+    type Requests = std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+
     /// A node on 127.0.0.1 that answers one request per connection with the next of `results`
     /// (JSON-RPC results), and records the method and parameters of each request.
-    fn recording_node(
-        results: Vec<serde_json::Value>,
-    ) -> (
-        String,
-        std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
-    ) {
+    fn recording_node(results: Vec<serde_json::Value>) -> (String, Requests) {
         use std::io::{BufRead, BufReader, Read, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
@@ -4849,9 +4847,9 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>()
         };
         for amounts in [
-            vec![MAX_MONEY + 1],
-            vec![u64::MAX],
             vec![u64::MAX / 2 + 1, u64::MAX / 2 + 1],
+            vec![u64::MAX],
+            vec![MAX_MONEY + 1],
         ] {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 w.select_shielded_payments(&[], &[], &notes, pay(&amounts))
