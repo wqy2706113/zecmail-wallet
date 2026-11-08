@@ -1390,12 +1390,14 @@ impl Wallet {
         // Settle pending sends: drop those mined, or expired and not in the mempool.
         let scanned = self.data.sapling.as_ref().and_then(|s| s.scanned_height()).unwrap_or(0);
         let t_height = self.data.transparent.height;
-        // Mined only once both the scan and the transparent state include its block, so
-        // its effect is in the balance before the pending entry goes. (A caching node can
-        // answer address queries from a newer block than its tip.)
+        // Mined only once its block is final in both the scan and the transparent state: its
+        // effect is in the balance before the pending entry goes, and until then a reorg can
+        // remove the block, after which zecnerod does not take the transaction back into its
+        // mempool and the next round broadcasts it again. (A caching node can answer address
+        // queries from a newer block than its tip.)
         let settled_at = scanned.min(t_height);
         let mined = |txid: &str, d: &WalletData| {
-            let at = |t: &TxInfo| t.height.is_some_and(|h| h <= settled_at);
+            let at = |t: &TxInfo| t.height.is_some_and(|h| h + crate::sapling::REORG_DEPTH <= settled_at);
             d.transparent.txs.get(txid).is_some_and(at) || d.sapling.as_ref().is_some_and(|s| s.txs.get(txid).is_some_and(at))
         };
         let before = self.data.pending.len();
