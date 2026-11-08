@@ -1551,4 +1551,39 @@ mod tests {
         );
         assert!(!w.validate_address("garbage").valid);
     }
+
+    /// A withdrawal or a shield that the node, or a proxy in front of it, refused as too large
+    /// (HTTP 413) never reached the node, and `record_broadcast` frees its inputs at once (API
+    /// v4.5): the call says `TooLarge` and its record is rejected. Fails if the call succeeds
+    /// and `tx_status` says pending while its inputs are free for the next withdrawal.
+    #[test]
+    fn a_withdrawal_too_large_for_the_node_is_not_pending() {
+        use crate::wallet::tests::{regtest_wallet, with_coins};
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = regtest_wallet(dir.path());
+        with_coins(&mut w, 200, &[100_000_000]);
+        let p = w
+            .preview_send("nmFjRjhupgdgVhG9GW8USBQyWhoJ84tLMND", 10_000_000)
+            .unwrap();
+        let signed = w.sign_send(&p).unwrap();
+        let txid = signed.txid.clone();
+        assert_eq!(w.tx_status(&txid).status, "pending");
+        assert_eq!(w.local_balance().spendable, 0);
+        let page = "<html><head><title>413 Request Entity Too Large</title></head></html>";
+        w.data.rpc =
+            crate::rpc::RpcConfig::custom(&crate::rpc::tests::fake_node(vec![(413, page.into())]))
+                .unwrap();
+        let r = w.record_then_broadcast("w1", vec![], false, p.fee, signed);
+        assert!(matches!(r, Err(WalletError::TooLarge(_))), "{r:?}");
+        assert_eq!(w.local_balance().spendable, 100_000_000);
+        let s = w.tx_status(&txid);
+        assert_eq!(
+            (s.status.as_str(), s.request_id.as_deref()),
+            ("rejected", Some("w1"))
+        );
+        assert!(s.error.is_some_and(|e| e.contains("413")));
+    }
 }
