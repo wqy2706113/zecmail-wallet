@@ -756,7 +756,9 @@ Otherwise `WalletError::NotSynced(reason)`.
     Callers that get `TooLarge` halve the cap and preview again; the CLI's `send`, `sweep`,
     `shield` and `move-to-orchard` do it, down to one input.
   - `exchange_send` and `exchange_shield` return `TooLarge` too, and the record is rejected
-    (`tx_status` "rejected", `error` the 413 message), as for a node's refusal.
+    (`tx_status` "rejected", `error` the 413 message), as for a node's refusal. They halve the
+    input cap themselves, as a `serve` caller cannot: the next withdrawal or shield of the
+    session spends fewer inputs.
   - `shield::estimated_size(network, target, &Shape) -> Result<u64>`: an upper bound on a v5
     transaction's size, padded as the fee is (an Orchard action is 3,156 bytes with its share of
     the proof).
