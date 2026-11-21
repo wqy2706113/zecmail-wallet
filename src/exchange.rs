@@ -1110,7 +1110,14 @@ impl Wallet {
         let result = signed.send(&self.data.rpc);
         self.record_broadcast(&signed, &result)?;
         match result {
-            Err(e @ WalletError::Rpc { .. }) => {
+            // Refused by the node, or before it (HTTP 413): `record_broadcast` has freed the
+            // inputs, so it must not stay pending.
+            Err(e @ (WalletError::Rpc { .. } | WalletError::TooLarge(_))) => {
+                // A JSON-RPC caller cannot halve the input cap as the CLI does: the next
+                // request spends fewer inputs (session-only).
+                if matches!(e, WalletError::TooLarge(_)) {
+                    self.halve_input_cap();
+                }
                 let mut r = record;
                 r.rejected = Some(e.to_string());
                 self.data.exchange.sends.insert(rid.to_string(), r);
@@ -1550,5 +1557,80 @@ mod tests {
             ("unified", true, Some(b.index))
         );
         assert!(!w.validate_address("garbage").valid);
+    }
+
+    /// A withdrawal or a shield that the node, or a proxy in front of it, refused as too large
+    /// (HTTP 413) never reached the node, and `record_broadcast` frees its inputs at once (API
+    /// v4.5): the call says `TooLarge` and its record is rejected. Fails if the call succeeds
+    /// and `tx_status` says pending while its inputs are free for the next withdrawal.
+    #[test]
+    fn a_withdrawal_too_large_for_the_node_is_not_pending() {
+        use crate::wallet::tests::{regtest_wallet, with_coins};
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = regtest_wallet(dir.path());
+        with_coins(&mut w, 200, &[100_000_000]);
+        let p = w
+            .preview_send("nmFjRjhupgdgVhG9GW8USBQyWhoJ84tLMND", 10_000_000)
+            .unwrap();
+        let signed = w.sign_send(&p).unwrap();
+        let txid = signed.txid.clone();
+        assert_eq!(w.tx_status(&txid).status, "pending");
+        assert_eq!(w.local_balance().spendable, 0);
+        let page = "<html><head><title>413 Request Entity Too Large</title></head></html>";
+        w.data.rpc =
+            crate::rpc::RpcConfig::custom(&crate::rpc::tests::fake_node(vec![(413, page.into())]))
+                .unwrap();
+        let r = w.record_then_broadcast("w1", vec![], false, p.fee, signed);
+        assert!(matches!(r, Err(WalletError::TooLarge(_))), "{r:?}");
+        assert_eq!(w.local_balance().spendable, 100_000_000);
+        let s = w.tx_status(&txid);
+        assert_eq!(
+            (s.status.as_str(), s.request_id.as_deref()),
+            ("rejected", Some("w1"))
+        );
+        assert!(s.error.is_some_and(|e| e.contains("413")));
+    }
+
+    /// A withdrawal or a shield refused as too large (HTTP 413) halves the session's input
+    /// cap, as the CLI does on `TooLarge` (API v4.5): a `serve` caller cannot, so the next
+    /// request spends fewer inputs. A node's refusal leaves the cap. Fails if the next
+    /// request takes as many inputs as the one the node, or its proxy, refused as too large.
+    #[test]
+    fn a_withdrawal_too_large_for_the_node_halves_the_input_cap() {
+        use crate::wallet::tests::{regtest_wallet, with_coins};
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = regtest_wallet(dir.path());
+        with_coins(&mut w, 200, &[300_000_000, 200_000_000, 100_000_000]);
+        while w.input_cap() > 2 {
+            w.halve_input_cap().unwrap();
+        }
+        let refused =
+            json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -26, "message": "bad-txns"}});
+        let page = "<html><head><title>413 Request Entity Too Large</title></head></html>";
+        w.data.rpc = crate::rpc::RpcConfig::custom(&crate::rpc::tests::fake_node(vec![
+            (200, refused.to_string()),
+            (413, page.into()),
+        ]))
+        .unwrap();
+        let to = "nmFjRjhupgdgVhG9GW8USBQyWhoJ84tLMND";
+        let p = w.preview_sweep(to).unwrap();
+        assert_eq!(p.inputs, 2);
+        let signed = w.sign_send(&p).unwrap();
+        let r = w.record_then_broadcast("w1", vec![], false, p.fee, signed);
+        assert!(matches!(r, Err(WalletError::Rpc { .. })), "{r:?}");
+        assert_eq!(w.input_cap(), 2);
+        let p = w.preview_sweep(to).unwrap();
+        let signed = w.sign_send(&p).unwrap();
+        let r = w.record_then_broadcast("w2", vec![], false, p.fee, signed);
+        assert!(matches!(r, Err(WalletError::TooLarge(_))), "{r:?}");
+        assert_eq!(w.input_cap(), 1);
+        let p = w.preview_shield().unwrap();
+        assert_eq!((p.inputs, p.total_in), (1, 300_000_000));
     }
 }

@@ -72,15 +72,26 @@ pub struct Plan {
 /// Largest-first selection. `coins` must be spendable. Change (if any) goes to a wallet
 /// address chosen by the caller.
 pub fn select(coins: &[Coin], amount: u64) -> Result<Plan> {
+    select_at_most(coins, amount, MAX_INPUTS)
+}
+
+/// As [`select`], spending at most `max_inputs` coins (1 to `MAX_INPUTS`): the wallet's input
+/// cap once a node refused a transaction as too large (API v4.5).
+pub fn select_at_most(coins: &[Coin], amount: u64, max_inputs: usize) -> Result<Plan> {
+    let max = max_inputs.clamp(1, MAX_INPUTS);
+    // Above the supply no transaction can carry it, and adding the fee could overflow.
+    if amount > zcash_protocol::value::MAX_MONEY {
+        return Err(WalletError::InvalidAmount(format!("{amount} zats is more than the money supply")));
+    }
     if amount < DUST {
         return Err(WalletError::AmountBelowDust { amount, dust: DUST });
     }
     let mut sorted = coins.to_vec();
     sorted.sort_by(|a, b| b.value.cmp(&a.value).then(a.outpoint_key().cmp(&b.outpoint_key())));
-    let spendable: u64 = sorted.iter().take(MAX_INPUTS).map(|c| c.value).sum();
+    let spendable: u64 = sorted.iter().take(max).map(|c| c.value).sum();
     let mut total = 0u64;
     let mut picked = Vec::new();
-    for c in sorted.into_iter().take(MAX_INPUTS) {
+    for c in sorted.into_iter().take(max) {
         total = total.checked_add(c.value).ok_or_else(|| WalletError::Internal("overflow".into()))?;
         picked.push(c);
         let n = picked.len();
@@ -96,24 +107,29 @@ pub fn select(coins: &[Coin], amount: u64) -> Result<Plan> {
         // Change below dust would be refused by the node, and the fee is never more than
         // ZIP-317: take another coin.
     }
-    let n = coins.len().clamp(1, MAX_INPUTS);
+    let n = coins.len().clamp(1, max);
     if spendable > amount + zip317_fee(n, 1) {
         return Err(change_below_dust(
             spendable - amount - zip317_fee(n, 1),
             amount + zip317_fee(n, 2) + DUST - spendable,
         ));
     }
-    if coins.len() > MAX_INPUTS {
-        return Err(WalletError::TooManyInputs { max: MAX_INPUTS });
+    if coins.len() > max {
+        return Err(WalletError::TooManyInputs { max });
     }
     Err(WalletError::InsufficientFunds { needed: amount + zip317_fee(n, 2), spendable })
 }
 
 /// Everything (up to MAX_INPUTS coins, largest first) to one output.
 pub fn select_sweep(coins: &[Coin]) -> Result<Plan> {
+    select_sweep_at_most(coins, MAX_INPUTS)
+}
+
+/// As [`select_sweep`], with at most `max_inputs` coins (1 to `MAX_INPUTS`).
+pub fn select_sweep_at_most(coins: &[Coin], max_inputs: usize) -> Result<Plan> {
     let mut sorted = coins.to_vec();
     sorted.sort_by(|a, b| b.value.cmp(&a.value).then(a.outpoint_key().cmp(&b.outpoint_key())));
-    sorted.truncate(MAX_INPUTS);
+    sorted.truncate(max_inputs.clamp(1, MAX_INPUTS));
     let total: u64 = sorted.iter().map(|c| c.value).sum();
     let fee = zip317_fee(sorted.len(), 1);
     if sorted.is_empty() || total < fee + DUST {
@@ -365,6 +381,130 @@ mod tests {
         assert!(matches!(select(&[coin(60_000, 0)], 10), Err(WalletError::AmountBelowDust { .. })));
         let s = select_sweep(&[coin(60_000, 0), coin(5_000, 1)]).unwrap();
         assert_eq!((s.amount, s.fee, s.change), (55_000, 10_000, 0));
+    }
+
+    /// Selection spends at most `MAX_INPUTS` coins, largest first: a payment those cover takes
+    /// no more than it needs (with no change when the remainder is exactly the fee); one they
+    /// do not is `TooManyInputs` when there are more coins, and `InsufficientFunds` when there
+    /// are not. A sweep takes the largest `MAX_INPUTS`.
+    #[test]
+    fn selection_spends_at_most_max_inputs() {
+        let n = MAX_INPUTS as u32;
+        let mut many: Vec<Coin> = (0..=n).map(|i| coin(10_000, i)).collect();
+        many[7].value = 9_000;
+        // 5,000 zats of each 10,000-zat coin pays its ZIP-317 share of the fee.
+        let p = select(&many, 700_001).unwrap();
+        assert_eq!((p.inputs.len(), p.fee, p.change), (141, 705_000, 4_999));
+        assert!(p.inputs.iter().all(|c| c.value == 10_000));
+        let p = select(&many, 750_000).unwrap();
+        assert_eq!((p.inputs.len(), p.fee, p.change), (MAX_INPUTS, 750_000, 0));
+        assert!(matches!(
+            select(&many, 750_001),
+            Err(WalletError::TooManyInputs { max: MAX_INPUTS })
+        ));
+        many.remove(7);
+        many.truncate(MAX_INPUTS);
+        assert!(matches!(
+            select(&many, 750_001),
+            Err(WalletError::InsufficientFunds {
+                needed: 1_500_001,
+                spendable: 1_500_000
+            })
+        ));
+        let mut more = many.clone();
+        more.push(coin(1, n + 1));
+        let s = select_sweep(&more).unwrap();
+        assert_eq!(
+            (s.inputs.len(), s.amount, s.fee),
+            (MAX_INPUTS, 750_000, 750_000)
+        );
+        assert!(s.inputs.iter().all(|c| c.value == 10_000));
+        assert!(matches!(
+            select_sweep(&[]),
+            Err(WalletError::InsufficientFunds { .. })
+        ));
+        assert!(matches!(
+            select_sweep(&[coin(10_053, 0)]),
+            Err(WalletError::InsufficientFunds {
+                needed: 10_054,
+                spendable: 10_053
+            })
+        ));
+        assert_eq!(select_sweep(&[coin(10_054, 0)]).unwrap().amount, DUST);
+    }
+
+    /// `check_plan` refuses every plan `select` never makes: no inputs or more than
+    /// `MAX_INPUTS`, an input twice, a plan that does not balance, a fee other than the ZIP-317
+    /// fee, a payment or change below dust.
+    #[test]
+    fn plans_select_never_makes_are_refused() {
+        let ok = select(&[coin(100_000, 0), coin(50_000, 1)], 120_000).unwrap();
+        assert_eq!((ok.inputs.len(), ok.fee, ok.change), (2, 10_000, 20_000));
+        check_plan(&ok).unwrap();
+        type Edit = fn(&mut Plan);
+        let check = |f: Edit| {
+            let mut p = ok.clone();
+            f(&mut p);
+            check_plan(&p)
+        };
+        let internal: [(&str, Edit); 5] = [
+            ("no inputs", |p| p.inputs.clear()),
+            ("an input twice", |p| {
+                p.inputs[1] = p.inputs[0].clone();
+                p.change += 50_000;
+            }),
+            ("not balanced", |p| p.change += 1),
+            ("fee below ZIP-317", |p| {
+                p.fee -= 1;
+                p.change += 1;
+            }),
+            ("fee above ZIP-317", |p| {
+                p.fee += 1;
+                p.change -= 1;
+            }),
+        ];
+        for (what, f) in internal {
+            assert!(matches!(check(f), Err(WalletError::Internal(_))), "{what}");
+        }
+        let mut too_many = ok.clone();
+        too_many.inputs = (0..=MAX_INPUTS as u32).map(|i| coin(10_000, i)).collect();
+        too_many.change = 10_000 * (MAX_INPUTS as u64 + 1) - too_many.amount - too_many.fee;
+        assert!(matches!(
+            check_plan(&too_many),
+            Err(WalletError::Internal(_))
+        ));
+        let dust: [(&str, Edit); 2] = [
+            ("change below dust", |p| {
+                p.amount += p.change - (DUST - 1);
+                p.change = DUST - 1;
+            }),
+            ("payment below dust", |p| {
+                p.change += p.amount - (DUST - 1);
+                p.amount = DUST - 1;
+            }),
+        ];
+        for (what, f) in dust {
+            assert!(
+                matches!(check(f), Err(WalletError::AmountBelowDust { .. })),
+                "{what}"
+            );
+        }
+    }
+
+    /// A payment above the money supply (21 million ZMR, `MAX_MONEY`) is refused before it is
+    /// added to a fee and a dust limit, which overflows: a panic in a debug build, and in a
+    /// release build a wrapped sum that makes a plan for an amount no transaction can carry.
+    #[test]
+    fn payments_above_the_supply_are_refused() {
+        use zcash_protocol::value::MAX_MONEY;
+        let coins = [coin(100_000, 0)];
+        for amount in [u64::MAX, u64::MAX - 10_000, MAX_MONEY + 1] {
+            let r = std::panic::catch_unwind(|| select(&coins, amount));
+            assert!(
+                matches!(r, Ok(Err(WalletError::InvalidAmount(_)))),
+                "{amount}: {r:?}"
+            );
+        }
     }
 
     #[test]

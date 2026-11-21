@@ -43,7 +43,12 @@ fn regtest_reorg_rewinds_sapling_state() {
     let after = m.balance().unwrap();
     println!("after invalidating {h} (tip now {}): {after:?}", r.tip_height);
     assert_eq!(after.shielded_spendable, 0, "the note's block is gone");
-    assert!(after.coinbase_shield_only == s.amount + s.fee || after.shielded_pending == 0);
+    // Its block was not final, so the shield stays pending and its coin locked: a round
+    // broadcasts it again if the node has not kept it.
+    assert_eq!(
+        (after.coinbase_shield_only, after.shielded_pending),
+        (0, s.amount)
+    );
 
     // Regrow: the shielding tx is back in the mempool (or re-sent) and gets mined again.
     let mempool = rpc.raw_mempool().unwrap();

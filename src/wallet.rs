@@ -1390,12 +1390,14 @@ impl Wallet {
         // Settle pending sends: drop those mined, or expired and not in the mempool.
         let scanned = self.data.sapling.as_ref().and_then(|s| s.scanned_height()).unwrap_or(0);
         let t_height = self.data.transparent.height;
-        // Mined only once both the scan and the transparent state include its block, so
-        // its effect is in the balance before the pending entry goes. (A caching node can
-        // answer address queries from a newer block than its tip.)
+        // Mined only once its block is final in both the scan and the transparent state: its
+        // effect is in the balance before the pending entry goes, and until then a reorg can
+        // remove the block, after which zecnerod does not take the transaction back into its
+        // mempool and the next round broadcasts it again. (A caching node can answer address
+        // queries from a newer block than its tip.)
         let settled_at = scanned.min(t_height);
         let mined = |txid: &str, d: &WalletData| {
-            let at = |t: &TxInfo| t.height.is_some_and(|h| h <= settled_at);
+            let at = |t: &TxInfo| t.height.is_some_and(|h| h + crate::sapling::REORG_DEPTH <= settled_at);
             d.transparent.txs.get(txid).is_some_and(at) || d.sapling.as_ref().is_some_and(|s| s.txs.get(txid).is_some_and(at))
         };
         let before = self.data.pending.len();
@@ -1735,16 +1737,26 @@ impl Wallet {
                 b.coinbase_shield_only += v;
             }
         }
-        b.pending_incoming = self.data.pending.iter().map(|p| p.change).sum();
+        // A send stays pending until both the transparent state and the scan include its block
+        // (`finish_sync`); in the one that does, its change is already a coin or a note.
+        let in_block = |txs: Option<&BTreeMap<String, TxInfo>>, at: u32, txid: &str| {
+            txs.and_then(|t| t.get(txid)).and_then(|t| t.height).is_some_and(|h| h <= at)
+        };
+        let t = &self.data.transparent;
+        let z = self.data.sapling.as_ref();
+        let scanned = z.and_then(|s| s.scanned_height()).unwrap_or(0);
+        let t_pending = |p: &&PendingTx| !in_block(Some(&t.txs), t.height, &p.txid);
+        let z_pending = |p: &&PendingTx| !in_block(z.map(|s| &s.txs), scanned, &p.txid);
+        b.pending_incoming = self.data.pending.iter().filter(t_pending).map(|p| p.change).sum();
         let sapling: Zatoshis = self.spendable_notes().iter().map(|n| n.value).sum();
         if self.sapling_allowed() {
             b.shielded_spendable = sapling;
         } else {
             b.sapling_frozen = sapling;
         }
-        b.shielded_pending = self.data.pending.iter().map(|p| p.shielded_change).sum();
+        b.shielded_pending = self.data.pending.iter().filter(z_pending).map(|p| p.shielded_change).sum();
         b.orchard_spendable = self.spendable_orchard_notes().iter().map(|n| n.value).sum();
-        b.orchard_pending = self.data.pending.iter().map(|p| p.orchard_change).sum();
+        b.orchard_pending = self.data.pending.iter().filter(z_pending).map(|p| p.orchard_change).sum();
         b.total = b.spendable
             + b.immature
             + b.coinbase_shield_only
@@ -1936,7 +1948,7 @@ impl Wallet {
         match recipient {
             crate::shield::Recipient::Transparent(a) => {
                 let dest = keys::parse_destination(self.data.network, &a)?;
-                let plan = tx::select(&coins, amount)?;
+                let plan = tx::select_at_most(&coins, amount, self.input_cap)?;
                 self.make_preview(to, dest, plan, false)
             }
             r => {
@@ -1964,7 +1976,7 @@ impl Wallet {
         self.sync_if_auto()?;
         self.check_send_gate()?;
         let coins: Vec<Coin> = self.spendable_coins().into_iter().filter(|c| c.address == from.trim()).collect();
-        let plan = tx::select_sweep(&coins)?;
+        let plan = tx::select_sweep_at_most(&coins, self.input_cap)?;
         self.make_preview(to, dest, plan, true)
     }
 
@@ -1992,7 +2004,7 @@ impl Wallet {
         self.sync_if_auto()?;
         self.check_send_gate()?;
         let coins = self.spendable_coins();
-        let plan = tx::select_sweep(&coins)?;
+        let plan = tx::select_sweep_at_most(&coins, self.input_cap)?;
         self.make_preview(to, dest, plan, true)
     }
 
@@ -2439,7 +2451,12 @@ impl Wallet {
                 return Err(WalletError::AmountBelowDust { amount: p.amount, dust: tx::DUST });
             }
         }
-        let amount: u64 = payments.iter().map(|p| p.amount).sum();
+        // Above the supply no transaction can carry it, and adding the fee could overflow.
+        let amount = payments
+            .iter()
+            .try_fold(0u64, |s, p| s.checked_add(p.amount))
+            .filter(|a| *a <= zcash_protocol::value::MAX_MONEY)
+            .ok_or_else(|| WalletError::InvalidAmount("the payments add up to more than the money supply".into()))?;
         let target = self.chain_tip() + 1;
         let t_out = payments.iter().filter(|p| matches!(p.recipient, Recipient::Transparent(_))).count();
         if t_out > 0 && self.shielded_only() {
@@ -2933,7 +2950,7 @@ mod subtle_eq {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn synced_ignores_the_time_estimate() {
         use super::is_synced;
@@ -3834,5 +3851,1033 @@ mod tests {
                 (b.txid.clone(), b.raw_hex.clone(), b.expiry_height),
             ]
         );
+    }
+
+    /// Points `w` at a node at block `tip`, scanned and refreshed to it, with auto-sync off,
+    /// and gives its first address a coin of each of `values`, mined at block 100 (not
+    /// coinbase). Returns that address.
+    pub(crate) fn with_coins(w: &mut Wallet, tip: u32, values: &[u64]) -> String {
+        w.set_auto_sync(false);
+        scanned_with(w, tip, vec![]);
+        w.node = Some(NodeView {
+            tip,
+            best_block_hash: None,
+            verification_progress: None,
+            peers: None,
+            health: None,
+            at: now(),
+        });
+        let own = w.addresses()[0].address.clone();
+        let utxos = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| StoredUtxo {
+                node: node_utxo(w, &own, &format!("{:064x}", i + 1), *v, 100),
+                coinbase: false,
+            })
+            .collect();
+        w.data.transparent.utxos = utxos;
+        own
+    }
+
+    /// The node's record of output 0 of `txid`, paying `value` to `address` of `w` (P2PKH).
+    fn node_utxo(w: &Wallet, address: &str, txid: &str, value: u64, height: u32) -> NodeUtxo {
+        NodeUtxo {
+            address: address.to_string(),
+            txid: txid.to_string(),
+            output_index: 0,
+            script: hex::encode(tx::p2pkh_script(&keys::hash160(&keys::pubkey_of(
+                &w.keys[address].sk,
+            )))),
+            satoshis: value,
+            height,
+        }
+    }
+
+    fn tx_info(txid: &str, height: Option<u32>, coinbase: bool) -> TxInfo {
+        TxInfo {
+            txid: txid.to_string(),
+            height,
+            time: None,
+            coinbase,
+            inputs: vec![],
+            outputs: vec![],
+            sapling_spends: 0,
+            sapling_value_balance: 0,
+            sent_to: vec![],
+            orchard_actions: 0,
+            orchard_value_balance: 0,
+        }
+    }
+
+    /// An Orchard note record for unit tests that never build a transaction.
+    fn orchard_note(i: u8, value: u64, height: u32) -> crate::orchard_pool::OrchardNoteRec {
+        crate::orchard_pool::OrchardNoteRec {
+            txid: format!("{i:02x}").repeat(32),
+            action_index: 0,
+            height,
+            value,
+            internal: false,
+            recipient: String::new(),
+            rho: String::new(),
+            rseed: String::new(),
+            nullifier: hex::encode([i; 32]),
+            memo: String::new(),
+            witness: String::new(),
+            spent_in: None,
+            spent_height: None,
+        }
+    }
+
+    /// A pending send of `txid` that spends the coins `inputs` and the notes `nullifiers`.
+    fn pending(
+        txid: &str,
+        inputs: &[String],
+        nullifiers: &[String],
+        expiry_height: u32,
+    ) -> PendingTx {
+        PendingTx {
+            txid: txid.to_string(),
+            inputs: inputs.to_vec(),
+            to: String::new(),
+            amount: 0,
+            fee: 0,
+            change: 0,
+            change_address: None,
+            expiry_height,
+            created: now(),
+            nullifiers: nullifiers.to_vec(),
+            shielded_change: 0,
+            orchard_change: 0,
+            raw_hex: String::new(),
+        }
+    }
+
+    /// The scan state of `w`, moved to block `height` with these Orchard notes and these
+    /// transactions added.
+    fn scan_at(
+        w: &Wallet,
+        height: u32,
+        orchard_notes: Vec<crate::orchard_pool::OrchardNoteRec>,
+        txs: Vec<TxInfo>,
+    ) -> crate::sapling::SaplingState {
+        let mut st = w.data.sapling.clone().unwrap();
+        st.tip = Some(crate::sapling::ScanPoint {
+            height,
+            block_hash: String::new(),
+            tree: String::new(),
+            notes: st.notes().to_vec(),
+            orchard_tree: String::new(),
+            orchard_notes,
+        });
+        for t in txs {
+            st.txs.insert(t.txid.clone(), t);
+        }
+        st
+    }
+
+    /// The transparent answer of a round: the node at `tip` lists `utxos`, and `txs` with their
+    /// details.
+    fn fetch(tip: u32, utxos: Vec<NodeUtxo>, txs: Vec<TxInfo>) -> sync::TransparentFetch {
+        let mut txids: Vec<String> = txs.iter().map(|t| t.txid.clone()).collect();
+        for u in &utxos {
+            if !txids.contains(&u.txid) {
+                txids.push(u.txid.clone());
+            }
+        }
+        sync::TransparentFetch {
+            tip,
+            used: vec![],
+            txids,
+            utxos,
+            fetched: txs,
+        }
+    }
+
+    /// What `SyncJob::run` hands `finish_sync` for a round with the node at `tip`: the
+    /// transparent answer, the scan state (None: the wallet's own, unchanged) and the mempool.
+    fn round(
+        w: &Wallet,
+        tip: u32,
+        transparent: Option<Result<sync::TransparentFetch>>,
+        sapling: Option<crate::sapling::SaplingState>,
+        mempool: Option<HashSet<String>>,
+    ) -> SyncOutcome {
+        let sapling = sapling.unwrap_or_else(|| w.data.sapling.clone().unwrap());
+        let scanned_to = sapling.scanned_height().unwrap_or(0);
+        SyncOutcome {
+            probe: Ok(sync::Probe {
+                view: NodeView {
+                    tip,
+                    best_block_hash: None,
+                    verification_progress: None,
+                    peers: None,
+                    health: None,
+                    at: now(),
+                },
+                chain: "test".into(),
+            }),
+            transparent,
+            mempool,
+            sapling,
+            sapling_gen: w.sapling_gen,
+            scan: Some(Ok(crate::sapling::ScanReport {
+                scanned_to,
+                rewound_from: None,
+                new_notes: 0,
+                done: scanned_to == tip,
+            })),
+            rpc: w.data.rpc.clone(),
+        }
+    }
+
+    /// A Regtest wallet with no NU1 or NU2 scheduled.
+    pub(crate) fn regtest_wallet(dir: &std::path::Path) -> Wallet {
+        crate::params::set_regtest_nu1_height(None);
+        crate::params::set_regtest_nu2_height(None);
+        let net = Network::Regtest;
+        Wallet::create(&dir.join("w.wallet"), "pw", net, offline(net))
+            .unwrap()
+            .0
+    }
+
+    /// A round drops a pending send once it has expired: the tip, the scan and the transparent
+    /// state at its expiry height or past it, and the node's mempool known not to hold it. A
+    /// mined send stays while the scan or the transparent state lacks its block, and is gone
+    /// once its block is final in both. Until then the send stays and its inputs stay locked,
+    /// so a send whose fate is unknown is never spent twice.
+    #[test]
+    fn a_sync_settles_a_pending_send_only_when_it_is_sure() {
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = regtest_wallet(dir.path());
+        let own = with_coins(&mut w, 200, &[100_000_000]);
+        let coin = node_utxo(&w, &own, &format!("{:064x}", 1), 100_000_000, 100);
+        let coin_tx = || tx_info(&coin.txid, Some(100), false);
+        let has = |w: &Wallet, txid: &str| w.data.pending.iter().any(|p| p.txid == txid);
+
+        // Expired: only with everything at the expiry height and the mempool known.
+        let sent = "ab".repeat(32);
+        w.data
+            .pending
+            .push(pending(&sent, &[coin_key(&coin)], &[], 240));
+        assert!(w.spendable_coins().is_empty());
+        let none = HashSet::new();
+        let holds = HashSet::from([sent.clone()]);
+        for (tip, scanned, t_tip, mempool, why) in [
+            (239, 239, 239, Some(none.clone()), "below the expiry height"),
+            (240, 240, 240, None, "no mempool answer"),
+            (240, 240, 240, Some(holds), "still in the mempool"),
+            (240, 239, 240, Some(none.clone()), "the scan is behind"),
+            (
+                240,
+                240,
+                239,
+                Some(none.clone()),
+                "the transparent state is behind",
+            ),
+        ] {
+            let out = round(
+                &w,
+                tip,
+                Some(Ok(fetch(t_tip, vec![coin.clone()], vec![coin_tx()]))),
+                Some(scan_at(&w, scanned, vec![], vec![])),
+                mempool,
+            );
+            let _ = w.finish_sync(out);
+            assert!(has(&w, &sent), "{why}");
+            assert!(
+                w.spendable_coins().is_empty(),
+                "{why}: the input stays locked"
+            );
+        }
+        let out = round(
+            &w,
+            240,
+            Some(Ok(fetch(240, vec![coin.clone()], vec![coin_tx()]))),
+            Some(scan_at(&w, 240, vec![], vec![])),
+            Some(none),
+        );
+        w.finish_sync(out).unwrap();
+        assert!(!has(&w, &sent));
+        assert_eq!(w.spendable_coins().len(), 1, "the input is free again");
+
+        // Mined in block 241: kept while the scan is a block behind, mempool or not.
+        let mined = "cd".repeat(32);
+        w.data.pending.push(pending(
+            &mined,
+            &[format!("{}:0", "ef".repeat(32))],
+            &[],
+            300,
+        ));
+        let t = |tip| {
+            fetch(
+                tip,
+                vec![coin.clone()],
+                vec![coin_tx(), tx_info(&mined, Some(241), false)],
+            )
+        };
+        let out = round(
+            &w,
+            241,
+            Some(Ok(t(241))),
+            Some(scan_at(&w, 240, vec![], vec![])),
+            None,
+        );
+        let _ = w.finish_sync(out);
+        assert!(has(&w, &mined), "the scan is a block behind");
+        let fin = 241 + crate::sapling::REORG_DEPTH;
+        let out = round(
+            &w,
+            fin,
+            Some(Ok(t(fin))),
+            Some(scan_at(&w, fin, vec![], vec![])),
+            None,
+        );
+        w.finish_sync(out).unwrap();
+        assert!(!has(&w, &mined), "its block is final");
+        // Saved: a reopened wallet has no pending send either.
+        drop(w);
+        let w = Wallet::open(&dir.path().join("w.wallet"), "pw").unwrap();
+        assert!(w.data.pending.is_empty());
+    }
+
+    fn coin_key(u: &NodeUtxo) -> String {
+        format!("{}:{}", u.txid, u.output_index)
+    }
+
+    /// A node more than `REORG_DEPTH` blocks below the wallet's transparent state is lagging:
+    /// the round says so (`NotSynced`) and keeps the wallet's coins instead of taking the
+    /// lagging node's view of them. Within reorg reach the node's view is taken.
+    #[test]
+    fn a_lagging_node_does_not_replace_the_transparent_state() {
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = regtest_wallet(dir.path());
+        with_coins(&mut w, 200, &[100_000_000, 5_000]);
+        let behind = 200 - crate::sapling::REORG_DEPTH - 1;
+        let out = round(
+            &w,
+            behind,
+            Some(Ok(fetch(behind, vec![], vec![]))),
+            None,
+            None,
+        );
+        assert!(matches!(w.finish_sync(out), Err(WalletError::NotSynced(_))));
+        assert_eq!(
+            (w.data.transparent.height, w.data.transparent.utxos.len()),
+            (200, 2)
+        );
+        let reach = 200 - crate::sapling::REORG_DEPTH;
+        let out = round(
+            &w,
+            reach,
+            Some(Ok(fetch(reach, vec![], vec![]))),
+            None,
+            None,
+        );
+        w.finish_sync(out).unwrap();
+        assert_eq!(
+            (w.data.transparent.height, w.data.transparent.utxos.len()),
+            (reach, 0)
+        );
+    }
+
+    /// What a round takes from the node's list of coins: P2PKH outputs to this wallet's own
+    /// keys only, none from a block above the tip the node reported (a caching node may list
+    /// them), and a coin whose transaction details are missing counts as coinbase, the
+    /// stricter case.
+    #[test]
+    fn a_sync_keeps_only_coins_this_wallet_can_spend() {
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = regtest_wallet(dir.path());
+        let own = with_coins(&mut w, 200, &[]);
+        let good = node_utxo(&w, &own, &"01".repeat(32), 1_000, 150);
+        let newer = node_utxo(&w, &own, &"02".repeat(32), 2_000, 201);
+        let mut p2sh = node_utxo(&w, &own, &"03".repeat(32), 3_000, 150);
+        p2sh.script = hex::encode([&[0xa9u8, 0x14][..], &[7; 20], &[0x87]].concat());
+        let mut other_key = node_utxo(&w, &own, &"04".repeat(32), 4_000, 150);
+        other_key.script = hex::encode(tx::p2pkh_script(&[7; 20]));
+        let mut not_ours = node_utxo(&w, &own, &"05".repeat(32), 5_000, 150);
+        not_ours.address = "nmFjRjhupgdgVhG9GW8USBQyWhoJ84tLMND".into();
+        let no_details = node_utxo(&w, &own, &"06".repeat(32), 6_000, 50);
+        let t = fetch(
+            200,
+            vec![good.clone(), newer, p2sh, other_key, not_ours, no_details],
+            vec![tx_info(&good.txid, Some(150), false)],
+        );
+        w.finish_sync(round(&w, 200, Some(Ok(t)), None, None))
+            .unwrap();
+        let kept: Vec<(u64, bool)> = w
+            .data
+            .transparent
+            .utxos
+            .iter()
+            .map(|u| (u.node.satoshis, u.coinbase))
+            .collect();
+        assert_eq!(kept, [(1_000, false), (6_000, true)]);
+        let b = w.local_balance();
+        assert_eq!((b.spendable, b.coinbase_shield_only), (1_000, 6_000));
+    }
+
+    /// A round that began before a rescan or before a change of node is not applied: its scan
+    /// state is dropped and the round is not done; with other node settings it is refused.
+    #[test]
+    fn a_round_from_before_a_rescan_or_a_node_change_is_not_applied() {
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = regtest_wallet(dir.path());
+        with_coins(&mut w, 200, &[]);
+        let ahead = scan_at(&w, 210, vec![], vec![]);
+        let out = round(
+            &w,
+            210,
+            Some(Ok(fetch(210, vec![], vec![]))),
+            Some(ahead.clone()),
+            None,
+        );
+        w.reset_scan(None).unwrap();
+        let r = w.finish_sync(out).unwrap();
+        assert!(!r.done);
+        assert_eq!(w.sync_state().scanned_height, None);
+
+        let mut out = round(
+            &w,
+            210,
+            Some(Ok(fetch(210, vec![], vec![]))),
+            Some(ahead),
+            None,
+        );
+        out.rpc.url = "http://127.0.0.1:2".into();
+        assert!(matches!(
+            w.finish_sync(out),
+            Err(WalletError::Internal(m)) if m.contains("node settings changed")
+        ));
+        assert_eq!(w.sync_state().scanned_height, None);
+    }
+
+    /// Gap limit: a round that finds a look-ahead address used derives every address of that
+    /// chain up to it, the ones the round looked ahead with, and is not done (their
+    /// transactions are fetched in the next round). They are saved.
+    #[test]
+    fn a_used_look_ahead_address_is_derived_with_the_ones_before_it() {
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = regtest_wallet(dir.path());
+        with_coins(&mut w, 200, &[]);
+        let (e, i) = (w.data.next_external, w.data.next_internal);
+        let ahead = w.begin_sync().unwrap().lookahead;
+        let looked = |chain: Chain, n: u32| {
+            ahead
+                .iter()
+                .find(|(c, k, _)| *c == chain && *k == n)
+                .map(|(_, _, a)| a.clone())
+                .unwrap()
+        };
+        let mut t = fetch(200, vec![], vec![]);
+        t.used = vec![(Chain::External, e + 2), (Chain::Internal, i)];
+        let r = w
+            .finish_sync(round(&w, 200, Some(Ok(t)), None, None))
+            .unwrap();
+        assert_eq!((r.new_addresses, r.done), (4, false));
+        assert_eq!((w.data.next_external, w.data.next_internal), (e + 3, i + 1));
+        drop(w);
+        let w = Wallet::open(&dir.path().join("w.wallet"), "pw").unwrap();
+        let have: Vec<String> = w.addresses().into_iter().map(|a| a.address).collect();
+        for a in [looked(Chain::External, e + 2), looked(Chain::Internal, i)] {
+            assert!(have.contains(&a), "{a}");
+        }
+    }
+
+    /// After a node refused a transaction as too large (HTTP 413), the shielded plans take at
+    /// most `input_cap` inputs of each pool (API v4.5): a shield, or a sweep to a shielded
+    /// address, the largest that many coins; a payment that many notes, refused when they do
+    /// not cover it.
+    #[test]
+    fn shielded_plans_keep_to_the_input_cap() {
+        use crate::shield::{PlannedPayment, Recipient};
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = wallet_before_nu2(dir.path());
+        with_coins(&mut w, 120, &[300_000_000, 200_000_000, 100_000_000]);
+        let ua = w.unified_address().unwrap().address;
+        assert_eq!(w.preview_shield().unwrap().inputs, 3);
+        while w.input_cap() > 2 {
+            w.halve_input_cap().unwrap();
+        }
+        assert_eq!(w.input_cap(), 2);
+        let p = w.preview_shield().unwrap();
+        assert_eq!((p.inputs, p.total_in), (2, 500_000_000));
+        let p = w.preview_sweep(&ua).unwrap();
+        assert_eq!((p.inputs, p.total_in), (2, 500_000_000));
+
+        let notes: Vec<_> = (1..=3)
+            .map(|i| orchard_note(i, u64::from(i) * 100_000_000, 100))
+            .collect();
+        let pay = |amount| {
+            vec![PlannedPayment {
+                recipient: Recipient::Orchard {
+                    address: ua.clone(),
+                    memo_hex: String::new(),
+                },
+                amount,
+            }]
+        };
+        let plan = w
+            .select_shielded_payments(&[], &[], &notes, pay(400_000_000))
+            .unwrap();
+        assert_eq!(plan.orchard_notes.len(), 2);
+        assert!(matches!(
+            w.select_shielded_payments(&[], &[], &notes, pay(550_000_000)),
+            Err(WalletError::InsufficientFunds {
+                spendable: 500_000_000,
+                ..
+            })
+        ));
+        // Session-only: a reopened wallet starts from `tx::MAX_INPUTS` again.
+        drop(w);
+        let w = Wallet::open(&dir.path().join("d.wallet"), "pw").unwrap();
+        assert_eq!(w.input_cap(), tx::MAX_INPUTS);
+        crate::params::set_regtest_nu1_height(None);
+        crate::params::set_regtest_nu2_height(None);
+    }
+
+    /// The method and parameters of each request a `recording_node` answered.
+    type Requests = std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+
+    /// A node on 127.0.0.1 that answers one request per connection with the next of `results`
+    /// (JSON-RPC results), and records the method and parameters of each request.
+    fn recording_node(results: Vec<serde_json::Value>) -> (String, Requests) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for result in results {
+                let Ok((s, _)) = l.accept() else { return };
+                let mut r = BufReader::new(s);
+                let (mut line, mut len) = (String::new(), 0);
+                while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; len];
+                let _ = r.read_exact(&mut body);
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let method = req["method"].as_str().unwrap_or_default().to_string();
+                log.lock().unwrap().push((method, req["params"].clone()));
+                let body = serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": result})
+                    .to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = r.get_mut().write_all((head + &body).as_bytes());
+            }
+        });
+        (url, seen)
+    }
+
+    /// A sync round broadcasts a pending send again only when the node has dropped it: the
+    /// caller broadcast it (its signed transaction is on file), the scan is at the node's tip,
+    /// and the send is neither mined, nor in the mempool, nor expired. Otherwise the round
+    /// sends nothing.
+    #[test]
+    fn a_sync_round_broadcasts_again_only_a_dropped_send() {
+        use serde_json::json;
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = regtest_wallet(dir.path());
+        with_coins(&mut w, 200, &[]);
+        let txid = "ab".repeat(32);
+        let next = format!(
+            "{:08x}",
+            u32::from(crate::params::branch_id_for(Network::Regtest, 201))
+        );
+        let mut round_with = |raw: &str, expiry: u32, mempool: &[&String], mined: Option<u32>| {
+            let (url, seen) = recording_node(vec![
+                json!({"chain": "test", "blocks": 200, "consensus": {"nextblock": next}}),
+                json!([]),
+                json!(mempool),
+                json!("cd".repeat(32)),
+                json!(txid),
+            ]);
+            let mut job = w.begin_sync().unwrap();
+            job.rpc = RpcConfig {
+                url,
+                cookie_path: None,
+                timeout_secs: 15,
+                mode: NodeMode::OwnNode,
+            };
+            job.check_genesis = false;
+            job.known.clear();
+            job.lookahead.clear();
+            job.pending = vec![(txid.clone(), raw.to_string(), expiry)];
+            job.sapling.tip = Some(crate::sapling::ScanPoint {
+                height: 200,
+                block_hash: "cd".repeat(32),
+                tree: String::new(),
+                notes: vec![],
+                orchard_tree: "00".into(),
+                orchard_notes: vec![],
+            });
+            if let Some(h) = mined {
+                job.sapling
+                    .txs
+                    .insert(txid.clone(), tx_info(&txid, Some(h), false));
+            }
+            let out = job.run(None);
+            assert!(out.probe.is_ok() && matches!(out.scan, Some(Ok(_))));
+            seen
+        };
+        let methods = |calls: &[(String, serde_json::Value)]| {
+            calls.iter().map(|(m, _)| m.clone()).collect::<Vec<_>>()
+        };
+        let read_only = [
+            "getblockchaininfo",
+            "getpeerinfo",
+            "getrawmempool",
+            "getblockhash",
+        ];
+
+        let calls = round_with("00ff", 240, &[], None).lock().unwrap().clone();
+        assert_eq!(
+            methods(&calls),
+            [&read_only[..], &["sendrawtransaction"]].concat()
+        );
+        assert_eq!(calls[4].1, json!(["00ff"]));
+        let other = "ef".repeat(32);
+        let calls = round_with("00ff", 240, &[&other], None)
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(calls.len(), 5, "another transaction in the mempool");
+        for (raw, expiry, in_mempool, mined, why) in [
+            ("", 240, false, None, "signed and never broadcast"),
+            ("00ff", 240, true, None, "in the mempool"),
+            ("00ff", 200, false, None, "expired"),
+            ("00ff", 240, false, Some(199), "mined"),
+        ] {
+            let mempool = if in_mempool { vec![&txid] } else { vec![] };
+            let calls = round_with(raw, expiry, &mempool, mined)
+                .lock()
+                .unwrap()
+                .clone();
+            assert_eq!(methods(&calls), read_only, "{why}");
+        }
+    }
+
+    /// `sign_send` signs exactly what was previewed, or nothing: a changed preview, one older
+    /// than `PREVIEW_TTL_SECS`, one whose coin another signed send now holds, or one whose
+    /// change address a sync handed out in the meantime, is `PreviewStale` and leaves no
+    /// pending send. A preview is used up by the attempt.
+    #[test]
+    fn sign_send_refuses_a_preview_that_no_longer_holds() {
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = regtest_wallet(dir.path());
+        with_coins(&mut w, 200, &[100_000_000, 100_000_000]);
+        let to = "nmFjRjhupgdgVhG9GW8USBQyWhoJ84tLMND";
+        let stale = |r: Result<SignedTransaction>| matches!(r, Err(WalletError::PreviewStale(_)));
+
+        let p = w.preview_send(to, 10_000_000).unwrap();
+        let mut changed = p.clone();
+        changed.amount += 1;
+        assert!(stale(w.sign_send(&changed)));
+        assert!(stale(w.sign_send(&p)), "used up by the refused attempt");
+
+        let p = w.preview_send(to, 10_000_000).unwrap();
+        w.previews.get_mut(&p.id).unwrap().created -= PREVIEW_TTL_SECS + 1;
+        assert!(stale(w.sign_send(&p)));
+
+        // Both take the larger coin; the first one signed holds it.
+        let a = w.preview_send(to, 10_000_000).unwrap();
+        let b = w.preview_send(to, 10_000_000).unwrap();
+        w.sign_send(&a).unwrap();
+        assert!(stale(w.sign_send(&b)));
+        assert_eq!(w.data.pending.len(), 1);
+
+        // A sync finds the change address the preview chose already used, and derives it.
+        let p = w.preview_send(to, 10_000_000).unwrap();
+        let utxos: Vec<NodeUtxo> = w
+            .data
+            .transparent
+            .utxos
+            .iter()
+            .map(|u| u.node.clone())
+            .collect();
+        let txs = utxos
+            .iter()
+            .map(|u| tx_info(&u.txid, Some(u.height), false))
+            .collect();
+        let mut t = fetch(200, utxos, txs);
+        t.used = vec![(Chain::Internal, w.data.next_internal)];
+        w.finish_sync(round(&w, 200, Some(Ok(t)), None, None))
+            .unwrap();
+        assert!(matches!(
+            w.sign_send(&p),
+            Err(WalletError::PreviewStale(m)) if m.contains("change index")
+        ));
+        assert_eq!(w.data.pending.len(), 1);
+    }
+
+    /// A wallet file v1 (zecnero-wallet 0.2.x) is migrated by `open`: first a byte-for-byte
+    /// copy at `<wallet>.v1.bak`, then a v2 file whose shielded scan starts again from the
+    /// birthday (a v1 checkpoint has no Orchard tree), keeping the keys, addresses,
+    /// diversifiers, labels, imported keys, pending sends and the transparent state. A v2 file
+    /// is not migrated again and the copy is never replaced; a newer file is refused untouched.
+    #[test]
+    fn a_v1_file_is_migrated_once_and_its_copy_kept() {
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let net = Network::Regtest;
+        let p = dir.path().join("w.wallet");
+        let mut w = regtest_wallet(dir.path());
+        let own = with_coins(&mut w, 200, &[100_000_000]);
+        w.new_receive_address().unwrap();
+        let z = w.new_sapling_address().unwrap().address;
+        w.import_wif(
+            "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA",
+            Some("imported".into()),
+        )
+        .unwrap();
+        w.data.labels.insert(own.clone(), "mining".into());
+        w.data.sapling.as_mut().unwrap().birthday = 50;
+        scanned_with(&mut w, 200, vec![sapling_note(1, 300_000_000, 120)]);
+        w.data.pending.push(pending(
+            &"ab".repeat(32),
+            &[format!("{}:0", "ef".repeat(32))],
+            &[],
+            240,
+        ));
+        w.save().unwrap();
+        let addresses: Vec<(String, Option<String>)> = w
+            .addresses()
+            .into_iter()
+            .map(|a| (a.address, a.label))
+            .collect();
+        let st = w.data.sapling.as_ref().unwrap();
+        let (next, cur) = (st.next_diversifier, st.current_diversifier);
+        drop(w);
+
+        // As 0.2.x wrote it: format v1, checkpoints without Orchard state, its own fields.
+        let (_, pt) = storage::read_encrypted(&p, "pw").unwrap();
+        let mut v: serde_json::Value = serde_json::from_slice(&pt).unwrap();
+        let tip = v["sapling"]["tip"].as_object_mut().unwrap();
+        tip.remove("orchard_tree");
+        tip.remove("orchard_notes");
+        v["regtest_coinbase_spendable"] = true.into();
+        storage::write_encrypted_as(&p, net, "pw", &serde_json::to_vec(&v).unwrap(), 1).unwrap();
+        let v1 = std::fs::read(&p).unwrap();
+
+        let w = Wallet::open(&p, "pw").unwrap();
+        let bak = dir.path().join("w.wallet.v1.bak");
+        assert_eq!(std::fs::read(&bak).unwrap(), v1);
+        assert_eq!(
+            storage::read_encrypted_versioned(&p, "pw").unwrap().1,
+            storage::VERSION
+        );
+        let st = w.data.sapling.as_ref().unwrap();
+        assert_eq!(
+            (
+                st.birthday,
+                st.scanned_height(),
+                st.next_diversifier,
+                st.current_diversifier
+            ),
+            (50, None, next, cur)
+        );
+        assert!(st.txs.is_empty() && st.history.is_empty());
+        let kept: Vec<(String, Option<String>)> = w
+            .addresses()
+            .into_iter()
+            .map(|a| (a.address, a.label))
+            .collect();
+        assert_eq!(kept, addresses);
+        assert_eq!(w.sapling_address().unwrap().address, z);
+        assert_eq!(w.data.labels.get(&own).map(String::as_str), Some("mining"));
+        assert_eq!(w.data.pending.len(), 1);
+        assert_eq!(
+            (w.data.transparent.height, w.data.transparent.utxos.len()),
+            (200, 1)
+        );
+        assert!(!w.transparent_coinbase_spendable());
+        drop(w);
+
+        // Opened again: a v2 file, so a scan made since stays; the copy stays the v1 file.
+        let mut w = Wallet::open(&p, "pw").unwrap();
+        scanned_with(&mut w, 200, vec![]);
+        w.save().unwrap();
+        drop(w);
+        let w = Wallet::open(&p, "pw").unwrap();
+        assert_eq!(w.sync_state().scanned_height, Some(200));
+        assert_eq!(std::fs::read(&bak).unwrap(), v1);
+        drop(w);
+
+        // A file newer than this version writes is refused and left as it is.
+        let (_, pt) = storage::read_encrypted(&p, "pw").unwrap();
+        storage::write_encrypted_as(&p, net, "pw", &pt, storage::VERSION + 1).unwrap();
+        let newer = std::fs::read(&p).unwrap();
+        assert!(matches!(
+            Wallet::open(&p, "pw"),
+            Err(WalletError::UnsupportedWalletVersion(v)) if v == storage::VERSION + 1
+        ));
+        assert_eq!(std::fs::read(&p).unwrap(), newer);
+    }
+
+    /// After a node refused a transaction as too large (HTTP 413), every plan spends at most
+    /// `input_cap` inputs (API v4.5), transparent sends and sweeps too: a sweep takes the
+    /// largest that many coins, and a send they do not cover is refused. Fails if a
+    /// transparent plan still takes up to `tx::MAX_INPUTS` coins: the CLI's retry then signs
+    /// the same transaction again, down to an input cap of one.
+    #[test]
+    fn transparent_plans_keep_to_the_input_cap() {
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = regtest_wallet(dir.path());
+        let own = with_coins(&mut w, 200, &[300_000_000, 200_000_000, 100_000_000]);
+        let to = "nmFjRjhupgdgVhG9GW8USBQyWhoJ84tLMND";
+        // Refused as too large: it never reached the node, so its inputs are free at once.
+        let p = w.preview_sweep(to).unwrap();
+        assert_eq!(p.inputs, 3);
+        let s = w.sign_send(&p).unwrap();
+        w.record_broadcast(&s, &Err(WalletError::TooLarge("HTTP 413".into())))
+            .unwrap();
+        while w.input_cap() > 2 {
+            w.halve_input_cap().unwrap();
+        }
+        let p = w.preview_sweep(to).unwrap();
+        assert_eq!((p.inputs, p.total_in), (2, 500_000_000));
+        let p = w.preview_sweep_from(&own, to).unwrap();
+        assert_eq!((p.inputs, p.total_in), (2, 500_000_000));
+        let p = w.preview_send(to, 400_000_000).unwrap();
+        assert_eq!((p.inputs, p.total_in), (2, 500_000_000));
+        assert!(matches!(
+            w.preview_send(to, 550_000_000),
+            Err(WalletError::TooManyInputs { max: 2 })
+        ));
+    }
+
+    /// A pending send's change counts once in the balance: as pending until the wallet's own
+    /// state has its block, then as a coin or a note. The pending entry stays at least until
+    /// both the scan and the transparent state include the block (its inputs stay locked),
+    /// so in between the change is already there: a transparent send's change coin while the
+    /// scan is a block behind, an Orchard send's change note when the transparent refresh
+    /// failed. Fails if the balance counts that change twice.
+    #[test]
+    fn pending_change_counts_once() {
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = regtest_wallet(dir.path());
+        with_coins(&mut w, 200, &[100_000_000]);
+        let to = "nmFjRjhupgdgVhG9GW8USBQyWhoJ84tLMND";
+
+        // Transparent: 0.5 ZMR out, the rest less the fee back as change, mined in block 201.
+        let p = w.preview_send(to, 50_000_000).unwrap();
+        let s = w.sign_send(&p).unwrap();
+        let change = 100_000_000 - 50_000_000 - p.fee;
+        assert_eq!(p.change, change);
+        assert_eq!(w.local_balance().total, change);
+        let change_address = p.change_address.clone().unwrap();
+        let mined = |w: &Wallet, tip: u32| {
+            let mut u = node_utxo(w, &change_address, &s.txid, change, 201);
+            u.output_index = 1;
+            fetch(tip, vec![u], vec![tx_info(&s.txid, Some(201), false)])
+        };
+        let out = round(
+            &w,
+            201,
+            Some(Ok(mined(&w, 201))),
+            Some(scan_at(&w, 200, vec![], vec![])),
+            Some(HashSet::new()),
+        );
+        w.finish_sync(out).unwrap();
+        assert_eq!(w.data.pending.len(), 1, "the scan is a block behind");
+        let b = w.local_balance();
+        assert_eq!(
+            (b.spendable, b.pending_incoming, b.total),
+            (change, 0, change)
+        );
+        let out = round(
+            &w,
+            201,
+            Some(Ok(mined(&w, 201))),
+            Some(scan_at(&w, 201, vec![], vec![])),
+            Some(HashSet::new()),
+        );
+        w.finish_sync(out).unwrap();
+        assert_eq!(w.local_balance().total, change);
+
+        // Orchard: 0.3 ZMR out of a 1 ZMR note, its change note mined in block 202.
+        w.data.sapling = Some(scan_at(
+            &w,
+            201,
+            vec![orchard_note(1, 100_000_000, 150)],
+            vec![],
+        ));
+        assert_eq!(w.local_balance().total, change + 100_000_000);
+        let sent = "cd".repeat(32);
+        let z_change = 100_000_000 - 30_000_000 - 15_000;
+        let mut send = pending(&sent, &[], &[hex::encode([1u8; 32])], 240);
+        send.orchard_change = z_change;
+        w.data.pending.push(send);
+        assert_eq!(w.local_balance().total, change + z_change);
+        let mut spent = orchard_note(1, 100_000_000, 150);
+        spent.spent_in = Some(sent.clone());
+        spent.spent_height = Some(202);
+        let scanned = scan_at(
+            &w,
+            202,
+            vec![spent, orchard_note(2, z_change, 202)],
+            vec![tx_info(&sent, Some(202), false)],
+        );
+        let busy = Err(WalletError::NodeBusy("HTTP 429".into()));
+        let out = round(&w, 202, Some(busy), Some(scanned), Some(HashSet::new()));
+        assert!(matches!(w.finish_sync(out), Err(WalletError::NodeBusy(_))));
+        assert!(
+            w.data.pending.iter().any(|p| p.txid == sent),
+            "the transparent state is a block behind"
+        );
+        let b = w.local_balance();
+        assert_eq!(
+            (b.orchard_spendable, b.orchard_pending, b.total),
+            (z_change, 0, change + z_change)
+        );
+        let out = round(
+            &w,
+            202,
+            Some(Ok(mined(&w, 202))),
+            None,
+            Some(HashSet::new()),
+        );
+        w.finish_sync(out).unwrap();
+        assert_eq!(w.local_balance().total, change + z_change);
+    }
+
+    /// A payment that a round saw mined, and whose block a reorg then removes, is broadcast
+    /// again by the next round once the node no longer has it, and its coin stays locked
+    /// meanwhile: zecnerod does not take back into its mempool a transaction it has seen mined
+    /// (regtest_exchange_rpc reorgs a send only before the paying wallet's next sync). Fails if
+    /// the first round settles the send for good: the wallet then forgets the signed
+    /// transaction, the payment is never made, and its coin is spendable again.
+    #[test]
+    fn a_payment_whose_block_a_reorg_removes_is_broadcast_again() {
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = regtest_wallet(dir.path());
+        let own = with_coins(&mut w, 200, &[100_000_000]);
+        let coin = node_utxo(&w, &own, &format!("{:064x}", 1), 100_000_000, 100);
+        let coin_tx = tx_info(&coin.txid, Some(100), false);
+        let p = w
+            .preview_send("nmFjRjhupgdgVhG9GW8USBQyWhoJ84tLMND", 10_000_000)
+            .unwrap();
+        let s = w.sign_send(&p).unwrap();
+        w.record_broadcast(&s, &Ok(s.txid.clone())).unwrap();
+        let will_broadcast = |w: &mut Wallet| {
+            w.begin_sync()
+                .unwrap()
+                .pending
+                .iter()
+                .any(|(txid, raw, _)| *txid == s.txid && *raw == s.raw_hex)
+        };
+        assert!(will_broadcast(&mut w));
+
+        // Mined in block 201, which both the scan and the transparent state have.
+        let change_address = p.change_address.clone().unwrap();
+        let mut change = node_utxo(&w, &change_address, &s.txid, p.change, 201);
+        change.output_index = 1;
+        let sent = || tx_info(&s.txid, Some(201), false);
+        let t = fetch(201, vec![change], vec![coin_tx.clone(), sent()]);
+        let out = round(
+            &w,
+            201,
+            Some(Ok(t)),
+            Some(scan_at(&w, 201, vec![], vec![sent()])),
+            Some(HashSet::new()),
+        );
+        w.finish_sync(out).unwrap();
+
+        // A reorg replaces block 201: the coin is unspent again, and the payment is in no
+        // block and not in the node's mempool.
+        let mut st = scan_at(&w, 202, vec![], vec![]);
+        st.txs.remove(&s.txid);
+        let t = fetch(202, vec![coin.clone()], vec![coin_tx.clone()]);
+        let out = round(&w, 202, Some(Ok(t)), Some(st), Some(HashSet::new()));
+        w.finish_sync(out).unwrap();
+        assert!(will_broadcast(&mut w), "the next round broadcasts it again");
+        assert!(w.spendable_coins().is_empty(), "its coin stays locked");
+    }
+
+    /// A shielded payment above the money supply (21 million ZMR), or payments that add up to
+    /// more, are refused before they are added to the fee, which overflows: a panic in a debug
+    /// build (the exchange `serve` takes any u64 amount from its JSON-RPC) and in a release
+    /// build a wrapped sum, so that the preview shows a total the transaction cannot carry.
+    #[test]
+    fn shielded_payments_above_the_supply_are_refused() {
+        use crate::shield::{PlannedPayment, Recipient};
+        use zcash_protocol::value::MAX_MONEY;
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let w = wallet_before_nu2(dir.path());
+        let ua = w.unified_address().unwrap().address;
+        let notes = [orchard_note(1, 100_000_000, 100)];
+        let pay = |amounts: &[u64]| {
+            amounts
+                .iter()
+                .map(|a| PlannedPayment {
+                    recipient: Recipient::Orchard {
+                        address: ua.clone(),
+                        memo_hex: String::new(),
+                    },
+                    amount: *a,
+                })
+                .collect::<Vec<_>>()
+        };
+        for amounts in [
+            vec![u64::MAX / 2 + 1, u64::MAX / 2 + 1],
+            vec![u64::MAX],
+            vec![MAX_MONEY + 1],
+        ] {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                w.select_shielded_payments(&[], &[], &notes, pay(&amounts))
+            }));
+            assert!(
+                matches!(r, Ok(Err(WalletError::InvalidAmount(_)))),
+                "{amounts:?}: {:?}",
+                r.map(|p| p.map(|p| p.paid()))
+            );
+        }
+        crate::params::set_regtest_nu1_height(None);
+        crate::params::set_regtest_nu2_height(None);
     }
 }

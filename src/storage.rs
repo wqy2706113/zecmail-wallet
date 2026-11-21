@@ -91,6 +91,18 @@ fn aad(h: &Header) -> Vec<u8> {
 
 /// Encrypts `plaintext` and atomically writes it to `path`.
 pub fn write_encrypted(path: &Path, network: Network, passphrase: &str, plaintext: &[u8]) -> Result<()> {
+    write_encrypted_as(path, network, passphrase, plaintext, VERSION)
+}
+
+/// As [`write_encrypted`], with `version` in the header: tests write older releases' files
+/// with it.
+pub(crate) fn write_encrypted_as(
+    path: &Path,
+    network: Network,
+    passphrase: &str,
+    plaintext: &[u8],
+    version: u32,
+) -> Result<()> {
     let mut rng = rand::rngs::OsRng;
     let mut salt = [0u8; 16];
     rng.fill_bytes(&mut salt);
@@ -99,7 +111,7 @@ pub fn write_encrypted(path: &Path, network: Network, passphrase: &str, plaintex
     let (m, t, p) = kdf_defaults();
     let header = Header {
         format: FORMAT.into(),
-        version: VERSION,
+        version,
         network,
         kdf: KdfParams { alg: "argon2id".into(), m_cost_kib: m, t_cost: t, p_cost: p, salt: B64.encode(salt) },
         nonce: B64.encode(nonce),
@@ -236,5 +248,96 @@ mod tests {
         // Changing the header network must fail authentication.
         fs::write(&p, raw.replace("\"Regtest\"", "\"Testnet\"")).unwrap();
         assert!(matches!(read_encrypted(&p, "pw"), Err(WalletError::WrongPassphrase)));
+    }
+
+    /// A file this version cannot read is refused before any key is derived from it: another
+    /// format, a version outside `MIN_VERSION..=VERSION`, an unknown or weakened KDF, a bad
+    /// nonce or ciphertext. Header fields that pass those checks are authenticated.
+    #[test]
+    fn unreadable_files_are_refused() {
+        use serde_json::Value;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("w.wallet");
+        assert!(matches!(
+            read_encrypted(&p, "pw"),
+            Err(WalletError::FileNotFound(_))
+        ));
+        for v in [0, VERSION + 1] {
+            write_encrypted_as(&p, Network::Regtest, "pw", b"x", v).unwrap();
+            assert!(
+                matches!(read_encrypted(&p, "pw"), Err(WalletError::UnsupportedWalletVersion(n)) if n == v),
+                "version {v}"
+            );
+        }
+        write_encrypted_as(&p, Network::Regtest, "pw", b"x", MIN_VERSION).unwrap();
+        let (_, v, pt) = read_encrypted_versioned(&p, "pw").unwrap();
+        assert_eq!((v, &pt[..]), (MIN_VERSION, &b"x"[..]));
+
+        write_encrypted(&p, Network::Regtest, "pw", b"x").unwrap();
+        let good: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        type Edit = fn(&mut Value);
+        let read_with = |f: Edit| {
+            let mut v = good.clone();
+            f(&mut v);
+            fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+            read_encrypted(&p, "pw")
+        };
+        let corrupt: [(&str, Edit); 7] = [
+            ("format", |v| v["format"] = "zcash-wallet".into()),
+            ("kdf", |v| v["kdf"]["alg"] = "scrypt".into()),
+            ("memory cost", |v| v["kdf"]["m_cost_kib"] = 1024.into()),
+            ("time cost", |v| v["kdf"]["t_cost"] = 0.into()),
+            ("salt", |v| v["kdf"]["salt"] = "not base64!".into()),
+            ("nonce", |v| v["nonce"] = B64.encode([0u8; 12]).into()),
+            ("ciphertext", |v| v["ciphertext"] = "not base64!".into()),
+        ];
+        for (what, f) in corrupt {
+            assert!(
+                matches!(read_with(f), Err(WalletError::CorruptWalletFile(_))),
+                "{what}"
+            );
+        }
+        let tampered: [(&str, Edit); 3] = [
+            ("memory cost", |v| {
+                v["kdf"]["m_cost_kib"] = (16 * 1024).into()
+            }),
+            ("salt", |v| v["kdf"]["salt"] = B64.encode([7u8; 16]).into()),
+            ("nonce", |v| v["nonce"] = B64.encode([7u8; 24]).into()),
+        ];
+        for (what, f) in tampered {
+            assert!(
+                matches!(read_with(f), Err(WalletError::WrongPassphrase)),
+                "{what}"
+            );
+        }
+        fs::write(&p, b"not json").unwrap();
+        assert!(matches!(
+            read_encrypted(&p, "pw"),
+            Err(WalletError::CorruptWalletFile(_))
+        ));
+    }
+
+    /// A write replaces the whole file, leaves no temporary file next to it and, on Unix,
+    /// gives the file to its owner only.
+    #[test]
+    fn atomic_write_replaces_the_file_and_leaves_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("new-dir").join("w.wallet");
+        atomic_write(&p, b"the first, longer contents").unwrap();
+        atomic_write(&p, b"second").unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"second");
+        let names: Vec<_> = fs::read_dir(p.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["w.wallet"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 }

@@ -663,6 +663,10 @@ pub fn plan_with(
             Plan { amount: total - fee, inputs: coins, to, change: None, fee, dust_to_fee: 0 }
         }
         Amount::Exact(amount) => {
+            // Above the supply no transaction can carry it, and adding the fee could overflow.
+            if amount > zcash_protocol::value::MAX_MONEY {
+                return Err(WalletError::InvalidAmount(format!("{amount} zats is more than the money supply")));
+            }
             if amount < DUST {
                 return Err(WalletError::AmountBelowDust { amount, dust: DUST });
             }

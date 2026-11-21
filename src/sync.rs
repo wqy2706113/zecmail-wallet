@@ -458,4 +458,128 @@ mod tests {
         let h = Some(Health { height: Some(90), peers: Some(4), synced: Some(false), network_height: Some(120) });
         assert!(not_synced(send_gate(net, m, &state(Some(90), 90), Some(&view(90, Some(4), h)), 1000)));
     }
+
+    /// `probe` refuses a node on another network, or one that signs under other rules, before
+    /// the wallet uses anything it says: the chain name, the genesis block (Regtest or not),
+    /// NU1 or NU2 at other heights than the wallet's on the Testnet, a next-block branch id
+    /// other than the wallet's. Regtest takes its NU1 and NU2 heights from the node. Only
+    /// connected peers count.
+    #[test]
+    fn probe_refuses_a_node_under_other_rules() {
+        use crate::params::{
+            branch_id_for, REGTEST_GENESIS_HASH, TESTNET_NU1_HEIGHT, TESTNET_NU2_HEIGHT,
+            ZECNERO_NU2_BRANCH_ID,
+        };
+        use crate::rpc::tests::fake_node;
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let tip = TESTNET_NU1_HEIGHT + 100;
+        let next = format!(
+            "{:08x}",
+            u32::from(branch_id_for(Network::Testnet, tip + 1))
+        );
+        let answer = |result: Value| {
+            (
+                200,
+                json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string(),
+            )
+        };
+        let info = |chain: &str, nu1: u32, nu2: u32, next: &str| {
+            answer(json!({
+                "chain": chain,
+                "blocks": tip,
+                "bestblockhash": "ab".repeat(32),
+                "upgrades": {
+                    "02524d5a": {"activationheight": nu1},
+                    "03524D5A": {"activationheight": nu2},
+                },
+                "consensus": {"nextblock": next},
+            }))
+        };
+        let genesis = |h: &str| answer(json!(h));
+        let testnet_genesis = "00".repeat(32);
+        let peers = answer(json!([
+            {"connection_state": "connected"},
+            {"connection_state": "connecting"},
+            {}
+        ]));
+        let probe_with = |net: Network, answers: Vec<(u16, String)>| {
+            let cfg = RpcConfig {
+                url: fake_node(answers),
+                cookie_path: None,
+                timeout_secs: 15,
+                mode: NodeMode::OwnNode,
+            };
+            probe(&Rpc::new(cfg).unwrap(), net, true)
+        };
+        let testnet = |chain: &str, nu1: u32, nu2: u32, next: &str, g: &str| {
+            probe_with(
+                Network::Testnet,
+                vec![info(chain, nu1, nu2, next), genesis(g), peers.clone()],
+            )
+        };
+        let (nu1, nu2) = (TESTNET_NU1_HEIGHT, TESTNET_NU2_HEIGHT);
+
+        let p = testnet("test", nu1, nu2, &next, &testnet_genesis).unwrap();
+        assert_eq!(
+            (p.view.tip, p.view.peers, p.chain.as_str()),
+            (tip, Some(2), "test")
+        );
+
+        let mismatch = |r: Result<Probe>| matches!(r, Err(WalletError::NodeNetworkMismatch { .. }));
+        assert!(mismatch(testnet("main", nu1, nu2, &next, &testnet_genesis)));
+        assert!(mismatch(testnet(
+            "test",
+            nu1,
+            nu2,
+            &next,
+            REGTEST_GENESIS_HASH
+        )));
+        assert!(mismatch(probe_with(
+            Network::Regtest,
+            vec![info("test", nu1, nu2, &next), genesis(&testnet_genesis)]
+        )));
+
+        let other_rules = |r: Result<Probe>| matches!(r, Err(WalletError::Internal(m)) if m.contains("update the wallet or the node"));
+        assert!(other_rules(testnet(
+            "test",
+            nu1 + 1,
+            nu2,
+            &next,
+            &testnet_genesis
+        )));
+        assert!(other_rules(testnet(
+            "test",
+            nu1,
+            nu2 - 1,
+            &next,
+            &testnet_genesis
+        )));
+        assert!(other_rules(testnet(
+            "test",
+            nu1,
+            nu2,
+            "01524d5a",
+            &testnet_genesis
+        )));
+
+        let regtest_next = format!("{ZECNERO_NU2_BRANCH_ID:08x}");
+        let p = probe_with(
+            Network::Regtest,
+            vec![
+                info("test", 7, 9, &regtest_next),
+                genesis(REGTEST_GENESIS_HASH),
+                answer(json!([])),
+            ],
+        )
+        .unwrap();
+        assert_eq!(p.view.peers, Some(0));
+        assert_eq!(
+            (Network::Regtest.nu1_height(), Network::Regtest.nu2_height()),
+            (Some(7), Some(9))
+        );
+        crate::params::set_regtest_nu1_height(None);
+        crate::params::set_regtest_nu2_height(None);
+    }
 }
