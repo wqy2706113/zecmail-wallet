@@ -176,11 +176,10 @@ fn builder(
     )
 }
 
-/// The ZIP-317 fee of a transaction of this shape, with Sapling and Orchard padding counted
-/// exactly as zcash_primitives' `Builder::get_fee` counts it (`build` checks the two agree).
-pub fn zip317_fee(network: Network, target: u32, shape: &Shape) -> Result<u64> {
-    use zcash_primitives::transaction::fees::transparent::InputSize;
-    use zcash_primitives::transaction::fees::FeeRule as _;
+/// Sapling outputs and Orchard actions of a transaction of this shape once padded, as
+/// zcash_primitives' builder pads them: a bundle with a spend gets at least two outputs or
+/// actions, the dummies indistinguishable from real ones.
+fn padded(network: Network, target: u32, shape: &Shape) -> Result<(usize, usize)> {
     let e = |x: &str| WalletError::Internal(format!("fee: {x}"));
     let sapling_out = sapling::builder::BundleType::DEFAULT
         .num_outputs(shape.sapling_spends, shape.sapling_outputs)
@@ -194,6 +193,15 @@ pub fn zip317_fee(network: Network, target: u32, shape: &Shape) -> Result<u64> {
     let orchard_actions = orchard::builder::BundleType::DEFAULT
         .num_actions(version.default_flags(), shape.orchard_spends, shape.orchard_outputs)
         .map_err(e)?;
+    Ok((sapling_out, orchard_actions))
+}
+
+/// The ZIP-317 fee of a transaction of this shape, with Sapling and Orchard padding counted
+/// exactly as zcash_primitives' `Builder::get_fee` counts it (`build` checks the two agree).
+pub fn zip317_fee(network: Network, target: u32, shape: &Shape) -> Result<u64> {
+    use zcash_primitives::transaction::fees::transparent::InputSize;
+    use zcash_primitives::transaction::fees::FeeRule as _;
+    let (sapling_out, orchard_actions) = padded(network, target, shape)?;
     let fee = FeeRule::standard()
         .fee_required(
             &network.params(),
@@ -207,6 +215,40 @@ pub fn zip317_fee(network: Network, target: u32, shape: &Shape) -> Result<u64> {
         )
         .map_err(|x| WalletError::Internal(format!("fee: {x:?}")))?;
     Ok(fee.into_u64())
+}
+
+/// zecnerod's largest transaction (zebra-chain `MAX_BLOCK_BYTES`), in bytes. Its RPC server
+/// takes a request body of twice that plus 1,024 bytes: one such transaction as hex.
+pub const MAX_TX_BYTES: u64 = 2_000_000;
+
+/// An upper bound on the size of a v5 transaction of this shape, in bytes, padded as
+/// [`zip317_fee`] pads it (Zcash protocol specification section 7.1, transaction encoding).
+/// An Orchard action is about 3.2 KB with its share of the proof, so Orchard spends are what
+/// make a transaction large.
+pub fn estimated_size(network: Network, target: u32, shape: &Shape) -> Result<u64> {
+    // Header, counts, value balances, anchors, flags and binding signatures, with room to spare.
+    const FIXED: u64 = 512;
+    const T_INPUT: u64 = crate::tx::P2PKH_INPUT_SIZE;
+    const T_OUTPUT: u64 = crate::tx::P2PKH_OUTPUT_SIZE;
+    // cv, nullifier and rk (32 bytes each), the Groth16 proof (192) and spendAuthSig (64).
+    const SAPLING_SPEND: u64 = 352;
+    // cv, cmu and the ephemeral key (32 each), the two ciphertexts (580 + 80), the proof (192).
+    const SAPLING_OUTPUT: u64 = 948;
+    // cv, nullifier, rk, cmx and the ephemeral key (32 each), the ciphertexts (580 + 80) and
+    // spendAuthSig (64), plus the action's share of the Halo 2 proof (2,720 + 2,272 per action).
+    const ORCHARD_ACTION: u64 = 884 + 2_272;
+    const ORCHARD_PROOF: u64 = 2_720;
+    let (sapling_out, orchard_actions) = padded(network, target, shape)?;
+    let orchard = match orchard_actions as u64 {
+        0 => 0,
+        n => ORCHARD_PROOF + n * ORCHARD_ACTION,
+    };
+    Ok(FIXED
+        + shape.t_inputs as u64 * T_INPUT
+        + shape.t_outputs as u64 * T_OUTPUT
+        + shape.sapling_spends as u64 * SAPLING_SPEND
+        + sapling_out as u64 * SAPLING_OUTPUT
+        + orchard)
 }
 
 fn memo_of(memo_hex: &str) -> Result<MemoBytes> {
@@ -659,6 +701,15 @@ mod tests {
                     continue;
                 }
                 let built = built.unwrap();
+                // The size estimate is an upper bound, and a close one.
+                let shape = Shape {
+                    t_inputs: 1,
+                    sapling_outputs: usize::from(pool == Pool::Sapling),
+                    orchard_outputs: usize::from(pool == Pool::Orchard),
+                    ..Default::default()
+                };
+                let (len, est) = (built.raw.len() as u64, estimated_size(net, target, &shape).unwrap());
+                assert!(len <= est && est < len + 1024, "{net} {target}: {len} bytes, estimated {est}");
                 let tx = Transaction::read(&built.raw[..], BranchId::Nu6).unwrap();
                 assert_eq!(
                     tx.version(),
@@ -717,5 +768,43 @@ mod tests {
             "{:?}",
             built.err()
         );
+    }
+
+    /// Orchard spends are what make a transaction large: about 3.2 KB each with their share of
+    /// the proof. The largest move or send the wallet makes (150 notes) stays far below
+    /// zecnerod's largest transaction, 2,000,000 bytes.
+    #[test]
+    fn size_estimate_per_note() {
+        let (net, nu2) = (Network::Testnet, TESTNET_NU2_HEIGHT);
+        let orchard = |n| {
+            estimated_size(
+                net,
+                nu2,
+                &Shape {
+                    orchard_spends: n,
+                    orchard_outputs: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(orchard(11) - orchard(10), 884 + 2_272);
+        // Padding: a bundle has at least two actions.
+        assert_eq!(orchard(0), orchard(1));
+        assert_eq!(orchard(1), orchard(2));
+        let most = orchard(crate::tx::MAX_INPUTS);
+        assert!(most > 450_000 && most < 500_000, "{most}");
+        assert!(most < MAX_TX_BYTES);
+        let sapling = estimated_size(
+            net,
+            nu2 - 1,
+            &Shape {
+                sapling_spends: crate::tx::MAX_INPUTS,
+                orchard_outputs: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(sapling > 50_000 && sapling < 70_000, "{sapling}");
     }
 }

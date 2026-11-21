@@ -50,6 +50,10 @@ pub enum WalletError {
     /// The node (usually the public one) is rate-limiting this wallet; try again shortly.
     #[error("node busy: {0}")]
     NodeBusy(String),
+    /// The node, or a proxy in front of it, refused the request as too large (HTTP 413): the
+    /// transaction never reached it. Fewer notes per transaction get through.
+    #[error("transaction too large for this node: {0}")]
+    TooLarge(String),
     #[error("node URL must use https (http only on 127.0.0.1/localhost/[::1]): {0}")]
     InvalidNodeUrl(String),
     #[error("there is no public node for {0} yet; use your own node")]
@@ -115,6 +119,7 @@ impl WalletError {
             PreviewStale(_) => "PreviewStale",
             NodeUnreachable(_) => "NodeUnreachable",
             NodeBusy(_) => "NodeBusy",
+            TooLarge(_) => "TooLarge",
             InvalidNodeUrl(_) => "InvalidNodeUrl",
             NoPublicNode(_) => "NoPublicNode",
             NotSynced(_) => "NotSynced",

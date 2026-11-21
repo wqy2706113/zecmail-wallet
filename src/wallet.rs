@@ -406,6 +406,9 @@ pub struct Wallet {
     /// Exclusive lock on `<wallet>.lock`, held while this Wallet exists.
     _lock: std::fs::File,
     previews: HashMap<String, PreviewState>,
+    /// Session-only: inputs of one pool that one transaction spends at most; `tx::MAX_INPUTS`
+    /// until a node refuses a transaction as too large (`halve_input_cap`).
+    input_cap: usize,
 }
 
 pub(crate) fn now() -> u64 {
@@ -697,6 +700,7 @@ impl Wallet {
             force_orchard_only: false,
             _lock: lock,
             previews: HashMap::new(),
+            input_cap: tx::MAX_INPUTS,
         };
         w.rebuild_keys()?;
         Ok(w)
@@ -2013,7 +2017,7 @@ impl Wallet {
         let mut coins: Vec<Coin> =
             self.spendable_coins().into_iter().filter(|c| from.as_ref().is_none_or(|f| &c.address == f)).collect();
         coins.sort_by(|a, b| b.value.cmp(&a.value).then(a.outpoint_key().cmp(&b.outpoint_key())));
-        coins.truncate(tx::MAX_INPUTS);
+        coins.truncate(self.input_cap);
         if coins.is_empty() {
             return Err(WalletError::InsufficientFunds { needed: 1, spendable: 0 });
         }
@@ -2149,8 +2153,44 @@ impl Wallet {
         self.make_shielded_preview(&own, plan, "move", true)
     }
 
-    /// The plan of `preview_move_to_orchard` for the next block, over `notes`: the largest
-    /// `tx::MAX_INPUTS` of them into one Orchard output, less the ZIP-317 fee.
+    /// Inputs of one pool that one transaction spends at most in this session.
+    pub fn input_cap(&self) -> usize {
+        self.input_cap
+    }
+
+    /// Halves [`Wallet::input_cap`] after a node refused a transaction as too large
+    /// (`WalletError::TooLarge`, HTTP 413: it never reached the node), so the next preview spends
+    /// fewer inputs. Returns the new cap, or None when it is already 1. Session-only.
+    pub fn halve_input_cap(&mut self) -> Option<usize> {
+        if self.input_cap <= 1 {
+            return None;
+        }
+        self.input_cap /= 2;
+        Some(self.input_cap)
+    }
+
+    /// How many of `available` inputs one transaction takes: at most the session's input cap,
+    /// and few enough that `shape(n)` stays within zecnerod's largest transaction by
+    /// [`crate::shield::estimated_size`].
+    fn inputs_that_fit(
+        &self,
+        available: usize,
+        target: u32,
+        shape: impl Fn(usize) -> crate::shield::Shape,
+    ) -> Result<usize> {
+        let mut n = available.min(self.input_cap);
+        while n > 1
+            && crate::shield::estimated_size(self.data.network, target, &shape(n))?
+                > crate::shield::MAX_TX_BYTES
+        {
+            n -= 1;
+        }
+        Ok(n)
+    }
+
+    /// The plan of `preview_move_to_orchard` for the next block, over `notes`: the largest of
+    /// them that one transaction takes ([`Wallet::input_cap`], and the size of the largest
+    /// transaction) into one Orchard output, less the ZIP-317 fee.
     fn move_plan(
         &self,
         mut notes: Vec<crate::sapling::NoteRec>,
@@ -2166,7 +2206,13 @@ impl Wallet {
             return Err(self.refuse_orchard_before_nu1("moving to Orchard"));
         }
         notes.sort_by(|a, b| b.value.cmp(&a.value).then(a.nullifier.cmp(&b.nullifier)));
-        notes.truncate(tx::MAX_INPUTS);
+        let target = self.chain_tip() + 1;
+        let fit = self.inputs_that_fit(notes.len(), target, |n| crate::shield::Shape {
+            sapling_spends: n,
+            orchard_outputs: 1,
+            ..Default::default()
+        })?;
+        notes.truncate(fit);
         if notes.is_empty() {
             return Err(WalletError::InsufficientFunds {
                 needed: 1,
@@ -2174,7 +2220,6 @@ impl Wallet {
             });
         }
         let total: u64 = notes.iter().map(|n| n.value).sum();
-        let target = self.chain_tip() + 1;
         let shape = crate::shield::Shape {
             sapling_spends: notes.len(),
             orchard_outputs: 1,
@@ -2253,7 +2298,7 @@ impl Wallet {
             })
             .collect();
         coins.sort_by(|a, b| b.value.cmp(&a.value).then(a.outpoint_key().cmp(&b.outpoint_key())));
-        coins.truncate(max_inputs.clamp(1, tx::MAX_INPUTS));
+        coins.truncate(max_inputs.clamp(1, self.input_cap));
         if coins.is_empty() {
             return Err(WalletError::InsufficientFunds { needed: 1, spendable: 0 });
         }
@@ -2407,13 +2452,13 @@ impl Wallet {
         let orchard_first = pays_orchard && !pays_sapling;
         let mut cs = coins.to_vec();
         cs.sort_by(|a, b| b.value.cmp(&a.value).then(a.outpoint_key().cmp(&b.outpoint_key())));
-        cs.truncate(tx::MAX_INPUTS);
+        cs.truncate(self.input_cap);
         let mut ns = notes.to_vec();
         ns.sort_by(|a, b| b.value.cmp(&a.value).then(a.nullifier.cmp(&b.nullifier)));
-        ns.truncate(tx::MAX_INPUTS);
+        ns.truncate(self.input_cap);
         let mut os = onotes.to_vec();
         os.sort_by(|a, b| b.value.cmp(&a.value).then(a.nullifier.cmp(&b.nullifier)));
-        os.truncate(tx::MAX_INPUTS);
+        os.truncate(self.input_cap);
         let available: u64 = cs.iter().map(|c| c.value).sum::<u64>()
             + ns.iter().map(|n| n.value).sum::<u64>()
             + os.iter().map(|n| n.value).sum::<u64>();
@@ -2779,12 +2824,12 @@ impl Wallet {
     }
 
     /// Applies the outcome of [`SignedTransaction::send`]: a transaction the node
-    /// definitely rejected (a JSON-RPC error) is dropped from pending so its inputs are free
-    /// again. Any other outcome keeps it pending: it may have reached the network, and
+    /// definitely rejected (a JSON-RPC error), or that never reached it (HTTP 413, too large),
+    /// is dropped from pending so its inputs are free again. Any other outcome keeps it pending: it may have reached the network, and
     /// later syncs settle it (mined, or expired and not in the mempool) and broadcast it again
     /// while the node has dropped it. API v3.
     pub fn record_broadcast(&mut self, signed: &SignedTransaction, result: &Result<String>) -> Result<()> {
-        if let Err(WalletError::Rpc { .. }) = result {
+        if let Err(WalletError::Rpc { .. } | WalletError::TooLarge(_)) = result {
             self.data.pending.retain(|p| p.txid != signed.txid);
             self.save()?;
         } else if self.keep_for_rebroadcast(signed) {
@@ -3506,9 +3551,18 @@ mod tests {
                 n
             })
             .collect();
-        let plan = w.move_plan(many).unwrap();
+        let plan = w.move_plan(many.clone()).unwrap();
         assert_eq!(plan.notes.len(), tx::MAX_INPUTS);
         assert!(plan.notes.iter().all(|k| k.value > 100_003));
+        // After a node refused a move as too large (HTTP 413): half as many notes, down to one.
+        assert_eq!(w.input_cap(), tx::MAX_INPUTS);
+        assert_eq!(w.halve_input_cap(), Some(75));
+        let plan = w.move_plan(many.clone()).unwrap();
+        assert_eq!(plan.notes.len(), 75);
+        assert!(plan.notes.iter().all(|k| k.value > 100_003 + 75));
+        let caps: Vec<_> = std::iter::from_fn(|| w.halve_input_cap()).collect();
+        assert_eq!(caps, [37, 18, 9, 4, 2, 1]);
+        assert_eq!(w.move_plan(many).unwrap().notes.len(), 1);
         // Nothing to move, or worth less than the fee.
         assert!(matches!(
             w.move_plan(vec![]),
@@ -3769,6 +3823,10 @@ mod tests {
             message: "refused".into(),
         };
         w.record_broadcast(&c, &Err(refused)).unwrap();
+        // Refused as too large (HTTP 413) before it reached the node: dropped, inputs free.
+        let d = sign(&mut w);
+        w.record_broadcast(&d, &Err(WalletError::TooLarge("HTTP 413".into())))
+            .unwrap();
         assert_eq!(
             for_sync(&mut w),
             [
