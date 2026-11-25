@@ -238,14 +238,14 @@ EOF
 ./zecnerod --config ~/.config/zecnero/zecnerod.toml start
 ```
 
-If you already run a node from the mining guide, add the `[rpc]` section to its config instead: without it the node opens no RPC port and the wallet cannot reach it. The node writes its cookie to `~/.cache/zebra/.cookie`, which is where the wallet looks by default. Then create the wallet with `new --node own`, or switch an existing one with `--node own balance`.
+If you already run a node from the mining guide, add the `[rpc]` section to its config instead: without it the node opens no RPC port and the wallet cannot reach it. The node writes its cookie to `~/.cache/zecnerod/.cookie` (`~/.cache/zebra/.cookie` when an older install created that folder and `~/.cache/zecnerod` does not exist), which is where the wallet looks by default. Then create the wallet with `new --node own`, or switch an existing one with `--node own balance`.
 
 `status` shows `synced: true` when the node reports a tip and has at least one connected peer. It never uses the node's `verificationprogress`, which is estimated from the clock and the 75-second block target and stays below 1.0 whenever blocks come slower than that.
 
 On Windows, the node runs in WSL2 and `zecnero-wallet.exe` runs in PowerShell. Pass the cookie through the WSL share once; it is saved in the wallet file:
 
 ```powershell
-.\zecnero-wallet.exe --cookie \\wsl.localhost\Ubuntu-22.04\home\you\.cache\zebra\.cookie new
+.\zecnero-wallet.exe --cookie \\wsl.localhost\Ubuntu-22.04\home\you\.cache\zecnerod\.cookie new
 ```
 
 Replace `Ubuntu-22.04` with your distro name (`wsl -l`) and `you` with your WSL user name.
@@ -331,7 +331,7 @@ This is a full-node wallet: there is no light server. Everything comes from a ze
 | Default node for a new wallet | public node | your own node | your own node |
 | Own node RPC URL | `http://127.0.0.1:18732` | `http://127.0.0.1:18732` | `http://127.0.0.1:8732` |
 
-The default cookie path is zecnerod's default: `~/.cache/zebra/.cookie` on Linux, `%LOCALAPPDATA%\zebra\.cookie` on Windows. `--node`, `--node-url`, `--rpc-url` and `--cookie` are saved in the wallet file when you pass them. Wallet files from before the node setting existed keep using your own node.
+The default cookie path is zecnerod's default: `~/.cache/zecnerod/.cookie` on Linux, `%LOCALAPPDATA%\zecnerod\.cookie` on Windows, or the same file in a `zebra` folder there when an older install created that folder and the `zecnerod` one does not exist. `--node`, `--node-url`, `--rpc-url` and `--cookie` are saved in the wallet file when you pass them. Wallet files from before the node setting existed keep using your own node.
 
 Sending waits until the wallet has scanned exactly to the node's tip, its transparent balance is from that tip, and the node has peers. It never goes by the node's time-based `verificationprogress`.
 

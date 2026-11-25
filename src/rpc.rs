@@ -89,13 +89,26 @@ fn default_timeout() -> u64 {
     15
 }
 
+/// zecnerod's default cache directory under `base`, where it writes its RPC cookie (zebra-chain
+/// `common::cache_dir_in`): `zecnerod`, or `zebra` when only that directory of an older install
+/// exists.
+fn node_cache_dir_in(base: &std::path::Path) -> PathBuf {
+    let current = base.join("zecnerod");
+    let legacy = base.join("zebra");
+    if !current.exists() && legacy.is_dir() {
+        legacy
+    } else {
+        current
+    }
+}
+
 impl RpcConfig {
     /// zecnerod on this computer at the network's default RPC port, with zecnerod's
-    /// default cookie file (`dirs::cache_dir()/zebra/.cookie`).
+    /// default cookie file (`.cookie` in `node_cache_dir_in` of `dirs::cache_dir()`).
     pub fn default_for(network: Network) -> RpcConfig {
         RpcConfig {
             url: format!("http://127.0.0.1:{}", network.default_rpc_port()),
-            cookie_path: dirs::cache_dir().map(|d| d.join("zebra").join(".cookie")),
+            cookie_path: dirs::cache_dir().map(|d| node_cache_dir_in(&d).join(".cookie")),
             timeout_secs: default_timeout(),
             mode: NodeMode::OwnNode,
         }

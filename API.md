@@ -44,7 +44,8 @@ pub struct RpcConfig {
     pub timeout_secs: u64,               // default 15
 }
 impl RpcConfig { pub fn default_for(network: Network) -> RpcConfig; }
-// Testnet: http://127.0.0.1:18732, ~/.cache/zebra/.cookie (Linux) / %LOCALAPPDATA%\zebra\.cookie (Windows)
+// Testnet: http://127.0.0.1:18732, ~/.cache/zecnerod/.cookie (Linux) / %LOCALAPPDATA%\zecnerod\.cookie (Windows),
+// or .cookie in the cache's zebra folder when only that folder of an older install exists
 // (the defaults zecnerod itself uses when cookie_dir is not configured)
 
 /// Returned exactly once by create(). Zeroized on drop. Show it, then drop it.
