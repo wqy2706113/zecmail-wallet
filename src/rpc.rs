@@ -665,6 +665,39 @@ pub(crate) mod tests {
         url
     }
 
+    /// A node on 127.0.0.1 that answers every request, one per connection, with
+    /// `answer(request body)` (HTTP status, body), for answers that depend on the request: the
+    /// ids of a batch, or which transaction was asked for.
+    pub(crate) fn fake_node_with(
+        mut answer: impl FnMut(Value) -> (u16, String) + Send + 'static,
+    ) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(s) = s else { return };
+                let mut r = BufReader::new(s);
+                let (mut line, mut len) = (String::new(), 0);
+                while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; len];
+                let _ = r.read_exact(&mut body);
+                let (status, body) = answer(serde_json::from_slice(&body).unwrap_or(Value::Null));
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = r.get_mut().write_all((head + &body).as_bytes());
+            }
+        });
+        url
+    }
+
     /// HTTP 413, from nginx (an HTML page) or zecnero-gateway (JSON), is `TooLarge`: the
     /// transaction never reached the node. The gateway's "busy" 503, answered before it forwards
     /// anything, is retried even for sendrawtransaction.

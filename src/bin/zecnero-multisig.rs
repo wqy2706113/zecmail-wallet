@@ -497,7 +497,12 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             let last = Some(multisig::multisig_expiry(network, target, *expiry_blocks)).filter(|e| *e != 0);
             let plan = multisig::plan_with(network, target, &ms, &utxos, to_d, amount, change_d, cli.shielded_only, last)?;
             // Re-check the chosen coins against fresh data (value, script, coinbase flag).
-            let fresh = multisig::fetch_utxos(&rpc, network, from, tip, true)?;
+            let spent: Vec<(&str, u32)> = plan
+                .inputs
+                .iter()
+                .map(|u| (u.txid.as_str(), u.vout))
+                .collect();
+            let fresh = multisig::fetch_inputs(&rpc, network, from, tip, &spent)?;
             for u in &plan.inputs {
                 if !fresh.iter().any(|f| f == u) {
                     return Err(WalletError::PreviewStale(format!("{}:{} changed on the node", u.txid, u.vout)));
@@ -636,7 +641,9 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                     p.expiry_height
                 )));
             }
-            let utxos = multisig::fetch_utxos(&rpc, p.network, &p.multisig.address, tip, true)?;
+            let spent: Vec<(&str, u32)> =
+                p.inputs.iter().map(|i| (i.txid.as_str(), i.vout)).collect();
+            let utxos = multisig::fetch_inputs(&rpc, p.network, &p.multisig.address, tip, &spent)?;
             for i in &p.inputs {
                 match utxos.iter().find(|u| u.txid == i.txid && u.vout == i.vout) {
                     Some(u) if u.value == i.value && u.mature() => {}

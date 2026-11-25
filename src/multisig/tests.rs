@@ -1555,6 +1555,116 @@ fn utxos_are_checked_against_their_transactions() {
     }
 }
 
+/// `create` and `broadcast` check the coins they spend against transactions fetched fresh from
+/// the node. They fetch the transactions of those coins only: the founder address gains 1,152
+/// coinbase outputs a day, and a fresh fetch of all of them made each create and broadcast
+/// slower as the address filled. 500 coins in 500 transactions, a 2-input plan: 2 fetches.
+#[test]
+fn fresh_fetch_asks_only_for_the_spent_inputs() {
+    use crate::rpc::tests::fake_node_with;
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let _g = crate::params::REGTEST_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    crate::params::set_regtest_nu1_height(None);
+    let ms = ms_123();
+    let addr = ms.address(NET);
+    let p2sh = hex::encode(ms.script_pubkey());
+    let key = crate::keys::parse_wif(NET, "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA")
+        .unwrap();
+    let from = crate::keys::address_of(NET, &key);
+    let to = parse_destination(NET, &addr).unwrap();
+    let txs: HashMap<String, String> = (0..500u32)
+        .map(|i| {
+            let c = crate::tx::Coin {
+                txid: format!("{:064x}", i + 1),
+                vout: 0,
+                value: 100_000_000,
+                address: from.clone(),
+                height: 5,
+            };
+            let plan = crate::tx::select(&[c], 50_000_000).unwrap();
+            let paid = crate::tx::build_and_sign(NET, 200, 240, &plan, &to, Some([9; 20]), &|a| {
+                (a == from).then_some(key)
+            })
+            .unwrap();
+            (paid.txid, hex::encode(&paid.raw))
+        })
+        .collect();
+    let listed: Vec<Value> = txs
+        .keys()
+        .map(|t| json!({"address": addr, "txid": t, "outputIndex": 0, "script": p2sh, "satoshis": 50_000_000, "height": 150}))
+        .collect();
+    let utxos: Vec<Utxo> = listed
+        .iter()
+        .map(|u| Utxo {
+            txid: u["txid"].as_str().unwrap().to_string(),
+            vout: 0,
+            value: 50_000_000,
+            height: 150,
+            confirmations: 100,
+            coinbase: false,
+        })
+        .collect();
+    let fetched = Arc::new(AtomicUsize::new(0));
+    let url = {
+        let fetched = fetched.clone();
+        fake_node_with(move |req| {
+            let answer = |r: &Value| {
+                let result = match r["method"].as_str() {
+                    Some("getaddressutxos") => json!(listed),
+                    Some("getrawtransaction") => {
+                        fetched.fetch_add(1, Ordering::Relaxed);
+                        json!({"hex": txs[r["params"][0].as_str().unwrap()]})
+                    }
+                    m => panic!("unexpected call {m:?}"),
+                };
+                json!({"jsonrpc": "2.0", "id": r["id"], "result": result})
+            };
+            let body = match &req {
+                Value::Array(batch) => Value::Array(batch.iter().map(answer).collect()),
+                r => answer(r),
+            };
+            (200, body.to_string())
+        })
+    };
+    let rpc = Rpc::new(crate::rpc::RpcConfig::custom(&url).unwrap()).unwrap();
+    let change = Dest::parse(NET, &addr).unwrap();
+    let p = plan(
+        NET,
+        250,
+        &ms,
+        &utxos,
+        t_dest(NET, 7),
+        Amount::Exact(80_000_000),
+        change,
+    )
+    .unwrap();
+    assert_eq!(p.inputs.len(), 2);
+
+    let spent: Vec<(&str, u32)> = p.inputs.iter().map(|u| (u.txid.as_str(), u.vout)).collect();
+    let mut fresh = fetch_inputs(&rpc, NET, &addr, 249, &spent).unwrap();
+    let mut want = p.inputs.clone();
+    fresh.sort_by(|a, b| a.txid.cmp(&b.txid));
+    want.sort_by(|a, b| a.txid.cmp(&b.txid));
+    assert_eq!(fresh, want);
+    assert!(
+        fetched.load(Ordering::Relaxed) <= 2,
+        "{} transactions fetched",
+        fetched.load(Ordering::Relaxed)
+    );
+
+    // A coin the node no longer lists is left out, without a fetch.
+    fetched.store(0, Ordering::Relaxed);
+    let gone = "ff".repeat(32);
+    assert!(fetch_inputs(&rpc, NET, &addr, 249, &[(gone.as_str(), 0)])
+        .unwrap()
+        .is_empty());
+    assert_eq!(fetched.load(Ordering::Relaxed), 0);
+}
+
 /// A spend above the money supply (21 million ZMR) is refused before it is added to the fee
 /// and the dust limit, which overflows (a panic in a debug build, a wrapped sum in a release
 /// one). The CLI's `parse_amount` keeps to the supply; `plan` is library API.

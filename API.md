@@ -801,3 +801,10 @@ Otherwise `WalletError::NotSynced(reason)`.
   - An HTTP 503 whose JSON error message starts with "busy" is `NodeBusy` and is retried, also
     for `sendrawtransaction`: zecnero-gateway answers it before it forwards anything (its caps on
     requests in flight, or a full queue for the node).
+- v4.5, also (2026-11-25, zecnero-multisig), additive:
+  - `multisig::fetch_inputs(rpc, network, address, tip, &[(txid, vout)]) -> Result<Vec<Utxo>>`:
+    those of the outpoints that are unspent outputs of the address, checked as `fetch_utxos`
+    checks them against transactions fetched fresh from the node, fetching only their
+    transactions. `create` and `broadcast` check the inputs they spend with it: before, each
+    fetched the transaction of every coin at the address (the founder address gains 1,152 a
+    day).

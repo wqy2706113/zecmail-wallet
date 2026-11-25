@@ -378,8 +378,33 @@ pub fn node_tip(rpc: &Rpc, network: Network) -> Result<u32> {
 }
 
 /// The unspent outputs of `address` with their coinbase flag and confirmations. `fresh`
-/// skips the local cache (used for the inputs that are about to be spent).
+/// skips the local cache.
 pub fn fetch_utxos(rpc: &Rpc, network: Network, address: &str, tip: u32, fresh: bool) -> Result<Vec<Utxo>> {
+    utxos_of(rpc, network, address, tip, fresh, None)
+}
+
+/// The unspent outputs of `address` among `outpoints` (txid, vout), checked as `fetch_utxos`
+/// checks them, against transactions fetched fresh from the node (used for the inputs that are
+/// about to be spent). Only their transactions are fetched, so the check does not grow with
+/// the address's other coins: the founder address gains 1,152 a day.
+pub fn fetch_inputs(
+    rpc: &Rpc,
+    network: Network,
+    address: &str,
+    tip: u32,
+    outpoints: &[(&str, u32)],
+) -> Result<Vec<Utxo>> {
+    utxos_of(rpc, network, address, tip, true, Some(outpoints))
+}
+
+fn utxos_of(
+    rpc: &Rpc,
+    network: Network,
+    address: &str,
+    tip: u32,
+    fresh: bool,
+    only: Option<&[(&str, u32)]>,
+) -> Result<Vec<Utxo>> {
     let want_script = match parse_destination(network, address)? {
         Destination::P2sh(h) => {
             let mut s = vec![0xa9, 0x14];
@@ -389,7 +414,11 @@ pub fn fetch_utxos(rpc: &Rpc, network: Network, address: &str, tip: u32, fresh: 
         }
         Destination::P2pkh(h) => crate::tx::p2pkh_script(&h),
     };
-    let nodes = rpc.address_utxos(&[address.to_string()])?;
+    let mut nodes = rpc.address_utxos(&[address.to_string()])?;
+    if let Some(only) = only {
+        let only: BTreeSet<(&str, u32)> = only.iter().copied().collect();
+        nodes.retain(|u| only.contains(&(u.txid.as_str(), u.output_index)));
+    }
     let mut cache = if fresh { HashMap::new() } else { load_cache(network) };
     let missing: Vec<String> = {
         let mut s = BTreeSet::new();
