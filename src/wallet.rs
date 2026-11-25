@@ -2789,7 +2789,11 @@ impl Wallet {
                 let (Some(skeys), Some(okeys)) = (&self.sapling_keys, &self.orchard_keys) else {
                     return Err(WalletError::WatchOnly("no spending key".into()));
                 };
-                let prover = crate::sapling::load_prover()?;
+                // Only Sapling spends and outputs need the Sapling parameters, which a wallet
+                // without them downloads: an Orchard payment, as every one on Mainnet is, does not.
+                let prover = plan_uses_sapling(&plan)
+                    .then(crate::sapling::load_prover)
+                    .transpose()?;
                 let keys = &self.keys;
                 let built = crate::shield::build(
                     self.data.network,
@@ -2804,7 +2808,7 @@ impl Wallet {
                     skeys,
                     okeys,
                     &|a: &str| keys.get(a).map(|k| k.sk),
-                    &prover,
+                    prover.as_ref(),
                 )?;
                 let p = PendingTx {
                     txid: built.txid.clone(),

@@ -266,7 +266,9 @@ pub fn orchard_receiver(network: Network, address: &str) -> Result<orchard::Addr
 /// Builds, proves, signs and verifies a transaction that touches a shielded pool.
 /// `sapling_allowed` is false where the network has no Sapling (Mainnet, Orchard only, or a
 /// Regtest node with `orchard_only`): a plan with a Sapling spend or output is refused, and
-/// so is a built transaction that carries a Sapling bundle.
+/// so is a built transaction that carries a Sapling bundle. `prover` (the Sapling
+/// parameters) is needed only for a plan with a Sapling spend or output; without one it may
+/// be None, so Orchard and transparent payments need no Sapling parameters.
 #[allow(clippy::too_many_arguments)]
 pub fn build(
     network: Network,
@@ -281,7 +283,7 @@ pub fn build(
     keys: &SaplingKeys,
     okeys: &OrchardKeys,
     t_key_for: &dyn Fn(&str) -> Option<SecretKey>,
-    prover: &zcash_proofs::prover::LocalTxProver,
+    prover: Option<&zcash_proofs::prover::LocalTxProver>,
 ) -> Result<Built> {
     let in_total: u64 = plan.t_inputs.iter().map(|c| c.value).sum::<u64>()
         + plan.notes.iter().map(|n| n.value).sum::<u64>()
@@ -310,6 +312,11 @@ pub fn build(
         return Err(WalletError::OrchardOnly(format!(
             "a transaction with Sapling notes expiring at block {expiry} could be mined where the network is Orchard only"
         )));
+    }
+    if (shape.sapling_spends > 0 || shape.sapling_outputs > 0) && prover.is_none() {
+        return Err(WalletError::Internal(
+            "a Sapling spend or output needs the Sapling parameters".into(),
+        ));
     }
     let mut b = builder(network, target, anchor, orchard_anchor)?.with_expiry_height(BlockHeight::from_u32(expiry));
     let mut signing = TransparentSigningSet::new();
@@ -402,17 +409,28 @@ pub fn build(
     if lib_fee != plan.fee {
         return Err(WalletError::Internal(format!("fee {} differs from ZIP-317 fee {lib_fee}", plan.fee)));
     }
-    let res = b
-        .build(
+    let xsks = [keys.xsk.clone(), keys.xsk_internal.clone()];
+    let res = match prover {
+        Some(p) => b.build(
             &signing,
-            &[keys.xsk.clone(), keys.xsk_internal.clone()],
+            &xsks,
             &[okeys.ask()],
             rand::rngs::OsRng,
-            prover,
-            prover,
+            p,
+            p,
             &FeeRule::standard(),
-        )
-        .map_err(|e| WalletError::Internal(format!("build: {e:?}")))?;
+        ),
+        None => b.build(
+            &signing,
+            &xsks,
+            &[okeys.ask()],
+            rand::rngs::OsRng,
+            &NoSaplingProver,
+            &NoSaplingProver,
+            &FeeRule::standard(),
+        ),
+    }
+    .map_err(|e| WalletError::Internal(format!("build: {e:?}")))?;
     let tx = res.transaction();
     let mut raw = Vec::new();
     tx.write(&mut raw)?;
@@ -421,6 +439,62 @@ pub fn build(
     }
     verify(network, target, sapling_allowed, &raw, plan, keys, okeys)?;
     Ok(Built { txid: tx.txid().to_string(), raw, expiry_height: u32::from(tx.expiry_height()) })
+}
+
+/// The Sapling prover of a build with no Sapling spends or outputs. zcash_primitives'
+/// builder takes a prover for every build but uses it only to prove a Sapling bundle, and a
+/// transaction without Sapling spends or outputs has none, so no method here is ever called.
+struct NoSaplingProver;
+
+impl sapling::prover::SpendProver for NoSaplingProver {
+    type Proof = std::convert::Infallible;
+
+    fn prepare_circuit(
+        _: sapling::ProofGenerationKey,
+        _: sapling::Diversifier,
+        _: sapling::Rseed,
+        _: sapling::value::NoteValue,
+        _: jubjub::Fr,
+        _: sapling::value::ValueCommitTrapdoor,
+        _: jubjub::Base,
+        _: sapling::MerklePath,
+    ) -> Option<sapling::circuit::Spend> {
+        None
+    }
+
+    fn create_proof<R: rand::RngCore>(&self, _: sapling::circuit::Spend, _: &mut R) -> Self::Proof {
+        unreachable!("a build without Sapling spends proves none")
+    }
+
+    fn encode_proof(proof: Self::Proof) -> sapling::bundle::GrothProofBytes {
+        match proof {}
+    }
+}
+
+impl sapling::prover::OutputProver for NoSaplingProver {
+    type Proof = std::convert::Infallible;
+
+    fn prepare_circuit(
+        _: &sapling::keys::EphemeralSecretKey,
+        _: sapling::PaymentAddress,
+        _: jubjub::Fr,
+        _: sapling::value::NoteValue,
+        _: sapling::value::ValueCommitTrapdoor,
+    ) -> sapling::circuit::Output {
+        unreachable!("a build without Sapling outputs proves none")
+    }
+
+    fn create_proof<R: rand::RngCore>(
+        &self,
+        _: sapling::circuit::Output,
+        _: &mut R,
+    ) -> Self::Proof {
+        unreachable!("a build without Sapling outputs proves none")
+    }
+
+    fn encode_proof(proof: Self::Proof) -> sapling::bundle::GrothProofBytes {
+        match proof {}
+    }
 }
 
 /// Re-reads the transaction and checks it pays exactly the plan: transparent outputs by
@@ -691,7 +765,7 @@ mod tests {
                     &keys,
                     &okeys,
                     &key_for,
-                    &prover,
+                    Some(&prover),
                 );
                 if pool == Pool::Sapling && !sapling_allowed {
                     assert!(
@@ -761,13 +835,66 @@ mod tests {
             &SaplingKeys::from_seed(net, &[4; 64]),
             &crate::orchard_pool::OrchardKeys::from_seed(net, &[4; 64]).unwrap(),
             &key_for,
-            &prover,
+            Some(&prover),
         );
         assert!(
             matches!(built, Err(WalletError::OrchardOnly(_))),
             "{:?}",
             built.err()
         );
+    }
+
+    /// Orchard and transparent payments, every payment on Mainnet, build without the Sapling
+    /// prover, so they need no Sapling parameters (a wallet without them downloads 51 MB from
+    /// the Zecnero mirror): an Orchard shield on Mainnet and on the Testnet before NU2, where
+    /// Sapling is still allowed. A Sapling shield without the prover is refused, not built.
+    #[test]
+    fn orchard_builds_need_no_sapling_prover() {
+        let nu2 = TESTNET_NU2_HEIGHT;
+        let cases = [
+            (Network::Mainnet, 1, Pool::Orchard),
+            (Network::Testnet, nu2 - 1, Pool::Orchard),
+            (Network::Testnet, nu2 - 1, Pool::Sapling),
+        ];
+        for (net, target, pool) in cases {
+            let sk = SecretKey::from_slice(&[9; 32]).unwrap();
+            let coin = Coin {
+                txid: "11".repeat(32),
+                vout: 0,
+                value: 100_000_000,
+                address: crate::keys::address_of(net, &sk),
+                height: 1,
+            };
+            let key_for = |a: &str| (a == coin.address).then_some(sk);
+            let built = build(
+                net,
+                target,
+                expiry_for(net, target, false).unwrap(),
+                net.sapling_allowed_at(target),
+                &shield_plan(net, target, pool, &coin),
+                &[],
+                sapling::Anchor::empty_tree(),
+                &[],
+                orchard::Anchor::empty_tree(),
+                &SaplingKeys::from_seed(net, &[4; 64]),
+                &crate::orchard_pool::OrchardKeys::from_seed(net, &[4; 64]).unwrap(),
+                &key_for,
+                None,
+            );
+            if pool == Pool::Sapling {
+                assert!(
+                    matches!(built, Err(WalletError::Internal(ref m)) if m.contains("Sapling parameters")),
+                    "{net} {target}: {:?}",
+                    built.err()
+                );
+                continue;
+            }
+            let tx = Transaction::read(&built.unwrap().raw[..], BranchId::Nu6).unwrap();
+            assert!(
+                tx.sapling_bundle().is_none() && tx.orchard_bundle().is_some(),
+                "{net} {target}"
+            );
+        }
     }
 
     /// Orchard spends are what make a transaction large: about 3.2 KB each with their share of

@@ -808,3 +808,8 @@ Otherwise `WalletError::NotSynced(reason)`.
     transactions. `create` and `broadcast` check the inputs they spend with it: before, each
     fetched the transaction of every coin at the address (the founder address gains 1,152 a
     day).
+- v4.5, also (2026-11-25), behaviour change: `sign_send` loads the Sapling parameters
+  (`sapling::load_prover`, which downloads them from the Zecnero mirror when none are found)
+  only for a plan with a Sapling spend or output. Orchard and transparent payments, every
+  payment on Mainnet, never read or download them. `shield::build` takes the prover as
+  `Option<&LocalTxProver>`; None with a Sapling spend or output is `Internal`.
