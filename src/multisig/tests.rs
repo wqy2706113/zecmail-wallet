@@ -637,6 +637,33 @@ fn orchard_recv(d: &Dest) -> orchard::Address {
     }
 }
 
+/// A Mainnet founder spend pays a unified address's Orchard receiver (Mainnet is Orchard
+/// only). The receiver of the Orchard-only Mainnet vector of ZIP 316 (zcash-test-vectors
+/// `unified_address.py`, `u1ddnjsdcp…`), re-encoded under Zecnero's Mainnet HRP `nu`, is
+/// `Dest::Orchard` with that receiver; the vector's own Zcash encoding is refused.
+#[test]
+fn mainnet_orchard_destination_parses() {
+    use zcash_address::unified::{self, Encoding};
+    const RECEIVER: [u8; 43] = [
+        0xe3, 0x40, 0x63, 0x65, 0x42, 0xec, 0xe1, 0xc8, 0x12, 0x85, 0xed, 0x4e, 0xab, 0x44, 0x8a,
+        0xdb, 0xb5, 0xa8, 0xc0, 0xf4, 0xd3, 0x86, 0xee, 0xff, 0x33, 0x7e, 0x88, 0xe6, 0x91, 0x5f,
+        0x6c, 0x3e, 0xc1, 0xb6, 0xea, 0x83, 0x5a, 0x88, 0xd5, 0x66, 0x12, 0xd2, 0xbd,
+    ];
+    let ua = unified::Address::try_from_items(vec![unified::Receiver::Orchard(RECEIVER)])
+        .unwrap()
+        .encode(&zcash_protocol::consensus::NetworkType::Main);
+    assert!(ua.starts_with("nu1"), "{ua}");
+    match Dest::parse(Network::Mainnet, &ua) {
+        Ok(Dest::Orchard { address, recv }) => {
+            assert_eq!(address, ua);
+            assert_eq!(recv.to_raw_address_bytes(), RECEIVER);
+        }
+        other => panic!("{ua}: {other:?}"),
+    }
+    let zcash = "u1ddnjsdcpm36r6aq79n3s68shjweksnmwtdltrh046s8m6xcws9ygyawalxx8n6hg6vegk0wh8zjnafxgh6msppjsljvyt0ynece3lvm0";
+    assert!(Dest::parse(Network::Mainnet, zcash).is_err());
+}
+
 /// The ZIP-317 fee zcash_primitives' `Builder` computes for P2SH inputs `inputs` and Orchard
 /// outputs of the given values.
 fn builder_fee(
