@@ -91,15 +91,27 @@ fn default_timeout() -> u64 {
 
 /// zecnerod's default cache directory under `base`, where it writes its RPC cookie (zebra-chain
 /// `common::cache_dir_in`): `zecnerod`, or `zebra` when only that directory of an older install
-/// exists.
+/// exists and it holds no Mainnet data.
 fn node_cache_dir_in(base: &std::path::Path) -> PathBuf {
     let current = base.join("zecnerod");
     let legacy = base.join("zebra");
-    if !current.exists() && legacy.is_dir() {
+    if !current.exists() && legacy.is_dir() && !holds_mainnet_data(&legacy) {
         legacy
     } else {
         current
     }
+}
+
+/// Whether `dir` holds a Mainnet state database or peer cache (zebra-chain
+/// `common::holds_mainnet_data`). Zecnero nodes used a `zebra` directory only before Mainnet
+/// existed, so one that does belongs to a Zcash Zebra node.
+fn holds_mainnet_data(dir: &std::path::Path) -> bool {
+    let mainnet_state = std::fs::read_dir(dir.join("state")).is_ok_and(|versions| {
+        versions
+            .flatten()
+            .any(|v| v.path().join("mainnet").exists())
+    });
+    mainnet_state || dir.join("network").join("mainnet.peers").exists()
 }
 
 impl RpcConfig {
@@ -599,6 +611,30 @@ pub(crate) mod tests {
         let mut o = RpcConfig::default_for(Network::Regtest);
         o.cookie_path = Some(ck);
         assert!(Rpc::new(o).unwrap().auth_header(false).unwrap().is_some());
+    }
+
+    /// A `zebra` cache directory that holds Mainnet data belongs to a Zcash Zebra node, which
+    /// zecnerod leaves alone (zebra-chain `common::cache_dir_in`): `--node own` must not send
+    /// that node's cookie. A Zecnero Testnet node from before the rename keeps its directory.
+    #[test]
+    fn a_zcash_zebra_directory_is_not_zecnerods() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(base.path().join("zebra/state/v28/mainnet")).unwrap();
+        assert_eq!(node_cache_dir_in(base.path()), base.path().join("zecnerod"));
+
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(base.path().join("zebra/network")).unwrap();
+        std::fs::write(base.path().join("zebra/network/mainnet.peers"), b"").unwrap();
+        assert_eq!(node_cache_dir_in(base.path()), base.path().join("zecnerod"));
+
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(base.path().join("zebra/state/v28/testnet")).unwrap();
+        assert_eq!(node_cache_dir_in(base.path()), base.path().join("zebra"));
+
+        // A file named `zebra` is not an install.
+        let base = tempfile::tempdir().unwrap();
+        std::fs::write(base.path().join("zebra"), b"").unwrap();
+        assert_eq!(node_cache_dir_in(base.path()), base.path().join("zecnerod"));
     }
 
     /// A node on 127.0.0.1 that answers one request per connection with the next of `answers`
