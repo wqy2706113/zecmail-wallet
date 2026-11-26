@@ -600,7 +600,7 @@ fn branch_ids_and_expiry_across_nu2() {
 }
 
 /// Mainnet is Orchard only from block 1 and signs under the vendored schedule's branch id
-/// (NU1 or NU2 from block 1, never the Genesis branch). This tool pays Sapling and
+/// (NU2 from block 1, `params::check_mainnet_branch`). This tool pays Sapling and
 /// transparent addresses only, so `create` refuses a Mainnet spend to Sapling at any tip.
 #[test]
 fn mainnet_spends_to_sapling_are_refused() {

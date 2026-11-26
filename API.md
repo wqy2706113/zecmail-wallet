@@ -813,3 +813,7 @@ Otherwise `WalletError::NotSynced(reason)`.
   only for a plan with a Sapling spend or output. Orchard and transparent payments, every
   payment on Mainnet, never read or download them. `shield::build` takes the prover as
   `Option<&LocalTxProver>`; None with a Sapling spend or output is `Internal`.
+- v4.5, also (2026-11-25), behaviour change: `params::check_linked_constants` refuses a build
+  whose vendored schedule does not start Mainnet under NU2 (0x03524D5A, Zecnero spec §6,
+  2026.1.2). Before, it also took NU1's 0x02524D5A (v4.4), so a build against an older
+  zecnerod tree (founder/gate-v1, the 0.3.2 kit's) ran and signed Mainnet spends for NU1.
