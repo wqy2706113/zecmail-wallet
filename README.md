@@ -5,7 +5,7 @@ Command-line wallet and Rust library for Zecnero (ZMR). It holds your keys, scan
 Every Zecnero payment is shielded. Transparent outputs exist only in mining rewards, which must be shielded before they can be spent. Mainnet enforces this from block 1. The testnet enforces it from its network upgrade (NU1). Mainnet is also Orchard only: no Mainnet transaction can pay a Sapling address, so payments go to unified addresses (`nu1…`) with an Orchard receiver. The testnet becomes Orchard only at its network upgrade NU2: from then no transaction can spend or pay Sapling, so move any Sapling balance to Orchard before NU2 with `move-to-orchard`.
 
 [![License: MIT OR Apache-2.0](docs/badges/license.svg)](#license)
-[![Release 0.4.1](docs/badges/release.svg)](https://zecnero.org/wallets)
+[![Release 0.4.2](docs/badges/release.svg)](https://zecnero.org/wallets)
 [![Status: testnet beta](docs/badges/testnet-beta.svg)](#status)
 
 Each command is followed by what it printed.
@@ -128,7 +128,7 @@ These were recorded with 0.3.2 on a local Regtest node with NU1 from block 1 (a 
 
 ## Download
 
-Release pages: [zecnero.org/wallets](https://zecnero.org/wallets). Files for 0.4.1, the recommended release, are at <https://downloads.zecnero.org/wallet-v0.4.1/>:
+Release pages: [zecnero.org/wallets](https://zecnero.org/wallets). Files for 0.4.2, the recommended release, are at <https://downloads.zecnero.org/wallet-v0.4.2/>:
 
 | File | What |
 |---|---|
@@ -139,20 +139,22 @@ Release pages: [zecnero.org/wallets](https://zecnero.org/wallets). Files for 0.4
 
 The desktop wallet for Windows is [zecnero-wallet-gui](https://gitlab.com/zecnero/zecnero-wallet-gui).
 
-**Coming from 0.4.0.** 0.4.1 changes `zecnero-multisig`, the founder multisig tool, which is not in these files: it can now pay an Orchard unified address, with Orchard change, and `create` takes no more coins than the 0.01 ZMR fee cap pays for (99 to a shielded address). In the library, a passphrase change that fails to save now keeps the old passphrase. The `zecnero-wallet` command works as in 0.4.0, which keeps working. Files for 0.4.0 stay at <https://downloads.zecnero.org/wallet-v0.4.0/>.
+**Coming from 0.4.1.** 0.4.2 brings together 0.4.1 and the wallet fixes made since 0.4.0, with those of a review before the Mainnet release. A send stays pending until its block is 20 blocks deep: if a reorganization removes the block, the wallet broadcasts the send again instead of showing its coins as spendable. The balance counts a pending send's change once. A transaction too large for the node (HTTP 413) frees its coins at once, and `send`, `sweep`, `shield` and `move-to-orchard` try again with fewer coins; `serve` records such a withdrawal as rejected and spends fewer coins on the next one. Amounts above the money supply are refused. `--node own` reads zecnerod's cookie where a new install writes it (`~/.cache/zecnerod/.cookie`) and never a Zcash Zebra node's. Orchard and transparent payments, every Mainnet payment among them, no longer load or download the Sapling parameters. A build that would sign Mainnet under any branch but NU2's (`0x03524D5A`) refuses to run. In `zecnero-multisig`, `create` and `broadcast` fetch only the transactions of the coins they spend. Files for 0.4.1 stay at <https://downloads.zecnero.org/wallet-v0.4.1/>.
 
-**Coming from 0.3.2.** 0.4.1, like 0.4.0, replaces 0.3.2 as the recommended release, for the Testnet's network upgrade NU2. NU2 changes the consensus branch id to `0x03524D5A` and makes the Testnet Orchard only: from NU2 no transaction can spend or pay Sapling. Wallets older than 0.4.0 stop sending at NU2. Before NU2, run `zecnero-wallet move-to-orchard` to move any Sapling balance into your Orchard address: Sapling notes left at NU2 can never be spent (`balance` shows them as frozen). 0.4.1 opens 0.3.x wallet files as they are. Files for 0.3.2 stay at <https://downloads.zecnero.org/wallet-v0.3.2/>.
+**Coming from 0.4.0.** 0.4.2 also has 0.4.1's changes: `zecnero-multisig`, the founder multisig tool, which is not in these files, can pay an Orchard unified address, with Orchard change, and `create` takes no more coins than the 0.01 ZMR fee cap pays for (99 to a shielded address). In the library, a passphrase change that fails to save keeps the old passphrase. Files for 0.4.0 stay at <https://downloads.zecnero.org/wallet-v0.4.0/>.
 
-**Coming from 0.2.2.** 0.4.1, like 0.3.2, replaces 0.2.2. It adds Orchard, unified addresses and the exchange tooling, and shields mined coins into Orchard by default. It uses wallet file format 2, which 0.2.2 cannot open. The first time it opens a 0.2.x wallet, it copies the file unchanged to `<wallet file>.v1.bak` (for example `testnet.wallet.v1.bak`, next to `testnet.wallet`), rewrites the wallet file in format 2 and scans the shielded pools again from the wallet's birthday. It does not replace a `.v1.bak` that already exists. To go back to 0.2.2, close the wallet and copy the `.v1.bak` file over the wallet file. Files for 0.2.2 stay at <https://downloads.zecnero.org/wallet-v0.2.2/>.
+**Coming from 0.3.2.** 0.4.2, like 0.4.0, replaces 0.3.2 as the recommended release, for the Testnet's network upgrade NU2. NU2 changes the consensus branch id to `0x03524D5A` and makes the Testnet Orchard only: from NU2 no transaction can spend or pay Sapling. Wallets older than 0.4.0 stop sending at NU2. Before NU2, run `zecnero-wallet move-to-orchard` to move any Sapling balance into your Orchard address: Sapling notes left at NU2 can never be spent (`balance` shows them as frozen). 0.4.2 opens 0.3.x wallet files as they are. Files for 0.3.2 stay at <https://downloads.zecnero.org/wallet-v0.3.2/>.
+
+**Coming from 0.2.2.** 0.4.2, like 0.3.2, replaces 0.2.2. It adds Orchard, unified addresses and the exchange tooling, and shields mined coins into Orchard by default. It uses wallet file format 2, which 0.2.2 cannot open. The first time it opens a 0.2.x wallet, it copies the file unchanged to `<wallet file>.v1.bak` (for example `testnet.wallet.v1.bak`, next to `testnet.wallet`), rewrites the wallet file in format 2 and scans the shielded pools again from the wallet's birthday. It does not replace a `.v1.bak` that already exists. To go back to 0.2.2, close the wallet and copy the `.v1.bak` file over the wallet file. Files for 0.2.2 stay at <https://downloads.zecnero.org/wallet-v0.2.2/>.
 
 Check the signature before you run anything. The release key fingerprint is `FFFC 8AC0 2BF7 B4B4 50B4 3B1F 6532 09A3 44E7 5767`. Compare it by eye with what gpg prints; gpg says "Good signature" for any key you have imported.
 
 Linux:
 
 ```sh
-curl -fLO https://downloads.zecnero.org/wallet-v0.4.1/zecnero-wallet-linux-x86_64
-curl -fLO https://downloads.zecnero.org/wallet-v0.4.1/SHA256SUMS
-curl -fLO https://downloads.zecnero.org/wallet-v0.4.1/SHA256SUMS.asc
+curl -fLO https://downloads.zecnero.org/wallet-v0.4.2/zecnero-wallet-linux-x86_64
+curl -fLO https://downloads.zecnero.org/wallet-v0.4.2/SHA256SUMS
+curl -fLO https://downloads.zecnero.org/wallet-v0.4.2/SHA256SUMS.asc
 curl -fsSL https://zecnero.org/zecnero.asc | gpg --import
 gpg --fingerprint 653209A344E75767
 gpg --verify SHA256SUMS.asc SHA256SUMS
@@ -165,7 +167,7 @@ chmod +x zecnero-wallet-linux-x86_64
 Windows (PowerShell, with [Gpg4win](https://www.gpg4win.org/) installed):
 
 ```powershell
-$base = "https://downloads.zecnero.org/wallet-v0.4.1"
+$base = "https://downloads.zecnero.org/wallet-v0.4.2"
 foreach ($f in "zecnero-wallet.exe", "SHA256SUMS", "SHA256SUMS.asc") { curl.exe -fLO "$base/$f" }
 curl.exe -fLO https://zecnero.org/zecnero.asc
 $gpg = "C:\Program Files\GnuPG\bin\gpg.exe"

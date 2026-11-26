@@ -1,5 +1,53 @@
 # zecnero-wallet status
 
+## 0.4.2 (0.4.1 and the main line's November fixes; pre-release review fixes)
+
+Released: [CONFIRM]. Wallet main 4eb80d1 (fixes since 0.4.0 that no release had) with 0.4.1
+(4417fe3) merged, and the fixes of the pre-release review of 2026-11-25; API v4.5. Build against
+zecnerod rc/mainnet-v2 (ad9f7b25a at the review): the wallet uses only its vendored
+zcash_protocol, which starts Mainnet under NU2, and refuses to run against a tree that does not.
+
+From the main line (not in 0.4.1):
+- A pending send settles only once its block is final (20 deep). A reorg that removes the block
+  leaves it pending with its inputs locked, and a sync broadcasts it again: zecnerod does not
+  take back into its mempool a transaction it has seen mined. Before, a send was dropped once
+  mined, and after such a reorg the payment was in no block and no mempool while its coins
+  showed as spendable again.
+- The balance counts a pending send's change once (before: twice, for a block or more).
+- A transaction too large for the node (HTTP 413, from nginx or zecnero-gateway) is
+  `WalletError::TooLarge`: the send is dropped and its inputs are free at once; `send`, `sweep`,
+  `shield` and `move-to-orchard` halve the input cap and try again, down to one input. The
+  exchange records such a withdrawal or shield as rejected, not pending, and halves the input
+  cap for the rest of the `serve` session.
+- Transparent sends and sweeps keep to the input cap. Coin selection, shielded sends and
+  `zecnero-multisig` refuse an amount above the money supply.
+
+Review fixes (2026-11-25):
+- 0.4.1 merged into the main line: `zecnero-multisig` pays Orchard (`sign --expect-to` required
+  on Mainnet) and takes no more inputs than the fee cap pays for; a passphrase change that fails
+  to save keeps the old passphrase. Main's money-supply check in `plan` stays.
+- `--node own` reads `<cache dir>/zecnerod/.cookie`, where zecnerod writes it, or the `zebra`
+  directory's cookie only for a Zecnero install from before the rename (one with Mainnet data
+  belongs to a Zcash Zebra node). Before, it read `<cache dir>/zebra/.cookie`, so
+  `--network mainnet`, whose default is the own node, failed on the cookie or sent a Zcash
+  node's (tests/own_node_cookie.rs, `a_zcash_zebra_directory_is_not_zecnerods`).
+- `zecnero-multisig` `create` and `broadcast` check only the inputs they spend
+  (`multisig::fetch_inputs`). Before, each fetched the transaction of every coin at the founder
+  address, which gains 1,152 a day (`fresh_fetch_asks_only_for_the_spent_inputs`).
+- `sign_send` loads the Sapling parameters only for a plan with a Sapling spend or output, so
+  Orchard and transparent payments, every Mainnet payment among them, never read or download
+  them. Before, a new install's first Mainnet shield or send downloaded 51 MB from the Zecnero
+  mirror, and failed offline (`orchard_builds_need_no_sapling_prover`).
+- `check_linked_constants` requires NU2's branch id (0x03524D5A) on Mainnet from block 1
+  (spec §6, 2026.1.2). Before, it also took NU1's, so a build against an older zecnerod tree
+  (founder/gate-v1, the 0.3.2 kit's) ran and signed for NU1 (`mainnet_signs_nu2_from_height_1`).
+- Regtest `regtest_orchard_reorg_under_a_note` follows the settle-once-final rule: the spend
+  whose block the reorg removes stays pending, is broadcast again and mined, and the balance is
+  exact then and once its block is 20 deep.
+- Release: when 0.4.2 is uploaded it becomes the recommended release in place of 0.4.1; the
+  README badge and download links name 0.4.2 already, so push this branch with the upload. The
+  published 0.4.1 (4417fe3) is an ancestor of this branch: check that again for the commit built.
+
 ## 0.4.1 (zecnero-multisig pays Orchard addresses, with Orchard change; two fixes)
 
 Released: [CONFIRM]. 0.4.0 with nu2/multisig-orchard 2bf43eb merged (section below) and two

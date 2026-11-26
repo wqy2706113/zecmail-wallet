@@ -1,6 +1,6 @@
 # zecnero-wallet library API (for the Tauri command layer)
 
-Status: **v4.5** (wallet 0.4.1, NU2 on the Testnet; multisig Orchard). The body below describes v1.3; every change since then is in the
+Status: **v4.5** (wallet 0.4.2, NU2 on the Testnet; multisig Orchard). The body below describes v1.3; every change since then is in the
 changelog at the bottom, and v3.0 there is the current contract for node modes, syncing and the
 send gate. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
 
