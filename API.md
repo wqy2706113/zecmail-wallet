@@ -1,6 +1,6 @@
 # zecnero-wallet library API (for the Tauri command layer)
 
-Status: **v4.4** (wallet 0.4.0, NU2 on the Testnet). The body below describes v1.3; every change since then is in the
+Status: **v4.5** (wallet 0.4.2, NU2 on the Testnet; multisig Orchard). The body below describes v1.3; every change since then is in the
 changelog at the bottom, and v3.0 there is the current contract for node modes, syncing and the
 send gate. Crate name `zecnero-wallet`, Rust path `zecnero_wallet`.
 
@@ -44,7 +44,8 @@ pub struct RpcConfig {
     pub timeout_secs: u64,               // default 15
 }
 impl RpcConfig { pub fn default_for(network: Network) -> RpcConfig; }
-// Testnet: http://127.0.0.1:18732, ~/.cache/zebra/.cookie (Linux) / %LOCALAPPDATA%\zebra\.cookie (Windows)
+// Testnet: http://127.0.0.1:18732, ~/.cache/zecnerod/.cookie (Linux) / %LOCALAPPDATA%\zecnerod\.cookie (Windows),
+// or .cookie in the cache's zebra folder when only that folder of an older install exists
 // (the defaults zecnerod itself uses when cookie_dir is not configured)
 
 /// Returned exactly once by create(). Zeroized on drop. Show it, then drop it.
@@ -743,7 +744,42 @@ Otherwise `WalletError::NotSynced(reason)`.
     broadcast it (`broadcast`, `record_broadcast` with any outcome but a node refusal, or an
     exchange withdrawal or shield): a transaction from `sign_send` that is never broadcast
     still never leaves the wallet. A send signed by an older wallet is not broadcast again.
-- v4.5 (2026-11-07, branch change/split-sends-by-size): **transactions too large for a node.**
+- v4.5 (wallet 0.4.1; on v4.4): **multisig spends pay Orchard.** A founder spend (P2SH
+  inputs) can pay an Orchard unified address, with Orchard change, wherever the network has
+  Orchard (from NU1): Mainnet, and the Testnet before and after NU2. The wallet API is unchanged.
+  - `multisig::Dest::Orchard { address, recv }`: `Dest::parse` takes a unified address and pays
+    its Orchard receiver; `Dest::{is_orchard, is_shielded}`. `multisig::check_orchard_allowed`
+    refuses Orchard before NU1. `multisig::zip317_fee` takes the number of Orchard outputs
+    (padded as the Orchard builder pads them).
+  - `create` builds the Orchard bundle online: one output per Orchard destination under a random
+    outgoing viewing key, padded to two actions, anchored at the empty tree's root (every spend
+    is a dummy); it makes the Halo2 proof (no parameter files) and the binding and dummy-spend
+    signatures over the ZIP-244 shielded sighash, as it does for Sapling. Offline signers sign
+    the transparent inputs only; each input's SIGHASH_ALL digest covers the Orchard actions.
+  - File format **version 2** (`multisig::PST_VERSION_ORCHARD`): written only when the spend
+    has an Orchard output; adds `pool: "orchard"` outputs and `orchard_ovk` (hex). Every other
+    spend is still written as version 1, field for field as 0.4.0 writes it (the informational
+    `summary` also names the branch id). Releases up to 0.4.0 refuse a version 2 file when
+    loading it ("unsupported format zecnero-multisig-pst version 2"); this release reads 1 and
+    2 and refuses other versions.
+  - `review` checks the Orchard bundle against the file: version and flags of the branch,
+    the empty-tree anchor, the action count the outputs need, every action that decrypts with
+    `orchard_ovk` to a nonzero value is a file output (receiver, value, empty memo), the value
+    balance is minus their sum, and the proof, binding and spend-authorization signatures
+    verify. `Review::orchard_receivers` (the receivers decrypted from the transaction),
+    `Review::pays(role, address)`, and `multisig::grouped(s, indent)` (groups of 8 characters).
+  - CLI: `sign --expect-to <address>` (required on Mainnet): the payment must go to that
+    address (its Orchard receiver, decrypted from the transaction); `--expect-change` compares
+    Orchard receivers the same way. `sign` and `inspect` show an Orchard destination and change
+    as the unified address and the decrypted receiver, in groups of 8 characters.
+  - Input selection (`create`, `--all` and `--amount`): at most the number of inputs whose
+    ZIP-317 fee with the spend's outputs is within the 0.01 ZMR cap: 100 with transparent
+    outputs only, 99 with a shielded output. `WalletError::TooManyInputs { max }` names that
+    number.
+  - `Wallet::change_passphrase`: when the save fails, the error is returned and the open wallet
+    keeps the old passphrase, so later saves of the session keep the file under it.
+- v4.5, also (2026-11-07, branch change/split-sends-by-size; after wallet 0.4.1):
+  **transactions too large for a node.**
   - `WalletError::TooLarge(String)` (`kind` "TooLarge"): the node, or a proxy in front of it,
     refused the request as too large (HTTP 413, an HTML page from nginx or JSON from
     zecnero-gateway). The transaction never reached the node, so `record_broadcast` drops the
@@ -765,3 +801,19 @@ Otherwise `WalletError::NotSynced(reason)`.
   - An HTTP 503 whose JSON error message starts with "busy" is `NodeBusy` and is retried, also
     for `sendrawtransaction`: zecnero-gateway answers it before it forwards anything (its caps on
     requests in flight, or a full queue for the node).
+- v4.5, also (2026-11-25, zecnero-multisig), additive:
+  - `multisig::fetch_inputs(rpc, network, address, tip, &[(txid, vout)]) -> Result<Vec<Utxo>>`:
+    those of the outpoints that are unspent outputs of the address, checked as `fetch_utxos`
+    checks them against transactions fetched fresh from the node, fetching only their
+    transactions. `create` and `broadcast` check the inputs they spend with it: before, each
+    fetched the transaction of every coin at the address (the founder address gains 1,152 a
+    day).
+- v4.5, also (2026-11-25), behaviour change: `sign_send` loads the Sapling parameters
+  (`sapling::load_prover`, which downloads them from the Zecnero mirror when none are found)
+  only for a plan with a Sapling spend or output. Orchard and transparent payments, every
+  payment on Mainnet, never read or download them. `shield::build` takes the prover as
+  `Option<&LocalTxProver>`; None with a Sapling spend or output is `Internal`.
+- v4.5, also (2026-11-25), behaviour change: `params::check_linked_constants` refuses a build
+  whose vendored schedule does not start Mainnet under NU2 (0x03524D5A, Zecnero spec §6,
+  2026.1.2). Before, it also took NU1's 0x02524D5A (v4.4), so a build against an older
+  zecnerod tree (founder/gate-v1, the 0.3.2 kit's) ran and signed Mainnet spends for NU1.

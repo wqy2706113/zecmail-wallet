@@ -208,7 +208,7 @@ fn regtest_orchard_reorg_under_a_note() {
     // A second note on top, so the rewound tree has to be rebuilt past the reorg point.
     let ua = m.unified_address().unwrap().address;
     let p = m.preview_send_shielded(&ua, 100_000_000, None).unwrap();
-    m.confirm_send(&p).unwrap();
+    let sent_p = m.confirm_send(&p).unwrap();
     mine(&rpc, 1, ELSEWHERE);
     mine(&rpc, 2, ELSEWHERE);
     let after_two = m.balance().unwrap();
@@ -227,23 +227,37 @@ fn regtest_orchard_reorg_under_a_note() {
     println!("after invalidating {h}: {gone:?}");
     assert_eq!(gone.orchard_spendable, 0, "the note's block is gone");
 
-    // Regrow. zecnerod returns the shield to its mempool, or the wallet shields again.
+    // Regrow. The shield is in the mempool again (that sync broadcast it again if zecnerod
+    // had not kept it).
     let mempool = rpc.raw_mempool().unwrap();
     println!("mempool after reorg: {mempool:?}");
     mine(&rpc, 4, ELSEWHERE);
-    let mut bal = m.balance().unwrap();
+    let bal = m.balance().unwrap();
     println!("after regrowth: {bal:?}");
-    if bal.coinbase_shield_only > 0 {
-        let s2 = m.preview_shield_to(Pool::Orchard).unwrap();
-        m.confirm_send(&s2).unwrap();
-        mine(&rpc, 1, ELSEWHERE);
-        bal = m.balance().unwrap();
-    }
-    // The dependent Orchard->Orchard spend may or may not have come back; either way the
-    // value is exact: the reward less the fees of what is on the chain now.
+    // The shield is mined again, but the Orchard->Orchard spend of its note was in a removed
+    // block too and is in no block or mempool. A send settles only once its block is final
+    // (REORG_DEPTH deep), so it is still pending: the note it spends stays locked, only its
+    // change counts, and this sync broadcasts it again.
+    let change = s.amount - 100_000_000 - p.fee;
+    assert_eq!(bal.coinbase_shield_only, 0);
+    assert_eq!((bal.orchard_spendable, bal.orchard_pending), (0, change));
+    let mempool = rpc.raw_mempool().unwrap();
+    assert!(mempool.contains(&sent_p.txid), "broadcast again");
+    // Mined again: exact, with each send on the chain once (the reward less both fees).
+    mine(&rpc, 1, ELSEWHERE);
+    let bal = m.balance().unwrap();
+    println!("spend mined again: {bal:?}");
     let spendable = bal.orchard_spendable;
-    assert!(spendable == s.amount || spendable == s.amount - p.fee, "{bal:?}");
-    assert_eq!((bal.coinbase_shield_only, bal.orchard_pending), (0, 0));
+    assert_eq!(spendable, s.amount - p.fee, "{bal:?}");
+    assert_eq!(bal.coinbase_shield_only, 0);
+    assert_eq!((bal.orchard_pending, bal.total), (0, spendable));
+    // Once its block is final the send settles; nothing moves.
+    let depth = zecnero_wallet::sapling::REORG_DEPTH;
+    mine(&rpc, depth, ELSEWHERE);
+    let fin = m.balance().unwrap();
+    println!("{depth} blocks deep: {fin:?}");
+    assert_eq!((fin.orchard_spendable, fin.orchard_pending), (spendable, 0));
+    assert_eq!(fin.total, spendable);
 
     // Spend after the reorg: proves the rewound tree and witnesses match the node's anchor.
     let z = m.sapling_address().unwrap().address;

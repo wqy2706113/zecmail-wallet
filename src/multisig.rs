@@ -2,11 +2,13 @@
 //! partially signed transaction file that co-signers pass around.
 //!
 //! How it fits together:
-//! - `create` builds the whole v5 transaction at once: transparent P2SH inputs, transparent
-//!   and Sapling outputs. Sapling outputs are proven and the Sapling binding signature is
-//!   made at this point, because they sign the ZIP-244 shielded sighash, which covers only
-//!   the effecting data. The transparent scriptSigs are left empty. The txid does not
-//!   depend on scriptSigs (ZIP-244), so it is final from here on.
+//! - `create` builds the whole v5 transaction at once: transparent P2SH inputs, transparent,
+//!   Sapling and Orchard outputs. Shielded outputs are proven and the Sapling and Orchard
+//!   binding signatures (and the signatures of Orchard's dummy spends) are made at this
+//!   point, because they sign the ZIP-244 shielded sighash, which covers only the effecting
+//!   data, and only the builder holds the randomness they need. The transparent scriptSigs
+//!   are left empty. The txid does not depend on scriptSigs (ZIP-244), so it is final from
+//!   here on.
 //! - Every signer re-reads the transaction, recomputes each input's ZIP-244 sighash
 //!   (SIGHASH_ALL: it commits to every input's value and scriptPubKey and to all outputs,
 //!   transparent and shielded), compares it with the stored one, and signs.
@@ -14,9 +16,10 @@
 //!   the redeem script's pubkey order, runs each input through a script interpreter, and
 //!   checks the txid and fee again.
 //!
-//! Sapling outputs are made with a random outgoing viewing key that is stored in the file,
-//! so that every signer can decrypt them and check that they pay the stated address and
-//! amount before signing.
+//! Sapling and Orchard outputs are made with random outgoing viewing keys that are stored in
+//! the file, so that every signer can decrypt them and check that they pay the stated
+//! address and amount before signing. A file with an Orchard output is format version 2;
+//! every other file is version 1, which older releases read.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -26,6 +29,8 @@ use secp256k1::{ecdsa::Signature, Message, PublicKey, Secp256k1, SecretKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use zcash_primitives::transaction::builder::cached_orchard_proving_key;
+use zcash_primitives::transaction::components::orchard::bundle_version_for_branch;
 use zcash_primitives::transaction::components::sapling::zip212_enforcement;
 use zcash_primitives::transaction::fees::transparent::InputSize;
 use zcash_primitives::transaction::fees::zip317::FeeRule;
@@ -51,10 +56,15 @@ pub mod ceremony;
 
 /// The `format` field of every file this module writes.
 pub const PST_FORMAT: &str = "zecnero-multisig-pst";
-/// The `version` field. Readers refuse other versions.
+/// The `version` field of a file without Orchard outputs, as 0.4.0 and earlier releases
+/// write and read it.
 pub const PST_VERSION: u32 = 1;
-/// Most inputs in one transaction. A 2-of-3 input counts as about 2 ZIP-317 actions, so
-/// 100 inputs cost 0.01 ZMR, which is the fee cap.
+/// The `version` field of a file with an Orchard output (`pool: "orchard"`, `orchard_ovk`).
+/// Releases that read only version 1 refuse it before checking anything else.
+pub const PST_VERSION_ORCHARD: u32 = 2;
+/// Most inputs in one transaction. A 2-of-3 input is 2 ZIP-317 logical actions, so 100
+/// inputs with transparent outputs cost 0.01 ZMR, which is the fee cap; a shielded output
+/// adds its padded actions, and then fewer inputs fit under the cap (`plan_with`).
 pub const MAX_INPUTS: usize = 100;
 /// Blocks from creation to expiry by default. Co-signers may need days, not minutes.
 pub const DEFAULT_EXPIRY_BLOCKS: u32 = 2880;
@@ -368,8 +378,33 @@ pub fn node_tip(rpc: &Rpc, network: Network) -> Result<u32> {
 }
 
 /// The unspent outputs of `address` with their coinbase flag and confirmations. `fresh`
-/// skips the local cache (used for the inputs that are about to be spent).
+/// skips the local cache.
 pub fn fetch_utxos(rpc: &Rpc, network: Network, address: &str, tip: u32, fresh: bool) -> Result<Vec<Utxo>> {
+    utxos_of(rpc, network, address, tip, fresh, None)
+}
+
+/// The unspent outputs of `address` among `outpoints` (txid, vout), checked as `fetch_utxos`
+/// checks them, against transactions fetched fresh from the node (used for the inputs that are
+/// about to be spent). Only their transactions are fetched, so the check does not grow with
+/// the address's other coins: the founder address gains 1,152 a day.
+pub fn fetch_inputs(
+    rpc: &Rpc,
+    network: Network,
+    address: &str,
+    tip: u32,
+    outpoints: &[(&str, u32)],
+) -> Result<Vec<Utxo>> {
+    utxos_of(rpc, network, address, tip, true, Some(outpoints))
+}
+
+fn utxos_of(
+    rpc: &Rpc,
+    network: Network,
+    address: &str,
+    tip: u32,
+    fresh: bool,
+    only: Option<&[(&str, u32)]>,
+) -> Result<Vec<Utxo>> {
     let want_script = match parse_destination(network, address)? {
         Destination::P2sh(h) => {
             let mut s = vec![0xa9, 0x14];
@@ -379,7 +414,11 @@ pub fn fetch_utxos(rpc: &Rpc, network: Network, address: &str, tip: u32, fresh: 
         }
         Destination::P2pkh(h) => crate::tx::p2pkh_script(&h),
     };
-    let nodes = rpc.address_utxos(&[address.to_string()])?;
+    let mut nodes = rpc.address_utxos(&[address.to_string()])?;
+    if let Some(only) = only {
+        let only: BTreeSet<(&str, u32)> = only.iter().copied().collect();
+        nodes.retain(|u| only.contains(&(u.txid.as_str(), u.output_index)));
+    }
     let mut cache = if fresh { HashMap::new() } else { load_cache(network) };
     let missing: Vec<String> = {
         let mut s = BTreeSet::new();
@@ -428,13 +467,21 @@ pub fn fetch_utxos(rpc: &Rpc, network: Network, address: &str, tip: u32, fresh: 
 pub enum Dest {
     Transparent { address: String, taddr: TransparentAddress },
     Sapling { address: String, pa: sapling::PaymentAddress },
+    /// The Orchard receiver of a unified address (ZIP 316); `address` is the unified address.
+    Orchard { address: String, recv: orchard::Address },
 }
 
 impl Dest {
+    /// A Sapling address, a unified address (paid through its Orchard receiver) or a
+    /// transparent address of `network`.
     pub fn parse(network: Network, s: &str) -> Result<Dest> {
         let s = s.trim();
         if let Some(pa) = crate::sapling::decode_address(network, s) {
             return Ok(Dest::Sapling { address: s.to_string(), pa });
+        }
+        if crate::orchard_pool::decode_unified(network, s)?.is_some() {
+            let recv = crate::shield::orchard_receiver(network, s)?;
+            return Ok(Dest::Orchard { address: s.to_string(), recv });
         }
         let d = parse_destination(network, s)?;
         Ok(Dest::Transparent { address: s.to_string(), taddr: d.to_transparent() })
@@ -442,7 +489,7 @@ impl Dest {
 
     pub fn address(&self) -> &str {
         match self {
-            Dest::Transparent { address, .. } | Dest::Sapling { address, .. } => address,
+            Dest::Transparent { address, .. } | Dest::Sapling { address, .. } | Dest::Orchard { address, .. } => address,
         }
     }
 
@@ -450,11 +497,20 @@ impl Dest {
         matches!(self, Dest::Sapling { .. })
     }
 
+    pub fn is_orchard(&self) -> bool {
+        matches!(self, Dest::Orchard { .. })
+    }
+
+    /// A Sapling or Orchard destination.
+    pub fn is_shielded(&self) -> bool {
+        !matches!(self, Dest::Transparent { .. })
+    }
+
     fn pool(&self) -> &'static str {
-        if self.is_sapling() {
-            "sapling"
-        } else {
-            "transparent"
+        match self {
+            Dest::Transparent { .. } => "transparent",
+            Dest::Sapling { .. } => "sapling",
+            Dest::Orchard { .. } => "orchard",
         }
     }
 
@@ -462,7 +518,7 @@ impl Dest {
     fn t_out_size(&self) -> Option<usize> {
         match self {
             Dest::Transparent { taddr, .. } => Some(8 + 1 + Script::from(taddr.script()).0 .0.len()),
-            Dest::Sapling { .. } => None,
+            Dest::Sapling { .. } | Dest::Orchard { .. } => None,
         }
     }
 }
@@ -488,14 +544,31 @@ pub struct Plan {
 }
 
 /// ZIP-317 conventional fee for `n_in` inputs spending `ms`, transparent outputs of the
-/// given sizes and `n_sapling` Sapling outputs, computed with zcash_primitives' fee rule.
-/// P2SH input sizes come from zcash_transparent (`p2sh_input_serialized_len`): the
-/// scriptSig with m maximum-size signatures and the redeem script.
-pub fn zip317_fee(network: Network, target: u32, n_in: usize, ms: &Multisig, t_out_sizes: &[usize], n_sapling: usize) -> Result<u64> {
+/// given sizes, `n_sapling` Sapling outputs and `n_orchard` Orchard outputs, computed with
+/// zcash_primitives' fee rule. P2SH input sizes come from zcash_transparent
+/// (`p2sh_input_serialized_len`): the scriptSig with m maximum-size signatures and the
+/// redeem script. Shielded outputs are padded as the Sapling and Orchard builders pad them.
+pub fn zip317_fee(
+    network: Network,
+    target: u32,
+    n_in: usize,
+    ms: &Multisig,
+    t_out_sizes: &[usize],
+    n_sapling: usize,
+    n_orchard: usize,
+) -> Result<u64> {
     let size = p2sh_input_size(ms)?;
     let z_out = sapling::builder::BundleType::DEFAULT
         .num_outputs(0, n_sapling)
         .map_err(|e| internal(format!("sapling padding: {e}")))?;
+    let o_actions = if n_orchard == 0 {
+        0
+    } else {
+        let version = orchard_bundle_version(branch_id_for(network, target))?;
+        orchard::builder::BundleType::DEFAULT
+            .num_actions(version.default_flags(), 0, n_orchard)
+            .map_err(|e| internal(format!("orchard padding: {e}")))?
+    };
     let fee = FeeRule::standard()
         .fee_required(
             &network.params(),
@@ -504,11 +577,22 @@ pub fn zip317_fee(network: Network, target: u32, n_in: usize, ms: &Multisig, t_o
             t_out_sizes.iter().copied(),
             0,
             z_out,
-            0,
+            o_actions,
             0,
         )
         .map_err(|e| internal(format!("fee: {e:?}")))?;
     Ok(fee.into_u64())
+}
+
+/// The Orchard bundle version of transactions under `branch`: the fixed post-NU6.2 circuit
+/// on every Zecnero branch (`check_linked_constants`).
+fn orchard_bundle_version(branch: BranchId) -> Result<orchard::bundle::BundleVersion> {
+    bundle_version_for_branch(branch, orchard::ValuePool::Orchard).ok_or_else(|| {
+        internal(format!(
+            "no Orchard bundle version for branch {:#010x}",
+            u32::from(branch)
+        ))
+    })
 }
 
 /// The ZIP-317 size of one input spending `ms`.
@@ -524,8 +608,8 @@ pub fn check_coinbase_rule(network: Network, any_coinbase: bool, any_transparent
     if network == Network::Mainnet && any_coinbase && any_transparent_output {
         return Err(refused(
             "on Mainnet, mined (coinbase) coins, which is everything the founder address receives, can only be spent \
-             into shielded outputs. Shield them first: --to <your Sapling address> with --change <Sapling address> \
-             (or --all), then spend from that Sapling address with your wallet",
+             into shielded outputs. Shield them first: --to <your Orchard unified address> with --change <Orchard \
+             unified address> (or --all), then spend from that address with your wallet",
         ));
     }
     Ok(())
@@ -572,8 +656,8 @@ pub fn check_shielded_only(network: Network, rule: bool, any_transparent_output:
     if rule && any_transparent_output {
         return Err(refused(format!(
             "on {network}, transactions may have no transparent outputs (shielded-only payments{}): the \
-             destination and any change must be Sapling addresses. Use --to <Sapling address> and --change <Sapling \
-             address>, or --all (no change)",
+             destination and any change must be shielded: Orchard unified addresses (Sapling addresses only where the \
+             network still has Sapling). Use --to <address> and --change <address>, or --all (no change)",
             if network == Network::Testnet {
                 format!(", from block {}, NU1", crate::params::TESTNET_NU1_HEIGHT)
             } else {
@@ -587,14 +671,31 @@ pub fn check_shielded_only(network: Network, rule: bool, any_transparent_output:
 /// Refuses a Sapling output (payment or change) in a spend for block `target` that can be
 /// mined up to `last_height` (its expiry; `None`: it never expires) where the network is
 /// Orchard only by then (`Network::orchard_only_height`: Mainnet from block 1, the Testnet
-/// from NU2). This tool pays Sapling and transparent addresses only, so it cannot make a
-/// spend there; it refuses before anything is signed rather than leave the node to refuse it.
+/// from NU2). It refuses before anything is signed rather than leave the node to refuse it.
 pub fn check_orchard_only(network: Network, target: u32, last_height: Option<u32>, any_sapling_output: bool) -> Result<()> {
     let Some(h) = network.orchard_only_height() else { return Ok(()) };
     if any_sapling_output && (target >= h || last_height.is_none_or(|l| l >= h)) {
         return Err(refused(format!(
-            "on {network}, transactions may have no Sapling outputs from block {h} (Orchard only), and zecnero-multisig \
-             pays Sapling and transparent addresses only: this spend cannot be made with this release"
+            "on {network}, transactions may have no Sapling outputs from block {h} (Orchard only): pay an Orchard \
+             unified address instead (--to, and --change for any change)"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses an Orchard output in a spend for block `target` before NU1 (`Network::orchard_at`).
+pub fn check_orchard_allowed(
+    network: Network,
+    target: u32,
+    any_orchard_output: bool,
+) -> Result<()> {
+    if any_orchard_output && !network.orchard_at(target) {
+        return Err(refused(format!(
+            "on {network}, Orchard outputs are allowed from NU1{}; pay a Sapling address before it",
+            network
+                .nu1_height()
+                .map(|h| format!(" (block {h})"))
+                .unwrap_or_default()
         )));
     }
     Ok(())
@@ -639,22 +740,33 @@ pub fn plan_with(
     last_height: Option<u32>,
 ) -> Result<Plan> {
     let rule = shielded_only(network, regtest_shielded_only, last_height);
-    check_shielded_only(network, rule, !to.is_sapling())?;
+    check_shielded_only(network, rule, !to.is_shielded())?;
     let mut coins: Vec<Utxo> = utxos.iter().filter(|u| u.mature()).cloned().collect();
     coins.sort_by(|a, b| b.value.cmp(&a.value).then(a.height.cmp(&b.height)).then(a.txid.cmp(&b.txid)).then(a.vout.cmp(&b.vout)));
     let spendable: u64 = coins.iter().map(|c| c.value).sum();
     let t_sizes = |dests: &[&Dest]| dests.iter().filter_map(|d| d.t_out_size()).collect::<Vec<_>>();
     let n_z = |dests: &[&Dest]| dests.iter().filter(|d| d.is_sapling()).count();
-    let fee_with = |n: usize, dests: &[&Dest]| zip317_fee(network, target, n, ms, &t_sizes(dests), n_z(dests));
+    let n_o = |dests: &[&Dest]| dests.iter().filter(|d| d.is_orchard()).count();
+    let fee_with = |n: usize, dests: &[&Dest]| zip317_fee(network, target, n, ms, &t_sizes(dests), n_z(dests), n_o(dests));
     let change_dust = match &change_to {
         Dest::Transparent { .. } => dust_threshold(change_to.t_out_size().unwrap_or(34) as u64).max(DUST),
-        // Shielded notes have no dust limit: any remainder can be Sapling change.
-        Dest::Sapling { .. } => 1,
+        // Shielded notes have no dust limit: any remainder can be Sapling or Orchard change.
+        Dest::Sapling { .. } | Dest::Orchard { .. } => 1,
+    };
+    // The most inputs whose fee with `dests` is within the fee cap: 100 with transparent
+    // outputs, 99 with a shielded output (its two padded actions), so that a sweep of the
+    // founder address's coinbase coins into Orchard is never refused for its fee.
+    let max_inputs = |dests: &[&Dest]| -> Result<usize> {
+        let mut n = MAX_INPUTS;
+        while n > 0 && fee_with(n, dests)? > FEE_CAP {
+            n -= 1;
+        }
+        Ok(n)
     };
 
     let result = match amount {
         Amount::All => {
-            coins.truncate(MAX_INPUTS);
+            coins.truncate(max_inputs(&[&to])?);
             let total: u64 = coins.iter().map(|c| c.value).sum();
             let fee = fee_with(coins.len(), &[&to])?;
             if coins.is_empty() || total < fee + DUST {
@@ -673,7 +785,8 @@ pub fn plan_with(
             let mut picked: Vec<Utxo> = vec![];
             let mut total = 0u64;
             let mut found = None;
-            for c in coins.iter().take(MAX_INPUTS) {
+            let limit = max_inputs(&[&to, &change_to])?;
+            for c in coins.iter().take(limit) {
                 total += c.value;
                 picked.push(c.clone());
                 let fee2 = fee_with(picked.len(), &[&to, &change_to])?;
@@ -705,7 +818,7 @@ pub fn plan_with(
                         amount + fee_with(n, &[&to, &change_to])? + change_dust - total,
                     ));
                 }
-                None if coins.len() > MAX_INPUTS => return Err(WalletError::TooManyInputs { max: MAX_INPUTS }),
+                None if coins.len() > limit => return Err(WalletError::TooManyInputs { max: limit }),
                 None => {
                     let n = coins.len().max(1);
                     return Err(WalletError::InsufficientFunds { needed: amount + fee_with(n, &[&to, &change_to])?, spendable });
@@ -717,9 +830,11 @@ pub fn plan_with(
         return Err(WalletError::FeeCapExceeded { fee: result.fee, cap: FEE_CAP });
     }
     let any_cb = result.inputs.iter().any(|u| u.coinbase);
-    let any_t = !result.to.is_sapling() || result.change.as_ref().is_some_and(|(d, _)| !d.is_sapling());
+    let any_t = !result.to.is_shielded() || result.change.as_ref().is_some_and(|(d, _)| !d.is_shielded());
     check_coinbase_rule(network, any_cb, any_t)?;
     check_shielded_only(network, rule, any_t)?;
+    let any_o = result.to.is_orchard() || result.change.as_ref().is_some_and(|(d, _)| d.is_orchard());
+    check_orchard_allowed(network, target, any_o)?;
     Ok(result)
 }
 
@@ -754,7 +869,7 @@ pub struct PstInput {
 pub struct PstOutput {
     /// "payment" or "change".
     pub role: String,
-    /// "transparent" or "sapling".
+    /// "transparent", "sapling" or (version 2) "orchard".
     pub pool: String,
     pub address: String,
     pub value: u64,
@@ -780,6 +895,11 @@ pub struct Pst {
     /// Outgoing viewing key the Sapling outputs were made with, hex; lets signers decrypt
     /// and check them. Null when there are no Sapling outputs.
     pub sapling_ovk: Option<String>,
+    /// Outgoing viewing key the Orchard outputs were made with, hex (version 2); lets signers
+    /// decrypt and check them. Absent without Orchard outputs, so that a version 1 file is
+    /// the same as 0.4.0 writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchard_ovk: Option<String>,
     /// Created under the shielded-only rule. Always so on Mainnet and Testnet whatever this
     /// says; on Regtest, `--shielded-only` sets it and every later command enforces it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -801,10 +921,20 @@ impl Pst {
     pub fn load(path: &Path) -> Result<Pst> {
         let b = std::fs::read(path).map_err(|e| WalletError::Io(format!("{}: {e}", path.display())))?;
         let p: Pst = serde_json::from_slice(&b).map_err(|e| refused(format!("{} is not a multisig transaction file: {e}", path.display())))?;
-        if p.format != PST_FORMAT || p.version != PST_VERSION {
-            return Err(refused(format!("{}: unsupported format {} version {}", path.display(), p.format, p.version)));
+        if !p.supported_version() {
+            return Err(refused(format!(
+                "{}: unsupported format {} version {} (this release reads {PST_FORMAT} versions {PST_VERSION} and \
+                 {PST_VERSION_ORCHARD}; use the release that made the file)",
+                path.display(),
+                p.format,
+                p.version
+            )));
         }
         Ok(p)
+    }
+
+    fn supported_version(&self) -> bool {
+        self.format == PST_FORMAT && (self.version == PST_VERSION || self.version == PST_VERSION_ORCHARD)
     }
 
     /// Writes atomically (temporary file in the same folder, then rename). Refuses to
@@ -844,12 +974,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 // ------------------------------------------------------------------------ building
 
 /// Authorization used while creating: transparent inputs still carry their coins, the
-/// Sapling bundle is proven but not yet signed.
+/// Sapling and Orchard bundles are proven but not yet signed.
 struct Creating;
 impl Authorization for Creating {
     type TransparentAuth = zcash_transparent::builder::Unauthorized;
     type SaplingAuth = sapling::builder::InProgress<sapling::builder::Proven, sapling::builder::Unsigned>;
-    type OrchardAuth = orchard::bundle::Authorized;
+    type OrchardAuth = orchard::builder::InProgress<orchard::Proof, orchard::builder::Unauthorized>;
 }
 
 /// Transparent authorization for recomputing sighashes from a parsed transaction: the
@@ -887,7 +1017,9 @@ fn memo_empty() -> [u8; 512] {
     m
 }
 
-/// Builds the unsigned transaction for `plan` and the file that carries it.
+/// Builds the unsigned transaction for `plan` and the file that carries it. Sapling outputs
+/// need `prover` (the Sapling parameters); Orchard outputs are proven with the Halo2 proving
+/// key, which needs no parameter files.
 pub fn create(
     network: Network,
     tip: u32,
@@ -895,6 +1027,46 @@ pub fn create(
     ms: &Multisig,
     plan: &Plan,
     prover: Option<&zcash_proofs::prover::LocalTxProver>,
+) -> Result<Pst> {
+    let any_orchard =
+        plan.to.is_orchard() || plan.change.as_ref().is_some_and(|(d, _)| d.is_orchard());
+    let o_builder = any_orchard
+        .then(|| orchard_builder(branch_id_for(network, tip + 1)))
+        .transpose()?;
+    let mut pst = build_pst(network, tip, expiry_blocks, ms, plan, prover, o_builder)?;
+    let r = review(&pst)?;
+    pst.summary = r.summary();
+    if r.fee != plan.fee || r.amount_paid() != plan.amount {
+        return Err(internal("the built transaction differs from the plan"));
+    }
+    Ok(pst)
+}
+
+/// The Orchard builder of `create`: the default padding and flags of `branch`'s bundle
+/// version, and the empty tree's root as the anchor. Every spend in the bundle is a dummy,
+/// and zecnerod keeps the empty root among its anchors from the genesis block on, so the
+/// anchor never goes stale and signers can check it offline.
+fn orchard_builder(branch: BranchId) -> Result<orchard::builder::Builder> {
+    let version = orchard_bundle_version(branch)?;
+    orchard::builder::Builder::new(
+        orchard::builder::BundleType::DEFAULT,
+        version,
+        version.default_flags(),
+        orchard::Anchor::empty_tree(),
+    )
+    .map_err(|e| internal(format!("orchard builder: {e:?}")))
+}
+
+/// The transaction for `plan` and its file, before `create`'s review. The Orchard outputs are
+/// added to `o_builder`, which must be given when there are any.
+fn build_pst(
+    network: Network,
+    tip: u32,
+    expiry_blocks: u32,
+    ms: &Multisig,
+    plan: &Plan,
+    prover: Option<&zcash_proofs::prover::LocalTxProver>,
+    o_builder: Option<orchard::builder::Builder>,
 ) -> Result<Pst> {
     check_linked_constants()?;
     let target = tip + 1;
@@ -919,6 +1091,13 @@ pub fn create(
     }
     let any_sapling = outs.iter().any(|(d, _, _)| d.is_sapling());
     check_orchard_only(network, target, (expiry != 0).then_some(expiry), any_sapling)?;
+    let any_orchard = outs.iter().any(|(d, _, _)| d.is_orchard());
+    check_orchard_allowed(network, target, any_orchard)?;
+    let mut orchard_ovk = [0u8; 32];
+    let mut ob = o_builder;
+    if any_orchard {
+        rand::rngs::OsRng.fill_bytes(&mut orchard_ovk);
+    }
     let mut ovk_bytes = [0u8; 32];
     let mut sb = any_sapling.then(|| {
         rand::rngs::OsRng.fill_bytes(&mut ovk_bytes);
@@ -936,6 +1115,11 @@ pub fn create(
                 .expect("set when there are Sapling outputs")
                 .add_output(Some(sapling::keys::OutgoingViewingKey(ovk_bytes)), *pa, sapling::value::NoteValue::from_raw(*v), memo_empty())
                 .map_err(|e| internal(format!("sapling output: {e:?}")))?,
+            Dest::Orchard { recv, .. } => ob
+                .as_mut()
+                .ok_or_else(|| internal("Orchard outputs need an Orchard builder"))?
+                .add_output(Some(orchard::keys::OutgoingViewingKey::from(orchard_ovk)), *recv, orchard::value::NoteValue::from_raw(*v), memo_empty())
+                .map_err(|e| internal(format!("orchard output: {e:?}")))?,
         }
     }
     let t_bundle = tb.build().ok_or_else(|| internal("empty transparent bundle"))?;
@@ -950,8 +1134,21 @@ pub fn create(
             Some(bundle.create_proofs(prover, prover, rand::rngs::OsRng, ()))
         }
     };
+    // The Orchard proof is made here, by the only party that holds the outputs' randomness;
+    // the bundle's dummy spends are signed with the builder's own dummy keys below.
+    let o_bundle = match ob.filter(|_| any_orchard) {
+        None => None,
+        Some(b) => {
+            let (bundle, _meta) = b
+                .build::<ZatBalance>(rand::rngs::OsRng)
+                .map_err(|e| internal(format!("orchard build: {e:?}")))?
+                .ok_or_else(|| internal("empty Orchard bundle"))?;
+            let pk = cached_orchard_proving_key(bundle.circuit_version());
+            Some(bundle.create_proof(pk, rand::rngs::OsRng).map_err(|e| internal(format!("orchard proof: {e:?}")))?)
+        }
+    };
     let expiry_h = BlockHeight::from_u32(expiry);
-    let creating = TransactionData::<Creating>::from_parts(crate::params::TX_VERSION, branch, 0, expiry_h, Some(t_bundle), None, s_bundle, None);
+    let creating = TransactionData::<Creating>::from_parts(crate::params::TX_VERSION, branch, 0, expiry_h, Some(t_bundle), None, s_bundle, o_bundle);
     let parts = creating.digest(TxIdDigester);
     // Sighashes from the builder's own view of the inputs, to compare with the recomputation
     // from the serialized transaction below.
@@ -976,7 +1173,13 @@ pub fn create(
         .map(|b| b.apply_signatures(rand::rngs::OsRng, shielded, &[]))
         .transpose()
         .map_err(|e| internal(format!("sapling binding signature: {e:?}")))?;
-    let tx = TransactionData::<Authorized>::from_parts(crate::params::TX_VERSION, branch, 0, expiry_h, Some(t_final), None, s_final, None)
+    let o_final = creating
+        .orchard_bundle()
+        .cloned()
+        .map(|b| b.apply_signatures(rand::rngs::OsRng, shielded, &[]))
+        .transpose()
+        .map_err(|e| internal(format!("orchard signatures: {e:?}")))?;
+    let tx = TransactionData::<Authorized>::from_parts(crate::params::TX_VERSION, branch, 0, expiry_h, Some(t_final), None, s_final, o_final)
         .freeze()
         .map_err(|e| internal(e.to_string()))?;
     let mut raw = vec![];
@@ -998,9 +1201,9 @@ pub fn create(
             signatures: BTreeMap::new(),
         })
         .collect();
-    let mut pst = Pst {
+    Ok(Pst {
         format: PST_FORMAT.into(),
-        version: PST_VERSION,
+        version: if any_orchard { PST_VERSION_ORCHARD } else { PST_VERSION },
         network,
         branch_id: format!("{:08x}", u32::from(branch)),
         txid: tx.txid().to_string(),
@@ -1020,18 +1223,13 @@ pub fn create(
             .map(|(d, v, role)| PstOutput { role: (*role).into(), pool: d.pool().into(), address: d.address().into(), value: *v })
             .collect(),
         sapling_ovk: any_sapling.then(|| hex::encode(ovk_bytes)),
+        orchard_ovk: any_orchard.then(|| hex::encode(orchard_ovk)),
         shielded_only: shielded_only(network, false, (expiry != 0).then_some(expiry)),
         regtest_nu1_height: if network == Network::Regtest { network.shielded_only_height() } else { None },
         regtest_nu2_height: if network == Network::Regtest { crate::params::regtest_nu2_height() } else { None },
         fee: plan.fee,
         summary: String::new(),
-    };
-    let r = review(&pst)?;
-    pst.summary = r.summary();
-    if r.fee != plan.fee || r.amount_paid() != plan.amount {
-        return Err(internal("the built transaction differs from the plan"));
-    }
-    Ok(pst)
+    })
 }
 
 // ------------------------------------------------------------------------ checking
@@ -1064,6 +1262,9 @@ pub struct Review {
     pub pubkeys: Vec<String>,
     /// The shielded-only rule applies (and was checked).
     pub shielded_only: bool,
+    /// For each of `outputs`, the Orchard receiver decrypted from the transaction (Orchard
+    /// outputs only).
+    pub orchard_receivers: Vec<Option<orchard::Address>>,
 }
 
 impl Review {
@@ -1087,23 +1288,80 @@ impl Review {
         it.fold(first, |acc, s| acc.intersection(s).copied().collect())
     }
 
+    /// The Orchard receiver of output `i` as an Orchard-only unified address.
+    fn orchard_receiver_of(&self, i: usize) -> Option<String> {
+        self.orchard_receivers
+            .get(i)?
+            .as_ref()
+            .map(|a| crate::orchard_pool::encode_orchard_only(self.network, a))
+    }
+
+    /// Whether the output with `role` ("payment" or "change") pays `expected`: the same
+    /// transparent script or Sapling address, or, for an Orchard output, the Orchard receiver
+    /// decrypted from the transaction is `expected`'s Orchard receiver.
+    pub fn pays(&self, role: &str, expected: &str) -> Result<bool> {
+        let want = Dest::parse(self.network, expected)?;
+        let Some(i) = self.outputs.iter().position(|o| o.role == role) else {
+            return Ok(false);
+        };
+        Ok(
+            match (Dest::parse(self.network, &self.outputs[i].address)?, want) {
+                (Dest::Transparent { taddr: a, .. }, Dest::Transparent { taddr: b, .. }) => a == b,
+                (Dest::Sapling { pa: a, .. }, Dest::Sapling { pa: b, .. }) => a == b,
+                (Dest::Orchard { .. }, Dest::Orchard { recv, .. }) => self.orchard_receivers[i]
+                    .is_some_and(|a| a.to_raw_address_bytes() == recv.to_raw_address_bytes()),
+                _ => false,
+            },
+        )
+    }
+
+    /// How output `i` is shown: in the summary's one-line form, or for Orchard the unified
+    /// address in the file and the receiver decrypted from the transaction, both in groups of
+    /// 8 characters, so that a long address can be compared by eye on an 80-column terminal.
+    fn output_lines(&self, i: usize, label: &str) -> String {
+        let o = &self.outputs[i];
+        let change = o.role == "change";
+        let back = if change && o.address == self.from {
+            " (back to the multisig)"
+        } else {
+            ""
+        };
+        let value = if change {
+            format!("{} ZMR -> ", format_zmr(o.value))
+        } else {
+            String::new()
+        };
+        if o.pool != "orchard" {
+            return format!("  {label:<11}{value}{} ({}){back}\n", o.address, o.pool);
+        }
+        let mut s = format!(
+            "  {label:<11}{value}(orchard) in groups of 8:\n             {}\n",
+            grouped(&o.address, 13)
+        );
+        s += "  Orchard receiver, decrypted from the transaction:\n";
+        s += &format!(
+            "             {}\n",
+            grouped(&self.orchard_receiver_of(i).unwrap_or_default(), 13)
+        );
+        s
+    }
+
     pub fn summary(&self) -> String {
         let mut s = String::new();
         let zmr = |z: u64| format!("{} ZMR", format_zmr(z));
         s += &format!("Zecnero multisig spend ({})\n", self.network);
         s += &format!("  From:      {} ({}-of-{} P2SH)\n", self.from, self.m, self.n);
-        for o in self.outputs.iter().filter(|o| o.role == "payment") {
-            s += &format!("  To:        {} ({})\n", o.address, o.pool);
+        for (i, o) in self.outputs.iter().enumerate().filter(|(_, o)| o.role == "payment") {
+            s += &self.output_lines(i, "To:");
             s += &format!("  Amount:    {}\n", zmr(o.value));
         }
         s += &format!("  Fee:       {} (ZIP-317 minimum {})\n", zmr(self.fee), zmr(self.zip317_fee));
-        let change: Vec<&PstOutput> = self.outputs.iter().filter(|o| o.role == "change").collect();
+        let change: Vec<usize> = (0..self.outputs.len()).filter(|i| self.outputs[*i].role == "change").collect();
         if change.is_empty() {
             s += "  Change:    none\n";
         }
-        for o in change {
-            let back = if o.address == self.from { " (back to the multisig)" } else { "" };
-            s += &format!("  Change:    {} -> {} ({}){}\n", zmr(o.value), o.address, o.pool, back);
+        for i in change {
+            s += &self.output_lines(i, "Change:");
         }
         if self.shielded_only {
             s += "  Rule:      shielded-only: no transparent outputs (checked)\n";
@@ -1142,15 +1400,48 @@ impl Review {
     }
 }
 
-/// The ZIP-244 SIGHASH_ALL digest of every input of `tx`, given the spent coins.
-fn sighashes(tx: &Transaction, values: &[u64], spk: &[u8], redeem: &[u8]) -> Result<Vec<[u8; 32]>> {
-    let t = tx.transparent_bundle().ok_or_else(|| refused("the transaction has no transparent inputs"))?;
+/// `s` in groups of 8 characters, 7 groups to a line, each further line indented by
+/// `indent` spaces.
+pub fn grouped(s: &str, indent: usize) -> String {
+    let groups: Vec<String> = s
+        .as_bytes()
+        .chunks(8)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect();
+    groups
+        .chunks(7)
+        .map(|line| line.join(" "))
+        .collect::<Vec<_>>()
+        .join(&format!("\n{}", " ".repeat(indent)))
+}
+
+/// The ZIP-244 shielded sighash of `tx` (the digest the Sapling and Orchard binding and spend
+/// authorization signatures sign), given the spent coins.
+fn shielded_sighash(tx: &Transaction, values: &[u64], spk: &[u8]) -> Result<[u8; 32]> {
+    let (data, _) = checking_data(tx, values, spk)?;
+    let parts = data.digest(TxIdDigester);
+    Ok(*signature_hash(&data, &SignableInput::Shielded, &parts).as_ref())
+}
+
+/// `tx` with the spent coins' values and scriptPubKeys, for computing its sighashes.
+fn checking_data(
+    tx: &Transaction,
+    values: &[u64],
+    spk: &[u8],
+) -> Result<(TransactionData<Checking>, tbundle::Bundle<Prevouts>)> {
+    let t = tx
+        .transparent_bundle()
+        .ok_or_else(|| refused("the transaction has no transparent inputs"))?;
     let auth = Prevouts {
         values: values.iter().map(|v| zats(*v)).collect::<Result<_>>()?,
         scripts: values.iter().map(|_| script_of(spk)).collect(),
     };
     let vb = tbundle::Bundle::<Prevouts> {
-        vin: t.vin.iter().map(|i| TxIn::from_parts(i.prevout().clone(), script_of(&[]), i.sequence())).collect(),
+        vin: t
+            .vin
+            .iter()
+            .map(|i| TxIn::from_parts(i.prevout().clone(), script_of(&[]), i.sequence()))
+            .collect(),
         vout: t.vout.clone(),
         authorization: auth,
     };
@@ -1162,8 +1453,14 @@ fn sighashes(tx: &Transaction, values: &[u64], spk: &[u8], redeem: &[u8]) -> Res
         Some(vb.clone()),
         None,
         tx.sapling_bundle().cloned(),
-        None,
+        tx.orchard_bundle().cloned(),
     );
+    Ok((data, vb))
+}
+
+/// The ZIP-244 SIGHASH_ALL digest of every input of `tx`, given the spent coins.
+fn sighashes(tx: &Transaction, values: &[u64], spk: &[u8], redeem: &[u8]) -> Result<Vec<[u8; 32]>> {
+    let (data, vb) = checking_data(tx, values, spk)?;
     let parts = data.digest(TxIdDigester);
     let code = script_of(redeem);
     let pk = script_of(spk);
@@ -1201,8 +1498,18 @@ pub fn parse_sig(hex_sig: &str) -> Result<Signature> {
 pub fn review(p: &Pst) -> Result<Review> {
     check_linked_constants()?;
     let tampered = |what: &str| refused(format!("the file does not match its transaction ({what}); it may have been altered"));
-    if p.format != PST_FORMAT || p.version != PST_VERSION {
+    if !p.supported_version() {
         return Err(refused("unsupported file format"));
+    }
+    // Version 2 exactly when there is an Orchard output, so that every other file stays
+    // readable by releases that read version 1 only.
+    let orchard_file = p.version == PST_VERSION_ORCHARD;
+    if orchard_file != p.outputs.iter().any(|o| o.pool == "orchard") || orchard_file != p.orchard_ovk.is_some() {
+        return Err(refused(format!(
+            "a version {} file {} Orchard outputs and an Orchard outgoing viewing key",
+            p.version,
+            if orchard_file { "must have" } else { "cannot have" }
+        )));
     }
     let network = p.network;
     if network == Network::Regtest {
@@ -1248,8 +1555,8 @@ pub fn review(p: &Pst) -> Result<Review> {
     if tx.lock_time() != 0 || u32::from(tx.expiry_height()) != p.expiry_height {
         return Err(tampered("lock time or expiry"));
     }
-    if tx.sprout_bundle().is_some() || tx.orchard_bundle().is_some() {
-        return Err(refused("unexpected Sprout or Orchard data"));
+    if tx.sprout_bundle().is_some() {
+        return Err(refused("unexpected Sprout data"));
     }
     let t = tx.transparent_bundle().ok_or_else(|| tampered("no transparent inputs"))?;
     if t.vin.is_empty() || t.vin.len() != p.inputs.len() || t.vin.len() > MAX_INPUTS {
@@ -1280,7 +1587,7 @@ pub fn review(p: &Pst) -> Result<Review> {
     // Outputs: transparent ones in order, Sapling ones decrypted with the file's OVK.
     let mut roles = BTreeMap::new();
     for o in &p.outputs {
-        if !(o.role == "payment" || o.role == "change") || !(o.pool == "transparent" || o.pool == "sapling") {
+        if !(o.role == "payment" || o.role == "change") || !(o.pool == "transparent" || o.pool == "sapling" || o.pool == "orchard") {
             return Err(tampered("output role or pool"));
         }
         *roles.entry(o.role.clone()).or_insert(0) += 1;
@@ -1360,14 +1667,15 @@ pub fn review(p: &Pst) -> Result<Review> {
             n_sapling = want.len();
         }
     }
+    let orchard_part = review_orchard(p, &tx, target, &values, &spk)?;
     let t_out: u64 = got_t.iter().map(|x| x.1).sum();
-    let fee = total_in as i64 - t_out as i64 + vb;
+    let fee = total_in as i64 - t_out as i64 + vb + orchard_part.value_balance;
     if fee < 0 || fee as u64 != p.fee {
         return Err(tampered("fee"));
     }
     let fee = fee as u64;
     let t_sizes: Vec<usize> = got_t.iter().map(|(s, _)| 8 + 1 + s.len()).collect();
-    let min_fee = zip317_fee(network, p.created_at_height + 1, p.inputs.len(), &ms, &t_sizes, n_sapling)?;
+    let min_fee = zip317_fee(network, p.created_at_height + 1, p.inputs.len(), &ms, &t_sizes, n_sapling, orchard_part.outputs)?;
     if fee < min_fee {
         return Err(refused(format!("fee {} is below the ZIP-317 fee {}", format_zmr(fee), format_zmr(min_fee))));
     }
@@ -1426,7 +1734,151 @@ pub fn review(p: &Pst) -> Result<Review> {
         signed_by,
         pubkeys: pks,
         shielded_only: shielded_only(network, p.shielded_only, (p.expiry_height != 0).then_some(p.expiry_height)),
+        orchard_receivers: orchard_part.receivers,
     })
+}
+
+/// What `review` learns from a transaction's Orchard bundle.
+struct OrchardReview {
+    /// valueBalanceOrchard (0 without a bundle).
+    value_balance: i64,
+    /// Orchard outputs of the file.
+    outputs: usize,
+    /// For each output of the file, the Orchard receiver decrypted from the transaction.
+    receivers: Vec<Option<orchard::Address>>,
+}
+
+/// The Orchard part of `review`: the bundle is exactly the one `create` makes for the file's
+/// Orchard outputs. Its version and flags are the branch's defaults, its anchor is the empty
+/// tree's root (so every spend is a dummy), it has no more actions than the outputs need,
+/// the actions that decrypt with `orchard_ovk` to a nonzero value are the file's outputs
+/// (receiver and value) with an empty memo, its value balance is minus their sum (so no value
+/// leaves in an action that does not decrypt), and its proof and signatures verify as
+/// zecnerod verifies them.
+fn review_orchard(
+    p: &Pst,
+    tx: &Transaction,
+    target: u32,
+    values: &[u64],
+    spk: &[u8],
+) -> Result<OrchardReview> {
+    let network = p.network;
+    let tampered = |what: &str| {
+        refused(format!(
+            "the file does not match its transaction ({what}); it may have been altered"
+        ))
+    };
+    let mut receivers = vec![None; p.outputs.len()];
+    let want: Vec<(usize, [u8; 43], u64)> = p
+        .outputs
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.pool == "orchard")
+        .map(|(i, o)| {
+            Ok((
+                i,
+                crate::shield::orchard_receiver(network, &o.address)?.to_raw_address_bytes(),
+                o.value,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    let Some(b) = tx.orchard_bundle() else {
+        if !want.is_empty() {
+            return Err(tampered("Orchard outputs missing"));
+        }
+        return Ok(OrchardReview {
+            value_balance: 0,
+            outputs: 0,
+            receivers,
+        });
+    };
+    if want.is_empty() {
+        return Err(refused("unexpected Orchard data"));
+    }
+    check_orchard_allowed(network, target, true)?;
+    let version = orchard_bundle_version(tx.consensus_branch_id())?;
+    if b.bundle_version() != version || *b.flags() != version.default_flags() {
+        return Err(refused(
+            "the Orchard bundle's version or flags are not the ones zecnero-multisig uses",
+        ));
+    }
+    if *b.anchor() != orchard::Anchor::empty_tree() {
+        return Err(refused("the Orchard anchor is not the empty tree's root, so the bundle could spend Orchard notes"));
+    }
+    let actions = orchard::builder::BundleType::DEFAULT
+        .num_actions(version.default_flags(), 0, want.len())
+        .map_err(|e| internal(format!("orchard padding: {e}")))?;
+    if b.actions().len() != actions {
+        return Err(tampered("Orchard action count"));
+    }
+    let ovk = p
+        .orchard_ovk
+        .as_deref()
+        .and_then(|h| hex::decode(h).ok())
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        .ok_or_else(|| tampered("Orchard outgoing viewing key"))?;
+    let mut got = vec![];
+    for (a, v, memo) in
+        crate::orchard_pool::recover_outputs(b, &[orchard::keys::OutgoingViewingKey::from(ovk)])
+            .into_iter()
+            .flatten()
+    {
+        if v > 0 {
+            if memo != memo_empty() {
+                return Err(refused("an Orchard output carries a memo"));
+            }
+            got.push((a, v));
+        }
+    }
+    for (i, bytes, v) in &want {
+        let at = got
+            .iter()
+            .position(|(a, gv)| a.to_raw_address_bytes() == *bytes && gv == v)
+            .ok_or_else(|| tampered("Orchard outputs"))?;
+        receivers[*i] = Some(got.remove(at).0);
+    }
+    if !got.is_empty() {
+        return Err(tampered("Orchard outputs"));
+    }
+    let value_balance = i64::from(*b.value_balance());
+    let paid: u64 = want.iter().map(|w| w.2).sum();
+    if value_balance != -(paid as i64) {
+        return Err(tampered("Orchard value balance"));
+    }
+    b.verify_proof(orchard_verifying_key(version.circuit_version()))
+        .map_err(|_| refused("the Orchard proof does not verify"))?;
+    let sighash = shielded_sighash(tx, values, spk)?;
+    b.binding_validating_key()
+        .verify(&sighash, b.authorization().binding_signature())
+        .map_err(|_| refused("the Orchard binding signature does not verify"))?;
+    for a in b.actions() {
+        a.rk()
+            .verify(&sighash, a.authorization())
+            .map_err(|_| refused("an Orchard spend authorization signature does not verify"))?;
+    }
+    Ok(OrchardReview {
+        value_balance,
+        outputs: want.len(),
+        receivers,
+    })
+}
+
+/// The Orchard verifying key for `version`, built once per process (building it takes
+/// seconds; every command reviews the file more than once).
+fn orchard_verifying_key(
+    version: orchard::circuit::OrchardCircuitVersion,
+) -> &'static orchard::circuit::VerifyingKey {
+    use orchard::circuit::{OrchardCircuitVersion, VerifyingKey};
+    use std::sync::OnceLock;
+    static INSECURE_PRE_NU6_2: OnceLock<VerifyingKey> = OnceLock::new();
+    static FIXED_POST_NU6_2: OnceLock<VerifyingKey> = OnceLock::new();
+    static POST_NU6_3: OnceLock<VerifyingKey> = OnceLock::new();
+    let cell = match version {
+        OrchardCircuitVersion::InsecurePreNu6_2 => &INSECURE_PRE_NU6_2,
+        OrchardCircuitVersion::FixedPostNu6_2 => &FIXED_POST_NU6_2,
+        OrchardCircuitVersion::PostNu6_3 => &POST_NU6_3,
+    };
+    cell.get_or_init(|| VerifyingKey::build(version))
 }
 
 // ------------------------------------------------------------------------ signing
@@ -1563,7 +2015,7 @@ pub fn finalize(p: &Pst) -> Result<Final> {
         Some(signed),
         None,
         data.sapling_bundle().cloned(),
-        None,
+        data.orchard_bundle().cloned(),
     )
     .freeze()
     .map_err(|e| internal(e.to_string()))?;
@@ -1577,7 +2029,8 @@ pub fn finalize(p: &Pst) -> Result<Final> {
     }
     let bt = back.transparent_bundle().ok_or_else(|| internal("no transparent bundle"))?;
     let t_out: u64 = bt.vout.iter().map(|o| o.value().into_u64()).sum();
-    let vb: i64 = back.sapling_bundle().map(|b| i64::from(*b.value_balance())).unwrap_or(0);
+    let vb: i64 = back.sapling_bundle().map(|b| i64::from(*b.value_balance())).unwrap_or(0)
+        + back.orchard_bundle().map(|b| i64::from(*b.value_balance())).unwrap_or(0);
     let fee = r.total_in as i64 - t_out as i64 + vb;
     if fee != r.fee as i64 || fee as u64 != p.fee || r.fee > FEE_CAP {
         return Err(internal("fee changed when adding signatures"));

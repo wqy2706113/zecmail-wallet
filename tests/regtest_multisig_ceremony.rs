@@ -56,6 +56,29 @@ fn run(offline: bool, args: &[&str]) -> (bool, String) {
     (o.status.success(), text)
 }
 
+/// Runs the CLI like `run` (with the network) under GNU time, when installed, and prints its
+/// wall time and peak resident memory: the acceptance numbers of `create` (the Orchard proof)
+/// and of a review.
+fn run_measured(args: &[&str]) -> (bool, String) {
+    let time = std::path::Path::new("/usr/bin/time");
+    if !time.exists() {
+        return run(false, args);
+    }
+    let o = Command::new(time)
+        .args(["-f", "MEASURE %e s, peak RSS %M KiB", BIN])
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    println!("$ zecnero-multisig {}\n{text}", args.join(" "));
+    (o.status.success(), text)
+}
+
 /// Runs the CLI on a new pseudo-terminal, answering each prompt in `answers` in turn.
 fn run_tty(offline: bool, args: &[&str], answers: &[(&str, &str)]) -> (bool, String) {
     run_tty_with(offline, args, None, None, answers)
@@ -105,6 +128,21 @@ fn run_tty_with(
     let mut child = cmd.spawn().unwrap();
     // SAFETY: we own this descriptor.
     unsafe { libc::close(slave) };
+    // A prompt that is never answered (a check that should have refused, and did not) stops
+    // the program after 5 minutes instead of hanging the test.
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pid = child.id() as libc::pid_t;
+    let watch = done.clone();
+    std::thread::spawn(move || {
+        for _ in 0..600 {
+            if watch.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        // SAFETY: kill(2) on our own child, which is not reaped before `done` is set.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    });
     let (mut out, mut next, mut searched, mut buf) = (String::new(), 0, 0, [0u8; 4096]);
     loop {
         match m.read(&mut buf) {
@@ -123,6 +161,7 @@ fn run_tty_with(
             }
         }
     }
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
     let ok = child.wait().unwrap().success();
     let out = out.replace('\r', "");
     println!("$ zecnero-multisig {} (terminal{})\n{out}", args.join(" "), if offline { ", no network" } else { "" });
@@ -440,6 +479,133 @@ fn keygen_random_testnet_rehearsal() {
     assert!(!ok && text.contains("cannot be used with"), "{text}");
 }
 
+/// A Mainnet founder spend to an Orchard address (made with the library from made-up coins:
+/// no node), signed with the CLI by two of the shared test-vector seeds. On Mainnet `sign`
+/// refuses without `--expect-to`, and with an `--expect-to` that is not the payment's Orchard
+/// receiver, before asking for a seed.
+#[test]
+fn mainnet_orchard_spend_needs_expect_to() {
+    let v: Value = serde_json::from_str(VECTORS).unwrap();
+    let cases: Vec<&Value> = v["cases"].as_array().unwrap().iter().take(3).collect();
+    let net = Network::Mainnet;
+    let pks: Vec<String> = cases
+        .iter()
+        .map(|c| c["mainnet"]["pubkey"].as_str().unwrap().to_string())
+        .collect();
+    let ms = multisig::Multisig::from_pubkeys(2, &multisig::parse_pubkeys(&pks.join(",")).unwrap())
+        .unwrap();
+    let ua = |s: u8| {
+        let k = zecnero_wallet::orchard_pool::OrchardKeys::from_seed(net, &[s; 64]).unwrap();
+        zecnero_wallet::orchard_pool::encode_unified(net, &k.address(0).unwrap(), None, None)
+            .unwrap()
+    };
+    let (to, change) = (ua(1), ua(2));
+    let coins: Vec<multisig::Utxo> = (0..2)
+        .map(|i| multisig::Utxo {
+            txid: format!("{:064x}", 0xfeed + i),
+            vout: 0,
+            value: 18_750_000,
+            height: 1 + i,
+            confirmations: 200,
+            coinbase: true,
+        })
+        .collect();
+    let to_d = multisig::Dest::parse(net, &to).unwrap();
+    let change_d = multisig::Dest::parse(net, &change).unwrap();
+    let plan = multisig::plan_with(
+        net,
+        1001,
+        &ms,
+        &coins,
+        to_d,
+        multisig::Amount::Exact(25_000_000),
+        change_d,
+        false,
+        None,
+    )
+    .unwrap();
+    let pst =
+        multisig::create(net, 1000, multisig::DEFAULT_EXPIRY_BLOCKS, &ms, &plan, None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mainnet.psbt");
+    pst.save(&file, false).unwrap();
+    let f = file.to_str().unwrap();
+
+    let (ok, text) = run_tty(
+        false,
+        &["sign", f, "--seed-prompt", "--expect-change", &change],
+        &[],
+    );
+    assert!(
+        !ok && text.contains("on Mainnet, sign needs --expect-to")
+            && !text.contains("Word 1 of 24"),
+        "{text}"
+    );
+    let (ok, text) = run_tty(
+        false,
+        &[
+            "sign",
+            f,
+            "--seed-prompt",
+            "--expect-to",
+            &change,
+            "--expect-change",
+            &change,
+        ],
+        &[],
+    );
+    assert!(
+        !ok && text.contains(&format!("the payment does not go to {change}"))
+            && !text.contains("Word 1 of 24"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&multisig::grouped(&to, 13)),
+        "the screen shows the destination in groups: {text}"
+    );
+    for (i, short) in [(0usize, false), (2, true)] {
+        let words: Vec<String> = cases[i]["mnemonic"]
+            .as_str()
+            .unwrap()
+            .split(' ')
+            .map(String::from)
+            .collect();
+        let mut ans = seed_answers(&words, short);
+        ans.push((CONFIRM.into(), "yes".into()));
+        let (ok, text) = run_tty(
+            false,
+            &[
+                "sign",
+                f,
+                "--seed-prompt",
+                "--expect-to",
+                &to,
+                "--expect-change",
+                &change,
+            ],
+            &refs(&ans),
+        );
+        assert!(ok, "{text}");
+        assert!(
+            text.contains(&format!("This key is key {} of 3", i + 1)),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "Checked: the payment goes to {to}, the address given with --expect-to."
+            )),
+            "{text}"
+        );
+    }
+    let (ok, text) = run(false, &["inspect", f]);
+    assert!(
+        ok && text.contains("Signatures: 2 of 2 inputs have the 2 required"),
+        "{text}"
+    );
+    let done = multisig::finalize(&Pst::load(&file).unwrap()).unwrap();
+    assert_eq!(done.txid, pst.txid);
+}
+
 fn words_of_screen(text: &str) -> Vec<String> {
     (1..=24)
         .map(|n| text.lines().find_map(|l| l.trim_start().strip_prefix(&format!("{n}. "))).unwrap_or_else(|| panic!("word {n}")).trim().to_string())
@@ -524,13 +690,16 @@ fn keygen_random_mainnet_needs_typed_confirmation() {
 /// Founder spends on both sides of NU2 (Regtest "NU6.2" = 2, "NU6.3" = 140), with the shared
 /// test-vector keys: `create` online, `sign --seed-prompt` by two seeds in network-less
 /// processes, `broadcast`, mined, branch id and version read back from the chain, balances
-/// exact. Before NU2 the spend is signed for NU1's 0x02524D5A with its expiry capped below
-/// NU2, and the file records the node's NU2 height for offline signers; a spend signed
+/// exact. Before NU2 a Sapling spend (the path of the ceremony kit and 0.4.0) and an Orchard
+/// spend with Orchard change are signed for NU1's 0x02524D5A with their expiry capped below
+/// NU2, and the files record the node's NU2 height for offline signers; a spend signed
 /// before NU2 and broadcast after it is refused by the node. From NU2 the network is Orchard
-/// only, and this tool pays Sapling and transparent addresses only: `create` refuses, and the
-/// Sapling notes it paid before NU2 are frozen. With `ZECNERO_MULTISIG_PRE_NU2_BIN` (the tool
-/// built against the NU1-only vendored zcash_protocol): it refuses to create once the next
-/// block is NU2's.
+/// only: `create` refuses a Sapling destination and writes no file, and the Sapling notes it
+/// paid before NU2 are frozen; an Orchard spend with Orchard change is signed for NU2's
+/// 0x03524D5A. Each signer's screen shows the Orchard address and the receiver decrypted from
+/// the transaction, and `sign` refuses a wrong `--expect-to` before asking for a seed. With
+/// `ZECNERO_MULTISIG_PRE_NU2_BIN` (an older release: the ceremony kit, 0.4.0): it refuses to
+/// create once the next block is NU2's, and refuses the Orchard spend's version 2 file.
 ///
 /// Run: `ZECNEROD_BIN=<zecnerod nu2/randomx-v2> cargo test --release --test regtest_multisig_ceremony founder_spends_across_nu2 -- --ignored --nocapture`
 #[test]
@@ -596,9 +765,38 @@ fn founder_spends_across_nu2() {
         node.rpc.clone(),
     )
     .unwrap();
+    let (mut wd, _) = Wallet::create(
+        &dir.path().join("d.wallet"),
+        "pd",
+        Network::Regtest,
+        node.rpc.clone(),
+    )
+    .unwrap();
+    let (mut we, _) = Wallet::create(
+        &dir.path().join("e.wallet"),
+        "pe",
+        Network::Regtest,
+        node.rpc.clone(),
+    )
+    .unwrap();
     let a_z = wa.sapling_address().unwrap().address;
     let c_z = wc.sapling_address().unwrap().address;
     mine(&rpc, 101, elsewhere);
+    // Orchard destination D and change E, as unified addresses (D's with a Sapling receiver
+    // too, made before NU2; the multisig pays its Orchard receiver).
+    wd.sync().unwrap();
+    we.sync().unwrap();
+    let d_u = wd.unified_address().unwrap().address;
+    let e_u = we.unified_address().unwrap().address;
+    let d_o = zecnero_wallet::orchard_pool::encode_orchard_only(
+        Network::Regtest,
+        &zecnero_wallet::shield::orchard_receiver(Network::Regtest, &d_u).unwrap(),
+    );
+    let e_o = zecnero_wallet::orchard_pool::encode_orchard_only(
+        Network::Regtest,
+        &zecnero_wallet::shield::orchard_receiver(Network::Regtest, &e_u).unwrap(),
+    );
+    assert!(d_u != d_o, "D's unified address has a Sapling receiver too");
 
     let url = node.rpc.url.clone();
     let cookie = node
@@ -698,6 +896,99 @@ fn founder_spends_across_nu2() {
         assert!(ok, "{text}");
         (f, Pst::load(&file).unwrap())
     };
+    let create_orchard = |name: &str, amount: &str| {
+        let file = dir.path().join(name);
+        let f = file.to_str().unwrap().to_string();
+        let (ok, text) = run_measured(&[
+            "--network",
+            "regtest",
+            "--rpc-url",
+            &url,
+            "--cookie",
+            &cookie,
+            "create",
+            "--from",
+            &founder,
+            "--redeem-script",
+            &redeem,
+            "--to",
+            &d_u,
+            "--amount",
+            amount,
+            "--change",
+            &e_u,
+            "--out",
+            &f,
+        ]);
+        assert!(ok, "{text}");
+        assert!(text.contains("Making the Orchard proof"), "{text}");
+        let (ok, text) = run_measured(&["inspect", &f]);
+        assert!(ok, "{text}");
+        let pst = Pst::load(&file).unwrap();
+        assert_eq!(
+            (
+                pst.version,
+                pst.outputs[0].pool.as_str(),
+                pst.sapling_ovk.is_none()
+            ),
+            (multisig::PST_VERSION_ORCHARD, "orchard", true)
+        );
+        (f, pst)
+    };
+    // What a signer of the Orchard spend sees: D as given and D's Orchard receiver, decrypted
+    // from the transaction, each in groups of 8 characters; the same for the change to E.
+    let sign_orchard = |i: usize, file: &str, short: bool| {
+        let mut ans = seed_answers(&words_of(i), short);
+        ans.push((CONFIRM.into(), "yes".into()));
+        let (ok, text) = run_tty(
+            true,
+            &[
+                "--network",
+                "regtest",
+                "sign",
+                file,
+                "--seed-prompt",
+                "--expect-to",
+                &d_u,
+                "--expect-change",
+                &e_u,
+            ],
+            &refs(&ans),
+        );
+        assert!(ok, "{text}");
+        for want in [
+            format!(
+                "To:        (orchard) in groups of 8:\n             {}\n  Orchard receiver, decrypted from the transaction:\n             {}\n  Amount:    0.30000000 ZMR\n",
+                multisig::grouped(&d_u, 13),
+                multisig::grouped(&d_o, 13)
+            ),
+            format!(
+                "ZMR -> (orchard) in groups of 8:\n             {}\n  Orchard receiver, decrypted from the transaction:\n             {}\n",
+                multisig::grouped(&e_u, 13),
+                multisig::grouped(&e_o, 13)
+            ),
+            format!("Checked: the payment goes to {d_u}, the address given with --expect-to."),
+            format!("Checked: the change goes to {e_u}, the address given with --expect-change."),
+            format!("This key is key {} of 3", i + 1),
+        ] {
+            assert!(text.contains(&want), "sign review lacks {want}:\n{text}");
+        }
+        // The groups, read back without the layout, are the addresses, on lines that fit an
+        // 80-column terminal.
+        for a in [&d_u, &d_o] {
+            let shown = multisig::grouped(a, 13);
+            let g: Vec<&str> = shown.split([' ', '\n']).filter(|x| !x.is_empty()).collect();
+            assert!(
+                g[..g.len() - 1].iter().all(|x| x.len() == 8) && g.concat() == *a,
+                "{shown}"
+            );
+            assert!(
+                shown.lines().all(|l| 13 + l.trim_start().len() <= 80),
+                "{shown}"
+            );
+        }
+        text
+    };
     let amount = parse_zmr("0.3").unwrap();
 
     // ------------------------------------------------------------------ spend 1, before NU2
@@ -734,6 +1025,61 @@ fn founder_spends_across_nu2() {
             wc.balance().unwrap().total
         ),
         (amount, change1)
+    );
+
+    // ------------------------------------------------------------------ Orchard, before NU2
+    let orchard_on_chain = |txid: &str| {
+        let raw = rpc.call("getrawtransaction", json!([txid, 0])).unwrap();
+        let tx = Transaction::read(
+            &hex::decode(raw.as_str().unwrap()).unwrap()[..],
+            BranchId::Nu6,
+        )
+        .unwrap();
+        assert!(tx.sapling_bundle().is_none(), "no Sapling bundle");
+        assert!(
+            tx.transparent_bundle().unwrap().vout.is_empty(),
+            "no transparent outputs"
+        );
+        assert_eq!(
+            tx.orchard_bundle().map(|b| b.actions().len()),
+            Some(2),
+            "an Orchard bundle"
+        );
+    };
+    // Two more founder outputs mature (blocks 4 and 5).
+    mine(&rpc, 2, elsewhere);
+    let (fo1, psto1) = create_orchard("orchard-before.psbt", "0.3");
+    assert_eq!(
+        (
+            psto1.branch_id.as_str(),
+            psto1.expiry_height,
+            psto1.regtest_nu2_height
+        ),
+        ("02524d5a", NU2 - 1, Some(NU2)),
+        "NU1's branch, expiry capped below NU2"
+    );
+    let change_o1 = psto1.inputs.iter().map(|i| i.value).sum::<u64>() - amount - psto1.fee;
+    sign_orchard(0, &fo1, false);
+    sign_orchard(2, &fo1, true);
+    let (ok, text) = online(&["broadcast", &fo1]);
+    assert!(
+        ok && text.contains(&format!("txid {}", psto1.txid)),
+        "{text}"
+    );
+    mine(&rpc, 1, elsewhere);
+    assert_eq!(
+        chain_tx(&psto1.txid),
+        (0x0252_4D5A, NU2 - 1, TxVersion::V5),
+        "on chain: NU1 branch, v5"
+    );
+    orchard_on_chain(&psto1.txid);
+    assert_eq!(
+        (
+            wd.balance().unwrap().orchard_spendable,
+            we.balance().unwrap().total
+        ),
+        (amount, change_o1),
+        "exact Orchard payment and change"
     );
 
     // A spend signed before NU2, broadcast after its expiry (NU2 - 1): the node refuses it.
@@ -812,6 +1158,83 @@ fn founder_spends_across_nu2() {
         (change1, 0),
         "and so is the Sapling change"
     );
+
+    // ------------------------------------------------------------------ from NU2: to Orchard
+    let (fo2, psto2) = create_orchard("orchard-after.psbt", "0.3");
+    assert_eq!(
+        (psto2.branch_id.as_str(), psto2.expiry_height),
+        ("03524d5a", NU2 + multisig::DEFAULT_EXPIRY_BLOCKS),
+        "NU2's branch"
+    );
+    let change_o2 = psto2.inputs.iter().map(|i| i.value).sum::<u64>() - amount - psto2.fee;
+    // A wrong --expect-to (here the change address) is refused before a seed is asked for.
+    let (ok, text) = run_tty(
+        true,
+        &[
+            "--network",
+            "regtest",
+            "sign",
+            &fo2,
+            "--seed-prompt",
+            "--expect-to",
+            &e_u,
+            "--expect-change",
+            &e_u,
+        ],
+        &[],
+    );
+    assert!(
+        !ok && text.contains(&format!("the payment does not go to {e_u}"))
+            && !text.contains("Word 1 of 24"),
+        "{text}"
+    );
+    // An older release refuses the version 2 file before checking anything.
+    if let Some((ok, text)) = run_pre_nu2(&["inspect", &fo2]) {
+        assert!(
+            !ok && text.contains("unsupported format zecnero-multisig-pst version 2"),
+            "pre-NU2 tool: {text}"
+        );
+    }
+    let copy = format!("{fo2}.copy");
+    std::fs::copy(&fo2, &copy).unwrap();
+    sign_orchard(1, &fo2, false);
+    sign_orchard(2, &copy, true);
+    let both = dir.path().join("orchard-both.psbt");
+    let (ok, text) = run(
+        true,
+        &["combine", &fo2, &copy, "--out", both.to_str().unwrap()],
+    );
+    assert!(ok && text.contains("Signatures: 2 of"), "{text}");
+    let (ok, text) = online(&["broadcast", both.to_str().unwrap()]);
+    assert!(
+        ok && text.contains(&format!("txid {}", psto2.txid)),
+        "{text}"
+    );
+    mine(&rpc, 1, elsewhere);
+    let mined = rpc.raw_transaction_verbose(&psto2.txid).unwrap();
+    assert!(
+        mined["height"].as_u64().unwrap() >= NU2 as u64,
+        "mined from NU2"
+    );
+    assert_eq!(
+        chain_tx(&psto2.txid),
+        (
+            0x0352_4D5A,
+            NU2 + multisig::DEFAULT_EXPIRY_BLOCKS,
+            TxVersion::V5
+        ),
+        "on chain: NU2 branch, v5"
+    );
+    orchard_on_chain(&psto2.txid);
+    let bd = wd.balance().unwrap();
+    let be = we.balance().unwrap();
+    println!("Orchard recipient after NU2: {bd:?}\nOrchard change wallet: {be:?}");
+    assert_eq!(
+        (bd.orchard_spendable, bd.total),
+        (2 * amount, 2 * amount),
+        "exact Orchard recipient balance"
+    );
+    assert_eq!(be.total, change_o1 + change_o2, "exact Orchard change");
 }
 
 /// keygen, verify-seed and redeem-script make keys and addresses for one network, so they

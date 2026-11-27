@@ -69,19 +69,23 @@ enum Cmd {
         /// Signatures required (with --pubkeys).
         #[arg(long)]
         m: Option<u8>,
-        /// Destination: a Sapling address, or a transparent address where allowed (Regtest;
-        /// Testnet before the shielded-only upgrade; never on Mainnet).
+        /// Destination: an Orchard unified address (paid through its Orchard receiver; from
+        /// NU1), a Sapling address where the network still has Sapling (the Testnet before NU2;
+        /// never on Mainnet), or a transparent address where allowed (Regtest; the Testnet
+        /// before NU1; never on Mainnet).
         #[arg(long)]
         to: String,
         /// Amount in ZMR, e.g. 12.5
         #[arg(long, conflicts_with = "all", required_unless_present = "all")]
         amount: Option<String>,
-        /// Send everything spendable (up to 100 inputs) less the fee, with no change.
+        /// Send everything spendable (up to 100 inputs, 99 to a shielded address) less the fee,
+        /// with no change.
         #[arg(long)]
         all: bool,
-        /// Where change goes. Under shielded-only (Mainnet; Testnet from the upgrade): a
-        /// Sapling address, required unless the coins cover the amount and fee exactly (or
-        /// --all). Otherwise the default is back to --from.
+        /// Where change goes. Under shielded-only (Mainnet; Testnet from NU1): an Orchard
+        /// unified address (or a Sapling address where the network still has Sapling),
+        /// required unless the coins cover the amount and fee exactly (or --all). Otherwise
+        /// the default is back to --from.
         #[arg(long)]
         change: Option<String>,
         /// Blocks until the transaction expires if not mined (0: never).
@@ -102,9 +106,15 @@ enum Cmd {
         /// key at m/44'/coin'/0'/0/0 (as made by `keygen --dice`).
         #[arg(long)]
         seed_prompt: bool,
+        /// The destination, typed from the payment request (never copied from the file): the
+        /// payment must go to it (for an Orchard payment, to its Orchard receiver, as
+        /// decrypted from the transaction). Required on Mainnet.
+        #[arg(long)]
+        expect_to: Option<String>,
         /// The change address, when change does not go back to the multisig address (on
-        /// Mainnet, coinbase must be spent to Sapling, so change from founder outputs goes to
-        /// a Sapling address). Without it, change anywhere but the multisig is refused.
+        /// Mainnet, coinbase must be spent to shielded outputs, so change from founder outputs
+        /// goes to an Orchard unified address). Without it, change anywhere but the multisig
+        /// is refused. For Orchard change, its Orchard receiver is compared.
         #[arg(long)]
         expect_change: Option<String>,
         /// Save the signed copy here instead of updating FILE.
@@ -173,10 +183,11 @@ enum Cmd {
 
 const WORKFLOW: &str = "Key ceremony (offline, each command with --network): `keygen --dice` or `keygen --random` (on Mainnet, --random \
 asks you to type MAINNET) per key holder -> `verify-seed` of each backup -> `redeem-script --out kit.txt`.\n\
-Spending: `create` (needs a node) -> `sign --seed-prompt` (or --key-prompt) by each key holder, \
-offline, on the same file in turn or on copies with --out and then `combine` -> `broadcast` \
-(needs a node). Only `balance`, `create` and `broadcast` use the network. Every command re-reads \
-the transaction inside the file and refuses a file that does not match it.";
+Spending: `create` (needs a node; pays an Orchard unified address, with Orchard change) -> \
+`sign --seed-prompt` (or --key-prompt) with --expect-to and --expect-change typed from the request, by \
+each key holder, offline, on the same file in turn or on copies with --out and then `combine` -> \
+`broadcast` (needs a node). Only `balance`, `create` and `broadcast` use the network. Every command \
+re-reads the transaction inside the file and refuses a file that does not match it.";
 
 fn network_of(cli: &Cli) -> Result<Network, WalletError> {
     cli.network.as_deref().unwrap_or("testnet").parse()
@@ -436,7 +447,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                 println!("Unconfirmed: {} ZMR", format_zmr(pend));
             }
             if network == Network::Mainnet && utxos.iter().any(|u| u.coinbase) {
-                println!("Mainnet: coinbase outputs can only be spent into shielded (Sapling) outputs.");
+                println!("Mainnet: coinbase outputs can only be spent into shielded (Orchard) outputs.");
             }
         }
         Cmd::Create { from, redeem_script, pubkeys, m, to, amount, all, change, expiry_blocks, out } => {
@@ -486,7 +497,12 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             let last = Some(multisig::multisig_expiry(network, target, *expiry_blocks)).filter(|e| *e != 0);
             let plan = multisig::plan_with(network, target, &ms, &utxos, to_d, amount, change_d, cli.shielded_only, last)?;
             // Re-check the chosen coins against fresh data (value, script, coinbase flag).
-            let fresh = multisig::fetch_utxos(&rpc, network, from, tip, true)?;
+            let spent: Vec<(&str, u32)> = plan
+                .inputs
+                .iter()
+                .map(|u| (u.txid.as_str(), u.vout))
+                .collect();
+            let fresh = multisig::fetch_inputs(&rpc, network, from, tip, &spent)?;
             for u in &plan.inputs {
                 if !fresh.iter().any(|f| f == u) {
                     return Err(WalletError::PreviewStale(format!("{}:{} changed on the node", u.txid, u.vout)));
@@ -498,6 +514,9 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             } else {
                 None
             };
+            if plan.to.is_orchard() || plan.change.as_ref().is_some_and(|(d, _)| d.is_orchard()) {
+                eprintln!("Making the Orchard proof (no parameter files; this takes a few seconds)...");
+            }
             let mut pst = multisig::create(network, tip, *expiry_blocks, &ms, &plan, prover.as_ref())?;
             pst.shielded_only |= cli.shielded_only;
             let r = multisig::review(&pst)?;
@@ -513,7 +532,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                 out.display()
             );
         }
-        Cmd::Sign { file, key_prompt: _, seed_prompt, expect_change, out } => {
+        Cmd::Sign { file, key_prompt: _, seed_prompt, expect_to, expect_change, out } => {
             let (mut p, r) = load_reviewed(cli, file)?;
             if let Some(o) = out {
                 if o.exists() {
@@ -521,9 +540,28 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                 }
             }
             print_review(&r);
+            match expect_to.as_deref() {
+                None if p.network == Network::Mainnet => {
+                    return Err(WalletError::Refused(
+                        "on Mainnet, sign needs --expect-to <destination>, typed from the payment request (never copied \
+                         from the file); not signing"
+                            .into(),
+                    ))
+                }
+                None => {}
+                Some(x) if r.pays("payment", x)? => {
+                    println!("Checked: the payment goes to {x}, the address given with --expect-to.")
+                }
+                Some(x) => {
+                    return Err(WalletError::Refused(format!(
+                        "the payment does not go to {x}, the address given with --expect-to (for an Orchard payment, the \
+                         Orchard receiver decrypted from the transaction is compared); not signing"
+                    )))
+                }
+            }
             for o in r.outputs.iter().filter(|o| o.role == "change") {
                 if o.address != r.from {
-                    if expect_change.as_deref() != Some(o.address.as_str()) {
+                    if !expect_change.as_deref().map(|x| r.pays("change", x)).transpose()?.unwrap_or(false) {
                         return Err(WalletError::Refused(format!(
                             "the change ({} ZMR) goes to {}, not back to the multisig {}; not signing \
                              (if that address is right, sign with --expect-change <that address>)",
@@ -532,7 +570,10 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                             r.from
                         )));
                     }
-                    println!("Checked: the change goes to {}, the address given with --expect-change.", o.address);
+                    println!(
+                        "Checked: the change goes to {}, the address given with --expect-change.",
+                        expect_change.as_deref().unwrap_or_default()
+                    );
                 }
             }
             if r.outputs.iter().any(|o| o.role == "change" && o.address == r.from) {
@@ -600,7 +641,9 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                     p.expiry_height
                 )));
             }
-            let utxos = multisig::fetch_utxos(&rpc, p.network, &p.multisig.address, tip, true)?;
+            let spent: Vec<(&str, u32)> =
+                p.inputs.iter().map(|i| (i.txid.as_str(), i.vout)).collect();
+            let utxos = multisig::fetch_inputs(&rpc, p.network, &p.multisig.address, tip, &spent)?;
             for i in &p.inputs {
                 match utxos.iter().find(|u| u.txid == i.txid && u.vout == i.vout) {
                     Some(u) if u.value == i.value && u.mature() => {}

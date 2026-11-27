@@ -37,15 +37,14 @@ use crate::error::WalletError;
 /// Zecnero's Genesis consensus branch identifier, the bytes "ZMR\x01" (`BranchId::Nu6`):
 /// the Testnet below NU1.
 pub const ZECNERO_BRANCH_ID: u32 = 0x0152_4D5A;
-/// NU1's consensus branch identifier, "ZMR\x02" (`BranchId::Nu6_2`): Mainnet from height 1,
-/// the Testnet from `TESTNET_NU1_HEIGHT`, Regtest from the node's configured "NU6.2" height.
+/// NU1's consensus branch identifier, "ZMR\x02" (`BranchId::Nu6_2`): the Testnet from
+/// `TESTNET_NU1_HEIGHT` up to NU2, Regtest from the node's configured "NU6.2" height.
 pub const ZECNERO_NU1_BRANCH_ID: u32 = 0x0252_4D5A;
 /// NU1's Testnet activation height, from the vendored zcash_protocol (a copy of zebra-chain's
 /// `activation_heights::testnet::NU1`).
 pub const TESTNET_NU1_HEIGHT: u32 = zcash_protocol::consensus::ZECNERO_TESTNET_NU1_HEIGHT;
-/// NU2's consensus branch identifier, "ZMR\x03" (`BranchId::Nu6_3`): the Testnet from
-/// `TESTNET_NU2_HEIGHT`, Regtest from the node's configured "NU6.3" height, Mainnet as the
-/// vendored `MAIN_NETWORK` schedules it.
+/// NU2's consensus branch identifier, "ZMR\x03" (`BranchId::Nu6_3`): Mainnet from height 1,
+/// the Testnet from `TESTNET_NU2_HEIGHT`, Regtest from the node's configured "NU6.3" height.
 pub const ZECNERO_NU2_BRANCH_ID: u32 = 0x0352_4D5A;
 /// NU2's Testnet activation height, from the vendored zcash_protocol (a copy of zebra-chain's
 /// `activation_heights::testnet::NU2`). The Testnet is Orchard only from this height. The
@@ -261,7 +260,7 @@ impl Parameters for ZecneroParams {
     fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
         // Mainnet's schedule is the vendored one (a copy of zebra-chain's
         // `MAINNET_ACTIVATION_HEIGHTS`), so Mainnet's initial upgrade, and with it its branch
-        // id, is set in zecnerod alone.
+        // id, is set in zecnerod alone; `check_linked_constants` refuses one that is not NU2.
         if self.0 == Network::Mainnet {
             return MAIN_NETWORK.activation_height(nu);
         }
@@ -306,8 +305,6 @@ pub fn check_linked_constants() -> Result<(), WalletError> {
         || ZecneroParams(Network::Mainnet).b58_script_address_prefix() != [0x0B, 0xD8]
         || u32::from(BranchId::Nu6_2) != ZECNERO_NU1_BRANCH_ID
         || u32::from(BranchId::Nu6_3) != ZECNERO_NU2_BRANCH_ID
-        // Mainnet starts under NU1 or NU2 (the gate picks which), never the Genesis branch.
-        || (mainnet_first != ZECNERO_NU1_BRANCH_ID && mainnet_first != ZECNERO_NU2_BRANCH_ID)
         || BranchId::for_height(&t, BlockHeight::from_u32(1)) != BranchId::Nu6
         || BranchId::for_height(&t, BlockHeight::from_u32(TESTNET_NU1_HEIGHT)) != BranchId::Nu6_2
         || BranchId::for_height(&t, BlockHeight::from_u32(TESTNET_NU2_HEIGHT - 1)) != BranchId::Nu6_2
@@ -323,6 +320,7 @@ pub fn check_linked_constants() -> Result<(), WalletError> {
             "this build is linked against a non-Zecnero zcash_protocol (branch {branch:#010x}); refusing to run"
         )));
     }
+    check_mainnet_branch(mainnet_first)?;
     // Zecnero's Genesis branch (`Nu6`) verifies Orchard under the fixed post-NU6.2 circuit
     // only. A zcash_protocol that maps `Nu6` to `InsecureV1` (upstream Zcash, or zecnerod's
     // vendored copy before the fix) would prove every Orchard bundle under the old circuit,
@@ -375,6 +373,19 @@ pub fn sapling_expiry(network: Network, target: u32, expiry: u32) -> Option<u32>
         Some(h) => Some(expiry.min(h - 1)),
         None => Some(expiry),
     }
+}
+
+/// Refuses a build whose vendored schedule does not start Mainnet under NU2: Mainnet launches
+/// with NU1 and NU2 active from height 1, and the branch in effect there is NU2's (Zecnero spec
+/// §6, 2026.1.2). A zecnerod tree from before the testnet gate (founder/gate-v1, the 0.3.2
+/// kit's) starts Mainnet under NU1, whose branch id Mainnet nodes refuse from height 1.
+fn check_mainnet_branch(first: u32) -> Result<(), WalletError> {
+    if first != ZECNERO_NU2_BRANCH_ID {
+        return Err(WalletError::Internal(format!(
+            "this build signs Mainnet with branch {first:#010x}, not NU2's {ZECNERO_NU2_BRANCH_ID:#010x}; refusing to run"
+        )));
+    }
+    Ok(())
 }
 
 /// Branch ID for a transaction to be mined at `height`.
@@ -505,10 +516,9 @@ mod tests {
     fn branch_id_per_height() {
         let _g = REGTEST_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let b = |n: Network, h: u32| u32::from(branch_id_for(n, h));
-        // Mainnet: the vendored schedule (NU1 or NU2 from block 1, as the gate sets it in
-        // zecnerod), never the Genesis branch.
+        // Mainnet: the vendored schedule, NU2 from block 1 (`mainnet_signs_nu2_from_height_1`).
         let mainnet = u32::from(BranchId::for_height(&MAIN_NETWORK, BlockHeight::from_u32(1)));
-        assert!(mainnet == ZECNERO_NU1_BRANCH_ID || mainnet == ZECNERO_NU2_BRANCH_ID, "{mainnet:#010x}");
+        assert_eq!(mainnet, ZECNERO_NU2_BRANCH_ID, "{mainnet:#010x}");
         assert_eq!(b(Network::Mainnet, 1), mainnet);
         assert_eq!(b(Network::Mainnet, 1_000_000), mainnet);
         // Testnet: Genesis below NU1, NU1 up to NU2 - 1, NU2 at and above.
@@ -559,6 +569,19 @@ mod tests {
         assert!(is_zecnero_branch(0x0152_4D5A) && is_zecnero_branch(0x0252_4D5A) && is_zecnero_branch(0x0352_4D5A));
         // Zcash's ids for the same variants are not Zecnero's.
         assert!(!is_zecnero_branch(0xc8e7_1055) && !is_zecnero_branch(0x37a5_165b) && !is_zecnero_branch(0x0452_4D5A));
+    }
+
+    /// Mainnet signs with NU2's branch id at every height from block 1 (Zecnero spec §6,
+    /// 2026.1.2); a build that would start Mainnet under NU1 or the Genesis branch refuses to run.
+    #[test]
+    fn mainnet_signs_nu2_from_height_1() {
+        assert_eq!(branch_id_for(Network::Mainnet, 1), BranchId::Nu6_3);
+        assert_eq!(branch_schedule(Network::Mainnet), [(1, BranchId::Nu6_3)]);
+        check_mainnet_branch(ZECNERO_NU2_BRANCH_ID).unwrap();
+        for id in [ZECNERO_NU1_BRANCH_ID, ZECNERO_BRANCH_ID, 0xc8e7_1055] {
+            let e = check_mainnet_branch(id).unwrap_err().to_string();
+            assert!(e.contains("not NU2's 0x03524d5a"), "{id:#010x}: {e}");
+        }
     }
 
     /// NU2 at the Testnet boundary and on Mainnet: the wallet's schedule is the vendored

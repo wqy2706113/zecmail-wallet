@@ -1,5 +1,118 @@
 # zecnero-wallet status
 
+## 0.4.2 (0.4.1 and the main line's November fixes; pre-release review fixes)
+
+Released: [CONFIRM]. Wallet main 4eb80d1 (fixes since 0.4.0 that no release had) with 0.4.1
+(4417fe3) merged, and the fixes of the pre-release review of 2026-11-25; API v4.5. Build against
+zecnerod rc/mainnet-v2 (ad9f7b25a at the review): the wallet uses only its vendored
+zcash_protocol, which starts Mainnet under NU2, and refuses to run against a tree that does not.
+
+From the main line (not in 0.4.1):
+- A pending send settles only once its block is final (20 deep). A reorg that removes the block
+  leaves it pending with its inputs locked, and a sync broadcasts it again: zecnerod does not
+  take back into its mempool a transaction it has seen mined. Before, a send was dropped once
+  mined, and after such a reorg the payment was in no block and no mempool while its coins
+  showed as spendable again.
+- The balance counts a pending send's change once (before: twice, for a block or more).
+- A transaction too large for the node (HTTP 413, from nginx or zecnero-gateway) is
+  `WalletError::TooLarge`: the send is dropped and its inputs are free at once; `send`, `sweep`,
+  `shield` and `move-to-orchard` halve the input cap and try again, down to one input. The
+  exchange records such a withdrawal or shield as rejected, not pending, and halves the input
+  cap for the rest of the `serve` session.
+- Transparent sends and sweeps keep to the input cap. Coin selection, shielded sends and
+  `zecnero-multisig` refuse an amount above the money supply.
+
+Review fixes (2026-11-25):
+- 0.4.1 merged into the main line: `zecnero-multisig` pays Orchard (`sign --expect-to` required
+  on Mainnet) and takes no more inputs than the fee cap pays for; a passphrase change that fails
+  to save keeps the old passphrase. Main's money-supply check in `plan` stays.
+- `--node own` reads `<cache dir>/zecnerod/.cookie`, where zecnerod writes it, or the `zebra`
+  directory's cookie only for a Zecnero install from before the rename (one with Mainnet data
+  belongs to a Zcash Zebra node). Before, it read `<cache dir>/zebra/.cookie`, so
+  `--network mainnet`, whose default is the own node, failed on the cookie or sent a Zcash
+  node's (tests/own_node_cookie.rs, `a_zcash_zebra_directory_is_not_zecnerods`).
+- `zecnero-multisig` `create` and `broadcast` check only the inputs they spend
+  (`multisig::fetch_inputs`). Before, each fetched the transaction of every coin at the founder
+  address, which gains 1,152 a day (`fresh_fetch_asks_only_for_the_spent_inputs`).
+- `sign_send` loads the Sapling parameters only for a plan with a Sapling spend or output, so
+  Orchard and transparent payments, every Mainnet payment among them, never read or download
+  them. Before, a new install's first Mainnet shield or send downloaded 51 MB from the Zecnero
+  mirror, and failed offline (`orchard_builds_need_no_sapling_prover`).
+- `check_linked_constants` requires NU2's branch id (0x03524D5A) on Mainnet from block 1
+  (spec §6, 2026.1.2). Before, it also took NU1's, so a build against an older zecnerod tree
+  (founder/gate-v1, the 0.3.2 kit's) ran and signed for NU1 (`mainnet_signs_nu2_from_height_1`).
+- Regtest `regtest_orchard_reorg_under_a_note` follows the settle-once-final rule: the spend
+  whose block the reorg removes stays pending, is broadcast again and mined, and the balance is
+  exact then and once its block is 20 deep.
+- Release: when 0.4.2 is uploaded it becomes the recommended release in place of 0.4.1; the
+  README badge and download links name 0.4.2 already, so push this branch with the upload. The
+  published 0.4.1 (4417fe3) is an ancestor of this branch: check that again for the commit built.
+
+## 0.4.1 (zecnero-multisig pays Orchard addresses, with Orchard change; two fixes)
+
+Released: [CONFIRM]. 0.4.0 with nu2/multisig-orchard 2bf43eb merged (section below) and two
+fixes, API v4.5. Built against zecnerod release/0.3.0 c3b3b6743, as 0.4.0.
+
+- zecnero-multisig: a founder spend can pay an Orchard unified address, with Orchard change, on
+  Mainnet and on the Testnet before and after NU2; `sign --expect-to` is required on Mainnet.
+  File format version 2 for a spend with an Orchard output; 0.4.0 and the 0.3.0-beta and 0.3.2
+  ceremony kits refuse a version 2 file (Regtest ceremony test). Version 1 files are unchanged.
+- zecnero-multisig: `create` takes no more inputs than the 0.01 ZMR fee cap pays for: 100 with
+  transparent outputs only, 99 with a shielded output (its two padded actions). Before, a
+  `create --all` to an Orchard address was refused for its fee once the address held 100 or
+  more spendable coins (test `inputs_stay_within_the_fee_cap_with_shielded_outputs`).
+- Library: `Wallet::change_passphrase` keeps the old passphrase when the save fails. Before, the
+  next save of the same session (a sync, a new address) wrote the file under the new passphrase
+  (test `a_passphrase_change_that_was_not_saved_changes_nothing`).
+- The `zecnero-wallet` command is unchanged from 0.4.0 apart from the version.
+- Release: when 0.4.1 is uploaded it becomes the recommended Testnet release in place of 0.4.0;
+  the README badge and download links name 0.4.1 already, so push this branch with the upload.
+  Before that, merge the freeze's NU2 heights (the zecnerod tree the release builds against
+  carries them; the wallet has no copy) and build from the signed merge.
+
+## zecnero-multisig: the Orchard output path (on 0.4.0)
+
+Branch nu2/multisig-orchard, API v4.5, with nu2/orchard-only-testnet merged in. A founder spend
+(P2SH 2-of-3 inputs) can pay an Orchard unified address with Orchard change, wherever the
+network has Orchard: Mainnet (Orchard only from block 1) and the Testnet before and after NU2.
+Without it no founder spend can be made on Mainnet, or on the Testnet from NU2.
+
+- `create` (online) builds the Orchard bundle: outputs under a random outgoing viewing key stored
+  in the file, padded to two actions, anchored at the empty tree's root (every spend is a dummy;
+  zecnerod keeps that root among its anchors from genesis), the Halo2 proof (no parameter files)
+  and the bundle's binding and dummy-spend signatures over the ZIP-244 shielded sighash. The
+  offline signers sign the transparent inputs only; each input's SIGHASH_ALL digest covers every
+  Orchard action's note commitment and ciphertexts and the value balance.
+- Every command checks the bundle against the file: branch defaults for version and flags, the
+  empty-tree anchor, no more actions than the outputs need, the outputs decrypted with the file's
+  key (receiver, value, empty memo), the value balance, and the proof and signatures as zecnerod
+  verifies them.
+- `sign` and `inspect` show an Orchard destination and change as the unified address and the
+  receiver decrypted from the transaction, in groups of 8 characters, with the branch id;
+  `sign --expect-to` (required on Mainnet) and `--expect-change` compare Orchard receivers. The
+  recovery kit's spend steps give `--expect-to`.
+- File format version 2, only for a spend with an Orchard output; every other spend is still
+  version 1, field for field as 0.4.0 writes it (0.4.0 fixtures in tests/vectors). 0.4.0 and the
+  0.3.0-beta ceremony kit refuse a version 2 file when loading it.
+- Sapling outputs stay refused where the network is Orchard only; Orchard is refused before NU1.
+
+Tests (worktree with ../zecnerod at release/0.3.0 d6ce5eda5; node = zecnerod 0.3.0, the shared
+v2 Regtest build; builds through run/rust2.sh): `cargo test --release --lib` 103 pass, 1
+ignored; clippy --all-targets clean; the CLI tests 4 pass (new: a Mainnet Orchard spend signed
+offline by two seeds, refused without `--expect-to` and with a wrong one). Regtest
+regtest_multisig_ceremony 2 pass: founder_spends_across_nu2 (NU1 at 2, NU2 at 140) now also
+makes an Orchard spend with Orchard change before NU2 (0x02524D5A, expiry NU2 - 1) and one
+after it (0x03524D5A), each signed by two seeds in network-less processes, mined, with exact
+balances; a Sapling spend from NU2 is refused with no file written; a wrong `--expect-to` is
+refused before a seed is asked for; the ceremony kit (0.3.0-beta) and 0.4.0 each refuse the
+version 2 file. Each Orchard rule broken on purpose fails tests (sighash or finalize without
+the Orchard bundle, version and flags, anchor, action count, value balance, proof check,
+`--expect-to` optional on Mainnet or unchecked, Sapling where Orchard only, Orchard before NU1:
+11 of 11 caught). `create` with an Orchard output took 3 to 11 s and 109 MiB peak RSS on the
+WSL2 build machine (i7-13700KF, other builds running); a review (`inspect`) 0.7 s and 14 MiB.
+The crate is not rustfmt-formatted: new functions are rustfmt-clean; lines added inside
+existing functions follow their style (multisig.rs +5 rustfmt hunks, tests.rs and the CLI +1).
+
 ## 0.4.0 (Testnet NU2: branch id 0x03524D5A, Orchard only from NU2, move-to-orchard)
 
 Branch nu2/orchard-only-testnet, API v4.4. On 0.3.2 (mainnet/orchard-only) with the ceremony
