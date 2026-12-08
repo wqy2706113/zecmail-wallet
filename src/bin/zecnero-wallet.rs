@@ -8,7 +8,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use zecnero_wallet::{
-    default_wallet_path, format_zmr, parse_zmr, Network, NodeMode, RpcConfig, SendPreview, Wallet, WalletError,
+    default_wallet_path, format_zmr, parse_zmr, Network, NodeMode, RpcConfig, SendPreview, SentTransaction, Wallet,
+    WalletError,
 };
 use zeroize::Zeroizing;
 
@@ -294,7 +295,7 @@ fn send_splitting(
     again: impl Fn(&mut Wallet) -> Result<SendPreview, WalletError>,
 ) -> Result<Option<String>, WalletError> {
     loop {
-        let m = match w.confirm_send(&p) {
+        let m = match sign_and_broadcast(w, &p) {
             Ok(s) => return Ok(Some(s.txid)),
             Err(WalletError::TooLarge(m)) => m,
             Err(e) => return Err(e),
@@ -317,6 +318,27 @@ fn send_splitting(
             return Ok(None);
         }
     }
+}
+
+/// `Wallet::confirm_send`, except for what a failed broadcast says. After a busy or unreachable
+/// node the library keeps the send pending (`Wallet::record_broadcast`) and the next sync
+/// broadcasts it again, so the error says that in place of the node's own text, which may say to
+/// try again: a second send would spend other notes, and both could be mined.
+fn sign_and_broadcast(w: &mut Wallet, p: &SendPreview) -> Result<SentTransaction, WalletError> {
+    let signed = w.sign_send(p)?;
+    w.broadcast(&signed).map_err(|e| {
+        let kept = format!(
+            "the node did not confirm the payment. It is saved as pending, and the next sync (any command that \
+             reads the node, such as `balance`) sends it again, so it may still be paid. Don't send it again. If \
+             it isn't mined by block {}, it expires and its funds can be spent again.",
+            signed.expiry_height
+        );
+        match e {
+            WalletError::NodeBusy(_) => WalletError::NodeBusy(kept),
+            WalletError::NodeUnreachable(_) => WalletError::NodeUnreachable(kept),
+            e => e,
+        }
+    })
 }
 
 fn confirm(p: &SendPreview) -> Result<bool, WalletError> {
@@ -940,7 +962,7 @@ fn run(cli: Cli) -> Result<(), WalletError> {
                     println!("Cancelled.");
                     return Ok(());
                 }
-                let s = match w.confirm_send(&p) {
+                let s = match sign_and_broadcast(&mut w, &p) {
                     Ok(s) => s,
                     // Never reached the node: the next preview moves fewer notes at once.
                     Err(WalletError::TooLarge(m)) => match w.halve_input_cap() {
