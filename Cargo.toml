@@ -21,6 +21,8 @@ name = "zecnero-multisig"
 path = "src/bin/zecnero-multisig.rs"
 
 [dependencies]
+hpke = { version = "=0.12.0", default-features = false, features = ["alloc", "x25519"] }
+ring = "=0.17.14"
 # Consensus constants (branch ID 0x01524D5A, N1/N3/nm/n2 prefixes) come from the vendored
 # zcash_protocol in zecnerod via [patch.crates-io] below.
 zcash_protocol = "0.10"

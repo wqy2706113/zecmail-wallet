@@ -521,6 +521,10 @@ mod tests {
 
     #[test]
     fn signed_v5_tx_has_zecnero_branch_and_valid_signature() {
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+
         use crate::keys::{address_of, parse_wif};
         let net = Network::Regtest;
         let sk = parse_wif(net, "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA").unwrap();

@@ -4,6 +4,8 @@
 pub mod error;
 pub mod exchange;
 pub mod keys;
+pub mod mail_identity;
+pub mod mail_message;
 pub mod multisig;
 pub mod orchard_pool;
 pub mod params;
@@ -113,3 +115,9 @@ mod send_check {
         assert_send::<crate::Wallet>();
     }
 }
+
+pub mod mail_crypto;
+
+pub mod mail_keys;
+
+pub mod mail_outbox;

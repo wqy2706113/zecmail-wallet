@@ -2075,6 +2075,80 @@ impl Wallet {
     /// are used first. Change goes to the wallet's Orchard change address when Orchard notes
     /// are spent (or only Orchard is paid), else to its Sapling change address. v2.1; Orchard
     /// since v4.
+
+    /// ZecMail experimental Orchard-only fee quote.
+    /// Does not sign, broadcast, or retain a send preview.
+    pub fn mail_fee_quote(
+        &mut self,
+        to: &str,
+        memos: &[String],
+    ) -> Result<(u64, u64)> {
+        use crate::shield::{Recipient, PlannedPayment};
+
+
+        self.require_spend(
+            "sending mail needs a spending key"
+        )?;
+
+        if memos.is_empty() || memos.len() > 16 {
+            return Err(WalletError::InvalidAmount(
+                "Invalid mail fragment count".into()
+            ));
+        }
+
+        self.sync_if_auto()?;
+        self.check_send_gate()?;
+
+        if !self.orchard_active() {
+            return Err(WalletError::InvalidAmount(
+                "Orchard is not active".into()
+            ));
+        }
+
+        let mut payments = Vec::new();
+
+        for memo in memos {
+            if !memo.starts_with("ZMAIL1:")
+                || memo.len() > 512
+            {
+                return Err(WalletError::InvalidAmount(
+                    "Invalid ZecMail memo".into()
+                ));
+            }
+
+            let recipient =
+                self.parse_recipient(to, Some(memo))?;
+
+            if !matches!(
+                &recipient,
+                Recipient::Orchard { .. }
+            ) {
+                return Err(WalletError::InvalidAddress(
+                    "ZecMail requires an Orchard recipient".into()
+                ));
+            }
+
+            payments.push(PlannedPayment {
+                recipient,
+                amount: tx::DUST,
+            });
+        }
+
+        // Only Orchard inputs are eligible.
+        let orchard_notes = self.orchard_notes_now();
+
+        let plan = self.select_shielded_payments(
+            &[],
+            &[],
+            &orchard_notes,
+            payments,
+        )?;
+
+        let amount = tx::DUST * memos.len() as u64;
+
+        Ok((amount, plan.fee))
+    }
+
     pub fn preview_send_shielded(&mut self, to: &str, amount: Zatoshis, memo: Option<&str>) -> Result<SendPreview> {
         self.require_spend("sending needs a spending key")?;
         let recipient = self.parse_recipient(to, memo)?;
@@ -2861,6 +2935,47 @@ impl Wallet {
         } else if self.keep_for_rebroadcast(signed) {
             self.save()?;
         }
+        Ok(())
+    }
+
+    /// Persists an explicitly authorized broadcast before network I/O.
+    /// A later sync may rebroadcast these same signed bytes.
+    pub fn prepare_broadcast(&mut self, signed: &SignedTransaction) -> Result<()> {
+        self.require_spend("broadcast requires a spending wallet")?;
+
+        if signed.raw_hex.is_empty() {
+            return Err(WalletError::Internal(
+                "Empty signed transaction".into()
+            ));
+        }
+
+        let pending = self.data.pending.iter_mut()
+            .find(|p| p.txid == signed.txid)
+            .ok_or_else(|| WalletError::PreviewStale(
+                "Pending transaction not found".into()
+            ))?;
+
+        let changed = pending.raw_hex.is_empty();
+
+        if changed {
+            pending.raw_hex = signed.raw_hex.clone();
+        } else if pending.raw_hex != signed.raw_hex {
+            return Err(WalletError::Internal(
+                "Signed transaction mismatch".into()
+            ));
+        }
+
+        if let Err(e) = self.save() {
+            if changed {
+                if let Some(p) = self.data.pending.iter_mut()
+                    .find(|p| p.txid == signed.txid)
+                {
+                    p.raw_hex.clear();
+                }
+            }
+            return Err(e);
+        }
+
         Ok(())
     }
 
@@ -3809,6 +3924,80 @@ pub(crate) mod tests {
     /// broadcasts a pending send again only once the caller has broadcast it. A pool that
     /// abandons a payout it signed, and pays the same balances again, relies on this. Fails if
     /// the sync gets the signed transaction from `sign_send`.
+    #[test]
+    fn zecmail_prepare_broadcast_persists_authorized_transaction() {
+        let _g = crate::params::REGTEST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+
+        crate::params::set_regtest_nu1_height(None);
+        crate::params::set_regtest_nu2_height(None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zecmail-test.wallet");
+        let net = Network::Regtest;
+
+        let (mut w, _) =
+            Wallet::create(&path, "pw", net, offline(net)).unwrap();
+
+        with_coins(&mut w, 200, &[100_000_000]);
+
+        let to = "nmFjRjhupgdgVhG9GW8USBQyWhoJ84tLMND";
+
+        let preview = w.preview_send(to, 50_000_000).unwrap();
+        let signed = w.sign_send(&preview).unwrap();
+
+        // Signing alone does not authorize broadcasting.
+        assert_eq!(
+            w.begin_sync().unwrap().pending,
+            [(signed.txid.clone(), String::new(), signed.expiry_height)]
+        );
+
+        // Explicit authorization persists the original signed bytes.
+        w.prepare_broadcast(&signed).unwrap();
+
+        let expected = [(
+            signed.txid.clone(),
+            signed.raw_hex.clone(),
+            signed.expiry_height,
+        )];
+
+        assert_eq!(
+            w.begin_sync().unwrap().pending,
+            expected
+        );
+
+        // Repeated authorization must not create another transaction.
+        w.prepare_broadcast(&signed).unwrap();
+
+        assert_eq!(
+            w.begin_sync().unwrap().pending,
+            expected
+        );
+
+        assert_eq!(w.data.pending.len(), 1);
+        assert_eq!(
+            w.data.pending[0].raw_hex,
+            signed.raw_hex
+        );
+
+        let expected_disk =
+            serde_json::to_value(&w.data).unwrap();
+
+        // Close the wallet, then verify its encrypted persisted state.
+        drop(w);
+
+        let (saved_network, plaintext) =
+            storage::read_encrypted(&path, "pw").unwrap();
+
+        assert_eq!(saved_network, net);
+
+        let actual_disk: serde_json::Value =
+            serde_json::from_slice(&plaintext).unwrap();
+
+        assert_eq!(actual_disk, expected_disk);
+    }
+
     #[test]
     fn a_sync_broadcasts_again_only_what_the_caller_broadcast() {
         let _g = crate::params::REGTEST_TEST_LOCK
@@ -4920,5 +5109,1125 @@ pub(crate) mod tests {
         }
         crate::params::set_regtest_nu1_height(None);
         crate::params::set_regtest_nu2_height(None);
+    }
+}
+
+
+// ===================================================
+// ZecMail ID - encrypted wallet-bound identity
+// ===================================================
+
+impl Wallet {
+    fn mail_network_name(&self) -> &'static str {
+        match self.data.network {
+            Network::Mainnet => "mainnet",
+            Network::Testnet => "testnet",
+            Network::Regtest => "regtest",
+        }
+    }
+
+    fn mail_identity_path(&self) -> PathBuf {
+        let mut name = self.path.as_os_str().to_os_string();
+        name.push(".zecmail-id");
+        PathBuf::from(name)
+    }
+
+    fn mail_derive_key(
+        &self,
+        purpose: &str,
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        let seed = self.seed()?;
+
+        let key = ring::hmac::Key::new(
+            ring::hmac::HMAC_SHA256,
+            &seed[..],
+        );
+
+        let context = format!(
+            "ZecMail/v1/{}/{}",
+            self.mail_network_name(),
+            purpose
+        );
+
+        let tag = ring::hmac::sign(
+            &key,
+            context.as_bytes()
+        );
+
+        let mut result =
+            Zeroizing::new([0u8; 32]);
+
+        result.copy_from_slice(tag.as_ref());
+
+        Ok(result)
+    }
+
+    pub fn mail_identity_get(
+        &self,
+    ) -> Result<Option<crate::mail_identity::IdentityCard>> {
+        self.require_spend(
+            "mail identity needs a spending wallet"
+        )?;
+
+        let path = self.mail_identity_path();
+
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+
+        let storage_key =
+            self.mail_derive_key("identity-storage")?;
+
+        let password = Zeroizing::new(
+            hex::encode(&storage_key[..])
+        );
+
+        let (network, plaintext) =
+            storage::read_encrypted(
+                &path,
+                &password
+            )?;
+
+        if network != self.data.network {
+            return Err(WalletError::Internal(
+                "Mail identity network mismatch".into()
+            ));
+        }
+
+        let card: crate::mail_identity::IdentityCard =
+            serde_json::from_slice(&plaintext)
+                .map_err(|_| WalletError::Internal(
+                    "Invalid encrypted mail identity".into()
+                ))?;
+
+        crate::mail_identity::verify_card(&card)
+            .map_err(WalletError::Internal)?;
+
+        if card.payload.network != self.mail_network_name() {
+            return Err(WalletError::Internal(
+                "Mail identity network mismatch".into()
+            ));
+        }
+
+        let signing_key =
+            self.mail_derive_key("identity-signing")?;
+
+        let expected =
+            crate::mail_identity::create_card(
+                &signing_key,
+                &card.payload.alias,
+                self.mail_network_name(),
+                &card.payload.reply_address,
+            ).map_err(WalletError::Internal)?;
+
+        if expected.payload.public_key
+            != card.payload.public_key
+        {
+            return Err(WalletError::Internal(
+                "Mail identity belongs to another wallet".into()
+            ));
+        }
+
+        Ok(Some(card))
+    }
+
+    pub fn mail_identity_create(
+        &self,
+        alias: &str,
+    ) -> Result<crate::mail_identity::IdentityCard> {
+        self.require_spend(
+            "mail identity needs a spending wallet"
+        )?;
+
+        let alias = alias.trim();
+
+        if !crate::mail_identity::validate_alias(alias) {
+            return Err(WalletError::InvalidAddress(
+                "Invalid ZecMail alias".into()
+            ));
+        }
+
+        let path = self.mail_identity_path();
+
+        if path.try_exists()? {
+            return Err(WalletError::Internal(
+                "A ZecMail identity already exists".into()
+            ));
+        }
+
+        let address =
+            self.unified_address()?.address;
+
+        let receivers =
+            crate::orchard_pool::decode_unified(
+                self.data.network,
+                &address,
+            )?.ok_or_else(|| {
+                WalletError::InvalidAddress(
+                    "Invalid unified address".into()
+                )
+            })?;
+
+        let orchard = receivers.orchard.ok_or_else(|| {
+            WalletError::InvalidAddress(
+                "Orchard address required".into()
+            )
+        })?;
+
+        // Store an Orchard-only receiving address.
+        let address =
+            crate::orchard_pool::encode_orchard_only(
+                self.data.network,
+                &orchard,
+            );
+
+        let signing_key =
+            self.mail_derive_key("identity-signing")?;
+
+        let card =
+            crate::mail_identity::create_card(
+                &signing_key,
+                alias,
+                self.mail_network_name(),
+                &address,
+            ).map_err(WalletError::Internal)?;
+
+        let storage_key =
+            self.mail_derive_key("identity-storage")?;
+
+        let password = Zeroizing::new(
+            hex::encode(&storage_key[..])
+        );
+
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(&card)
+                .map_err(|_| WalletError::Internal(
+                    "Mail identity encoding failed".into()
+                ))?
+        );
+
+        storage::write_encrypted(
+            &path,
+            self.data.network,
+            &password,
+            &plaintext,
+        )?;
+
+        Ok(card)
+    }
+}
+
+
+// ===================================================
+// ZecMail encrypted contacts
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct MailContactRecord {
+    pub card: crate::mail_identity::IdentityCard,
+
+    #[serde(default)]
+    pub fingerprint_checked: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum MailContactStored {
+    Record(MailContactRecord),
+    Legacy(crate::mail_identity::IdentityCard),
+}
+
+// ===================================================
+
+impl Wallet {
+    fn mail_contacts_path(&self) -> PathBuf {
+        let mut name = self.path.as_os_str().to_os_string();
+        name.push(".zecmail-contacts");
+        PathBuf::from(name)
+    }
+
+    pub fn mail_validate_contact(
+        &self,
+        card: &crate::mail_identity::IdentityCard,
+    ) -> Result<String> {
+        let fingerprint =
+            crate::mail_identity::verify_card(card)
+                .map_err(WalletError::Internal)?;
+
+        if card.payload.network != self.mail_network_name() {
+            return Err(WalletError::InvalidAddress(
+                "Contact belongs to another network".into()
+            ));
+        }
+
+        let address = &card.payload.reply_address;
+
+        let receivers =
+            crate::orchard_pool::decode_unified(
+                self.data.network,
+                address,
+            )?.ok_or_else(|| {
+                WalletError::InvalidAddress(
+                    "Invalid contact address".into()
+                )
+            })?;
+
+        if receivers.orchard.is_none()
+            || receivers.sapling.is_some()
+            || receivers.p2pkh.is_some()
+            || receivers.p2sh.is_some()
+        {
+            return Err(WalletError::InvalidAddress(
+                "Contact must use an Orchard-only address".into()
+            ));
+        }
+
+        Ok(fingerprint)
+    }
+
+    pub fn mail_contacts_records(
+        &self,
+    ) -> Result<Vec<MailContactRecord>> {
+        self.require_spend(
+            "Mail contacts need an unlocked spending wallet"
+        )?;
+
+        let path = self.mail_contacts_path();
+
+        if !path.try_exists()? {
+            return Ok(Vec::new());
+        }
+
+        let key =
+            self.mail_derive_key("contacts-storage")?;
+
+        let password = Zeroizing::new(
+            hex::encode(&key[..])
+        );
+
+        let (network, plaintext) =
+            storage::read_encrypted(
+                &path,
+                &password
+            )?;
+
+        if network != self.data.network {
+            return Err(WalletError::Internal(
+                "Contact network mismatch".into()
+            ));
+        }
+
+        let stored:
+            Vec<MailContactStored> =
+            serde_json::from_slice(&plaintext)
+                .map_err(|_| WalletError::Internal(
+                    "Invalid contact storage".into()
+                ))?;
+
+        let contacts: Vec<MailContactRecord> =
+            stored.into_iter().map(|entry| {
+                match entry {
+                    MailContactStored::Record(record) => record,
+                    MailContactStored::Legacy(card) => {
+                        MailContactRecord {
+                            card,
+                            fingerprint_checked: false,
+                        }
+                    }
+                }
+            }).collect();
+
+        if contacts.len() > 200 {
+            return Err(WalletError::Internal(
+                "Too many contacts".into()
+            ));
+        }
+
+        let mut seen =
+            std::collections::HashSet::new();
+
+        for record in &contacts {
+            let fingerprint =
+                self.mail_validate_contact(&record.card)?;
+
+            if !seen.insert(fingerprint) {
+                return Err(WalletError::Internal(
+                    "Duplicate contact identity".into()
+                ));
+            }
+        }
+
+        Ok(contacts)
+    }
+
+    pub fn mail_contacts_get(
+        &self,
+    ) -> Result<Vec<crate::mail_identity::IdentityCard>> {
+        Ok(self.mail_contacts_records()?
+            .into_iter()
+            .map(|record| record.card)
+            .collect())
+    }
+
+    pub fn mail_contact_inspect(
+        &self,
+        json: &str,
+    ) -> Result<crate::mail_identity::IdentityCard> {
+        self.require_spend("Mail contact inspection needs a wallet")?;
+
+        if json.len() > 8192 {
+            return Err(WalletError::Internal(
+                "Identity card is too large".into()
+            ));
+        }
+
+        let card: crate::mail_identity::IdentityCard =
+            serde_json::from_str(json)
+                .map_err(|_| WalletError::Internal(
+                    "Invalid identity card JSON".into()
+                ))?;
+
+        self.mail_validate_contact(&card)?;
+
+        Ok(card)
+    }
+
+    pub fn mail_contact_import(
+        &self,
+        json: &str,
+        expected_fingerprint: &str,
+    ) -> Result<MailContactRecord> {
+        self.require_spend(
+            "Contact import needs an unlocked spending wallet"
+        )?;
+
+        if json.len() > 8192 {
+            return Err(WalletError::Internal(
+                "Identity card is too large".into()
+            ));
+        }
+
+        let card: crate::mail_identity::IdentityCard =
+            serde_json::from_str(json)
+                .map_err(|_| WalletError::Internal(
+                    "Invalid identity card JSON".into()
+                ))?;
+
+        let fingerprint =
+            self.mail_validate_contact(&card)?;
+
+        let expected =
+            expected_fingerprint.trim().to_ascii_lowercase();
+
+        let fingerprint_checked = !expected.is_empty();
+
+        if fingerprint_checked && fingerprint != expected {
+            return Err(WalletError::Internal(
+                "Contact fingerprint does not match".into()
+            ));
+        }
+
+        let mut contacts =
+            self.mail_contacts_records()?;
+
+        if contacts.len() >= 200 {
+            return Err(WalletError::Internal(
+                "Contact limit reached".into()
+            ));
+        }
+
+        for existing in &contacts {
+            if existing.card.payload.public_key
+                == card.payload.public_key
+            {
+                return Err(WalletError::Internal(
+                    "This identity already exists".into()
+                ));
+            }
+        }
+
+        let record = MailContactRecord {
+            card,
+            fingerprint_checked,
+        };
+
+        contacts.push(record.clone());
+
+        let key =
+            self.mail_derive_key("contacts-storage")?;
+
+        let password = Zeroizing::new(
+            hex::encode(&key[..])
+        );
+
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(&contacts)
+                .map_err(|_| WalletError::Internal(
+                    "Contact encoding failed".into()
+                ))?
+        );
+
+        storage::write_encrypted(
+            &self.mail_contacts_path(),
+            self.data.network,
+            &password,
+            &plaintext,
+        )?;
+
+        Ok(record)
+    }
+
+    pub fn mail_resolve_recipient(
+        &self,
+        input: &str,
+    ) -> Result<String> {
+        let input = input.trim();
+
+        let alias =
+            input.strip_suffix("@zecmail")
+                .unwrap_or(input);
+
+        // Direct addresses continue to the official
+        // transaction recipient validator.
+        if !crate::mail_identity::validate_alias(alias) {
+            return Ok(input.to_owned());
+        }
+
+        let contacts =
+            self.mail_contacts_get()?;
+
+        let mut matches = Vec::new();
+
+        for contact in contacts {
+            if contact.payload.alias == alias {
+                matches.push(
+                    contact.payload.reply_address
+                );
+            }
+        }
+
+        // Permit resolving one's own alias.
+        if let Some(own) = self.mail_identity_get()? {
+            if own.payload.alias == alias {
+                matches.push(
+                    own.payload.reply_address
+                );
+            }
+        }
+
+        match matches.len() {
+            0 => Err(WalletError::InvalidAddress(
+                "ZecMail alias not found in local contacts".into()
+            )),
+
+            1 => Ok(matches.remove(0)),
+
+            _ => Err(WalletError::InvalidAddress(
+                "Ambiguous alias; select a contact by fingerprint".into()
+            )),
+        }
+    }
+}
+
+
+// ===================================================
+// ZecMail signed message preparation
+// ===================================================
+
+impl Wallet {
+    pub fn mail_prepare_signed(
+        &self,
+        to: &str,
+        id: &str,
+        subject: &str,
+        body: &str,
+    ) -> Result<(String, String)> {
+        self.require_spend(
+            "Signing mail needs an unlocked spending wallet"
+        )?;
+
+        let sender = self.mail_identity_get()?
+            .ok_or_else(|| WalletError::Internal(
+                "Create your ZecMail identity first".into()
+            ))?;
+
+        let recipient =
+            self.mail_resolve_recipient(to)?;
+
+        let receivers =
+            crate::orchard_pool::decode_unified(
+                self.data.network,
+                &recipient,
+            )?.ok_or_else(|| {
+                WalletError::InvalidAddress(
+                    "An Orchard recipient is required".into()
+                )
+            })?;
+
+        let orchard = receivers.orchard
+            .ok_or_else(|| WalletError::InvalidAddress(
+                "Recipient has no Orchard receiver".into()
+            ))?;
+
+        let recipient =
+            crate::orchard_pool::encode_orchard_only(
+                self.data.network,
+                &orchard,
+            );
+
+        let key =
+            self.mail_derive_key("identity-signing")?;
+
+        let payload = crate::mail_message::MailPayload {
+            version: 1,
+            id: id.to_owned(),
+            sender,
+            recipient: recipient.clone(),
+            subject: subject.to_owned(),
+            body: body.to_owned(),
+        };
+
+        let mail =
+            crate::mail_message::sign_mail(
+                &key,
+                payload,
+            ).map_err(WalletError::Internal)?;
+
+        crate::mail_message::verify_mail(&mail)
+            .map_err(WalletError::Internal)?;
+
+        let json = serde_json::to_string(&mail)
+            .map_err(|_| WalletError::Internal(
+                "Signed mail encoding failed".into()
+            ))?;
+
+        Ok((recipient, json))
+    }
+}
+
+
+// ===================================================
+// ZecMail real Orchard transaction preview
+// ===================================================
+
+impl Wallet {
+    pub fn mail_preview_transaction(
+        &mut self,
+        to: &str,
+        memos: &[String],
+    ) -> Result<SendPreview> {
+        use crate::shield::{Recipient, PlannedPayment};
+
+        self.require_spend(
+            "Mail sending requires a spending wallet"
+        )?;
+
+
+        if memos.is_empty() || memos.len() > 16 {
+            return Err(WalletError::InvalidAmount(
+                "Invalid mail fragment count".into()
+            ));
+        }
+
+        self.sync_if_auto()?;
+        self.check_send_gate()?;
+
+        if !self.orchard_active() {
+            return Err(WalletError::InvalidAmount(
+                "Orchard is not active".into()
+            ));
+        }
+
+        let mut planned = Vec::new();
+        let mut payments = Vec::new();
+
+        for memo in memos {
+            if !memo.starts_with("ZMAIL1:")
+                || memo.len() > 512
+            {
+                return Err(WalletError::InvalidAmount(
+                    "Invalid mail fragment".into()
+                ));
+            }
+
+            let recipient =
+                self.parse_recipient(to, Some(memo))?;
+
+            if !matches!(
+                &recipient,
+                Recipient::Orchard { .. }
+            ) {
+                return Err(WalletError::InvalidAddress(
+                    "Mail requires an Orchard recipient".into()
+                ));
+            }
+
+            planned.push(PlannedPayment {
+                recipient,
+                amount: tx::DUST,
+            });
+
+            payments.push(Payment {
+                to: to.to_owned(),
+                amount: tx::DUST,
+                memo: Some(memo.clone()),
+            });
+        }
+
+        let notes = self.orchard_notes_now();
+
+        // No transparent or Sapling funding inputs.
+        let plan = self.select_shielded_payments(
+            &[],
+            &[],
+            &notes,
+            planned,
+        )?;
+
+        let mut preview =
+            self.make_shielded_preview(
+                to,
+                plan,
+                "shielded",
+                false,
+            )?;
+
+        if let Some(state) =
+            self.previews.get_mut(&preview.id)
+        {
+            state.preview.recipients =
+                payments.clone();
+        }
+
+        preview.recipients = payments;
+
+        Ok(preview)
+    }
+
+    pub fn mail_discard_preview(
+        &mut self,
+        id: &str,
+    ) {
+        self.previews.remove(id);
+    }
+}
+
+
+impl Wallet {
+    /// Raw external Orchard text memos from the
+    /// wallet's current confirmed scan state.
+    pub fn mail_raw_memos(
+        &self,
+    ) -> Result<Vec<(String, u32, u32, String, String)>> {
+        use zcash_protocol::memo::{Memo, MemoBytes};
+
+        let Some(state) =
+            self.data.sapling.as_ref()
+        else {
+            return Ok(Vec::new());
+        };
+
+        let Some(tip) = state.tip.as_ref()
+        else {
+            return Ok(Vec::new());
+        };
+
+        let mut rows = Vec::new();
+
+        for record in &tip.orchard_notes {
+            if record.internal
+                || record.height > tip.height
+            {
+                continue;
+            }
+
+            let Ok(bytes) =
+                hex::decode(&record.memo)
+            else {
+                continue;
+            };
+
+            let Ok(mb) =
+                MemoBytes::from_bytes(&bytes)
+            else {
+                continue;
+            };
+
+            let Ok(Memo::Text(text)) =
+                Memo::try_from(mb)
+            else {
+                continue;
+            };
+
+            let text: &str = &text;
+
+            if !text.starts_with("ZMAIL1:") {
+                continue;
+            }
+
+            let Ok(note) = record.note()
+            else {
+                continue;
+            };
+
+            let address =
+                crate::orchard_pool::encode_orchard_only(
+                    self.data.network,
+                    &note.recipient(),
+                );
+
+            rows.push((
+                record.txid.clone(),
+                record.height,
+                tip.height - record.height + 1,
+                address,
+                text.to_owned(),
+            ));
+        }
+
+        Ok(rows)
+    }
+}
+
+
+// ===================================================
+// ZecMail v2 independent encryption vault
+// ===================================================
+
+impl Wallet {
+    fn mail_v2_vault_path(&self) -> PathBuf {
+        let mut name =
+            self.path.as_os_str().to_os_string();
+
+        name.push(".zecmail-keys-v2");
+
+        PathBuf::from(name)
+    }
+
+    fn mail_v2_owner(
+        &self,
+        card: &crate::mail_identity::IdentityCard,
+    ) -> Result<[u8; 32]> {
+        crate::mail_identity::verify_card(card)
+            .map_err(WalletError::Internal)?;
+
+        let bytes = hex::decode(
+            &card.payload.public_key
+        ).map_err(|_| WalletError::Internal(
+            "Invalid identity public key".into()
+        ))?;
+
+        bytes.try_into().map_err(|_| {
+            WalletError::Internal(
+                "Invalid identity key length".into()
+            )
+        })
+    }
+
+    pub fn mail_v2_exists(&self) -> Result<bool> {
+        self.require_spend(
+            "Mail encryption requires an unlocked wallet"
+        )?;
+
+        Ok(self.mail_v2_vault_path().try_exists()?)
+    }
+
+    pub fn mail_v2_create(
+        &self,
+        password: &str,
+    ) -> Result<crate::mail_keys::EncryptionCard> {
+        self.require_spend(
+            "Mail encryption requires an unlocked wallet"
+        )?;
+
+        crate::mail_keys::validate_password(password)
+            .map_err(WalletError::Internal)?;
+
+        if subtle_eq::ct_eq(
+            password.as_bytes(),
+            self.passphrase.as_bytes(),
+        ) {
+            return Err(WalletError::Internal(
+                "Use a password different from the wallet password"
+                    .into()
+            ));
+        }
+
+        if self.mail_v2_exists()? {
+            return Err(WalletError::Internal(
+                "Encryption vault already exists".into()
+            ));
+        }
+
+        let identity = self.mail_identity_get()?
+            .ok_or_else(|| WalletError::Internal(
+                "Create a ZecMail identity first".into()
+            ))?;
+
+        let owner = self.mail_v2_owner(&identity)?;
+
+        let secret =
+            crate::mail_crypto::generate_secret()
+                .map_err(WalletError::Internal)?;
+
+        let public =
+            crate::mail_crypto::public_key(&secret);
+
+        let signer =
+            self.mail_derive_key("identity-signing")?;
+
+        let card =
+            crate::mail_keys::create_binding(
+                &signer,
+                identity,
+                &public,
+            ).map_err(WalletError::Internal)?;
+
+        crate::mail_keys::store_new(
+            &self.mail_v2_vault_path(),
+            self.data.network,
+            password,
+            &owner,
+            &secret,
+        ).map_err(WalletError::Internal)?;
+
+        Ok(card)
+    }
+
+    pub fn mail_v2_get(
+        &self,
+        password: &str,
+    ) -> Result<crate::mail_keys::EncryptionCard> {
+        self.require_spend(
+            "Mail encryption requires an unlocked wallet"
+        )?;
+
+        let identity = self.mail_identity_get()?
+            .ok_or_else(|| WalletError::Internal(
+                "ZecMail identity not found".into()
+            ))?;
+
+        let owner = self.mail_v2_owner(&identity)?;
+
+        let secret =
+            crate::mail_keys::load_secret(
+                &self.mail_v2_vault_path(),
+                self.data.network,
+                password,
+                &owner,
+            ).map_err(WalletError::Internal)?;
+
+        let public =
+            crate::mail_crypto::public_key(&secret);
+
+        let signer =
+            self.mail_derive_key("identity-signing")?;
+
+        crate::mail_keys::create_binding(
+            &signer,
+            identity,
+            &public,
+        ).map_err(WalletError::Internal)
+    }
+}
+
+
+// ===================================================
+// ZecMail encrypted outgoing mail archive
+// ===================================================
+
+impl Wallet {
+    fn mail_outbox_path(&self) -> PathBuf {
+        let mut name = self.path.as_os_str().to_os_string();
+        name.push(".zecmail-outbox");
+
+        PathBuf::from(name)
+    }
+
+    fn mail_outbox_read(
+        &self,
+    ) -> Result<Vec<crate::mail_outbox::OutboxRecord>> {
+        self.require_spend(
+            "Outbox requires an unlocked wallet"
+        )?;
+
+        let path = self.mail_outbox_path();
+
+        if !path.try_exists()? {
+            return Ok(Vec::new());
+        }
+
+        let key =
+            self.mail_derive_key("outbox-storage")?;
+
+        let password =
+            Zeroizing::new(hex::encode(&key[..]));
+
+        let (network, plaintext) =
+            storage::read_encrypted(
+                &path,
+                &password
+            )?;
+
+        if network != self.data.network {
+            return Err(WalletError::Internal(
+                "Outbox network mismatch".into()
+            ));
+        }
+
+        serde_json::from_slice(&plaintext)
+            .map_err(|_| WalletError::Internal(
+                "Invalid encrypted outbox".into()
+            ))
+    }
+
+    fn mail_outbox_write(
+        &self,
+        records: &[crate::mail_outbox::OutboxRecord],
+    ) -> Result<()> {
+        let key =
+            self.mail_derive_key("outbox-storage")?;
+
+        let password =
+            Zeroizing::new(hex::encode(&key[..]));
+
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(records)
+                .map_err(|_| WalletError::Internal(
+                    "Outbox encoding failed".into()
+                ))?
+        );
+
+        storage::write_encrypted(
+            &self.mail_outbox_path(),
+            self.data.network,
+            &password,
+            &plaintext,
+        )
+    }
+
+    pub fn mail_outbox_check_capacity(
+        &self,
+    ) -> Result<()> {
+        if self.mail_outbox_read()?.len() >= 500 {
+            return Err(WalletError::Internal(
+                "Outbox storage limit reached".into()
+            ));
+        }
+
+        Ok(())
+    }
+
+    pub fn mail_outbox_append(
+        &self,
+        txid: &str,
+        message: crate::mail_message::SignedMail,
+        amount: u64,
+        fee: u64,
+        expiry_height: u32,
+    ) -> Result<()> {
+        crate::mail_message::verify_mail(&message)
+            .map_err(WalletError::Internal)?;
+
+        let mut records =
+            self.mail_outbox_read()?;
+
+        if records.len() >= 500 {
+            return Err(WalletError::Internal(
+                "Outbox storage limit reached".into()
+            ));
+        }
+
+        if records.iter().any(|r| {
+            r.txid == txid
+                || r.message.payload.id == message.payload.id
+        }) {
+            return Err(WalletError::Internal(
+                "Mail already exists in outbox".into()
+            ));
+        }
+
+        records.push(
+            crate::mail_outbox::OutboxRecord {
+                txid: txid.to_owned(),
+                message,
+                amount,
+                fee,
+                expiry_height,
+                created: now(),
+                state: "signed".into(),
+            }
+        );
+
+        self.mail_outbox_write(&records)
+    }
+
+    pub fn mail_outbox_mark(
+        &self,
+        txid: &str,
+        accepted: bool,
+    ) -> Result<()> {
+        let mut records =
+            self.mail_outbox_read()?;
+
+        let record = records.iter_mut()
+            .find(|r| r.txid == txid)
+            .ok_or_else(|| WalletError::Internal(
+                "Outbox transaction not found".into()
+            ))?;
+
+        record.state = if accepted {
+            "broadcast".into()
+        } else {
+            "check_history".into()
+        };
+
+        self.mail_outbox_write(&records)
+    }
+
+    pub fn mail_outbox_list(
+        &self,
+    ) -> Result<Vec<crate::mail_outbox::OutboxView>> {
+        let records =
+            self.mail_outbox_read()?;
+
+        let history =
+            self.local_history(usize::MAX);
+
+        let tip = self.chain_tip();
+
+        let mut rows = Vec::new();
+
+        for record in records.into_iter().rev() {
+            let tx = history.iter()
+                .find(|h| h.txid == record.txid);
+
+            let confirmations = tx
+                .map(|h| h.confirmations)
+                .unwrap_or(0);
+
+            let height =
+                tx.and_then(|h| h.height);
+
+            let status = if confirmations > 0 {
+                "confirmed"
+            } else if tip > record.expiry_height {
+                "expiry_check"
+            } else if record.state == "broadcast" {
+                "pending"
+            } else {
+                "check_history"
+            };
+
+            rows.push(
+                crate::mail_outbox::OutboxView {
+                    record,
+                    confirmations,
+                    height,
+                    status: status.into(),
+                }
+            );
+        }
+
+        Ok(rows)
     }
 }
